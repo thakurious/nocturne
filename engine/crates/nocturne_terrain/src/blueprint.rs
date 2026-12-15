@@ -210,7 +210,7 @@ impl TerrainBlueprint {
             detail_amp: 5.0,
             dune_amp: 0.0,
             snowline_y: None,
-            tint: [0.068, 0.100, 0.042],
+            tint: [0.036, 0.064, 0.018],
             surface: SurfaceKind::Sand,
             erosion_weight: 1.0,
         };
@@ -242,7 +242,7 @@ impl TerrainBlueprint {
             detail_amp: 3.0,
             dune_amp: 0.0,
             snowline_y: None,
-            tint: [0.115, 0.175, 0.062],
+            tint: [0.058, 0.108, 0.022],
             surface: SurfaceKind::Sand,
             erosion_weight: 0.40,
         };

@@ -609,47 +609,50 @@ pub fn test_ground_foliage(seed: u64) -> FoliageBlueprint {
     ];
 
     let grass = [
-        // 0 Mountains: short fine alpine grass, snow cut-off handled by sample_grass_at.
+        // 0 Mountains: short fine alpine heather/sedge, snow cut-off handled by sample_grass_at.
+        // W5-9g: physically grounded linear PBR chlorophyll values (no bright mint patches).
         GrassBiomeRule {
             density: 0.45,
-            min_height_m: 0.07,
-            max_height_m: 0.20,
-            blade_width_m: 0.013,
-            base_color: [0.085, 0.115, 0.055],
-            tip_color: [0.20, 0.24, 0.12],
+            min_height_m: 0.10,
+            max_height_m: 0.24,
+            blade_width_m: 0.014,
+            base_color: [0.022, 0.042, 0.012],
+            tip_color: [0.058, 0.088, 0.026],
             wind_bend: 0.5,
             max_slope_deg: 34.0,
         },
         // 1 Forest: dense lush low woodland sedge / mossy floor woven beneath the ferns.
+        // W5-9g: deep mossy woodland chlorophyll matching the Western Sword Ferns beside it.
         GrassBiomeRule {
             density: 0.92,
-            min_height_m: 0.11,
-            max_height_m: 0.28,
+            min_height_m: 0.18,
+            max_height_m: 0.36,
             blade_width_m: 0.016,
-            base_color: [0.045, 0.080, 0.028],
-            tip_color: [0.14, 0.22, 0.065],
+            base_color: [0.011, 0.036, 0.007],
+            tip_color: [0.038, 0.098, 0.015],
             wind_bend: 0.35,
             max_slope_deg: 32.0,
         },
-        // 2 Desert: sparse dry fine beige tufts.
+        // 2 Desert: sparse dusty dry desert bunchgrass (never pale glowing white).
         GrassBiomeRule {
             density: 0.16,
-            min_height_m: 0.10,
-            max_height_m: 0.28,
-            blade_width_m: 0.012,
-            base_color: [0.28, 0.22, 0.12],
-            tip_color: [0.55, 0.46, 0.25],
+            min_height_m: 0.14,
+            max_height_m: 0.34,
+            blade_width_m: 0.014,
+            base_color: [0.065, 0.054, 0.024],
+            tip_color: [0.145, 0.122, 0.058],
             wind_bend: 0.45,
             max_slope_deg: 28.0,
         },
         // 3 Grassland: natural ankle-to-knee fine meadow blended with the sunlit terrain tint.
+        // W5-9g: deep rich living meadow root green -> vibrant sunlit meadow green tip.
         GrassBiomeRule {
             density: 0.98,
-            min_height_m: 0.16,
-            max_height_m: 0.42,
+            min_height_m: 0.24,
+            max_height_m: 0.52,
             blade_width_m: 0.017,
-            base_color: [0.095, 0.145, 0.048],
-            tip_color: [0.25, 0.33, 0.10],
+            base_color: [0.018, 0.052, 0.009],
+            tip_color: [0.068, 0.145, 0.022],
             wind_bend: 0.55,
             max_slope_deg: 30.0,
         },
@@ -670,8 +673,8 @@ pub fn test_ground_foliage(seed: u64) -> FoliageBlueprint {
             min_height_m: 0.22,
             max_height_m: 0.52,
             blade_width_m: 0.019,
-            base_color: [0.05, 0.12, 0.035],
-            tip_color: [0.22, 0.36, 0.12],
+            base_color: [0.014, 0.045, 0.008],
+            tip_color: [0.052, 0.125, 0.020],
             wind_bend: 0.6,
             max_slope_deg: 32.0,
         },
@@ -692,8 +695,8 @@ pub fn test_ground_foliage(seed: u64) -> FoliageBlueprint {
             min_height_m: 0.22,
             max_height_m: 0.52,
             blade_width_m: 0.019,
-            base_color: [0.05, 0.13, 0.03],
-            tip_color: [0.25, 0.38, 0.12],
+            base_color: [0.014, 0.045, 0.008],
+            tip_color: [0.052, 0.125, 0.020],
             wind_bend: 0.45,
             max_slope_deg: 30.0,
         },

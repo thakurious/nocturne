@@ -25,14 +25,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const GRASS_RADIUS_M: f32 = 48.0;
-// 96 / 240 = 0.40 m centre spacing with +-0.75 cell warp keeps the near-field fine tussock carpet lush.
+const GRASS_RADIUS_M: f32 = 52.0;
+// 104 / 240 ~= 0.433 m centre spacing with +-0.75 cell warp and 0.55-0.70 m overlapping multi-blade
+// cards completely carpets the ground with fine grass.
 const GRASS_GRID_N: u32 = 240;
 const GRASS_MAP_SIZE: u32 = 128;
-const GRASS_SPAN_M: f32 = 136.0;
+const GRASS_SPAN_M: f32 = 144.0;
 const GRASS_REBUILD_DIST_M: f64 = 14.0;
-/// A soil/ground texture map needs only land-cover resolution; blade texture fields are separate.
-const GRASS_BLADES_PER_TUSSOCK: u32 = 11;
+/// 4 intersecting multi-blade cards per tussock, each painting ~20 fine curved blades (~4.6 M blades across
+/// the 57,600 overlapping tussocks). A soil/ground texture map needs only land-cover resolution; blade
+/// texture fields are separate.
+const GRASS_BLADES_PER_TUSSOCK: u32 = 4 * 20;
 
 /// One named camera shot. `eye_xz`/`target_xz` are world metres; the heights are evaluated against
 /// `WorldTerrain::sample_height` each time so a camera never starts underground.
@@ -302,8 +305,9 @@ impl GpuTerrainPool {
 /// Tileable 512 x 512 triplanar rock/soil PBR material for the terrain.
 ///
 /// Built only from periodic noise (`pfbm2xy` / `pworley2xy`), so every octave wraps exactly across the tile seam:
-/// neutral high-key micro-grain albedo (linear 0.82..1.00) keeps the vertex biome colours true, the multi-frequency
-/// normal gives crisp grazing-light relief, and ORM carries subtle micro-AO and varied roughness with zero metal.
+/// darker, richer micro-grain albedo (linear 0.82..0.98 with stronger fine contrast) keeps the vertex biome colours
+/// true while any soil glimpse beneath the grass reads as rich dark earth/turf, the multi-frequency normal gives
+/// crisp grazing-light relief, and ORM carries subtle micro-AO and varied roughness with zero metal.
 fn terrain_pbr_texture(size: u32) -> textures::PbrSet {
     let n = size.max(4) as usize;
     let nf = n as f32;
@@ -352,7 +356,8 @@ fn terrain_pbr_texture(size: u32) -> textures::PbrSet {
             let slope = dx * NORMAL_STRENGTH * 10.0;
             let slope_up = dy_up * NORMAL_STRENGTH * 10.0;
             let nv = Vec3::new(-slope, -slope_up, 1.0).normalize();
-            let g = 0.91 + 0.09 * fine_grit[y as usize * n + x as usize];
+            let grit_c = (0.5 + (fine_grit[y as usize * n + x as usize] - 0.5) * 1.15).clamp(0.0, 1.0);
+            let g = 0.82 + 0.16 * grit_c;
             albedo.put(x as u32, y as u32, [to_srgb(g * 0.995), to_srgb(g), to_srgb(g * 0.985), 255]);
             normal.put(x as u32, y as u32, [enc(nv.x * 0.5 + 0.5), enc(nv.y * 0.5 + 0.5), enc(nv.z * 0.5 + 0.5), 255]);
             let ao = 0.80 + 0.20 * (0.45 + 0.55 * hc).clamp(0.0, 1.0);
@@ -734,7 +739,7 @@ impl TerrainScene {
         // stall a moving camera. Sample a 32 x 32 world grid in four parallel row strips (256 samples/thread,
         // ~2 ms) and bilinearly upsample every field to the 128 x 128 GPU data map: height, density, blade size,
         // base/tip colour and wind all vary smoothly across a 5 m cell, while the shader itself bilinearly filters.
-        const SAMPLE_N: usize = 32;
+        const SAMPLE_N: usize = 64;
         let sample_texel_m = span / SAMPLE_N as f64;
         let blank = GrassSample {
             height_y: 0.0,
@@ -1224,6 +1229,15 @@ fn camera_from_route(terrain: &WorldTerrain, route: &Route, dist: f64) -> Camera
 }
 
 pub fn run_capture(cli: &Cli, view_names: &[String], out: &std::path::Path, warmup: u32) -> Result<(), String> {
+    // Dump the procedural 2x2 grass tuft contact sheet for direct visual inspection (review6).
+    let atlas_path = std::env::var("NOCTURNE_DUMP_GRASS_TUFTS")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out.join("tufts_atlas.png"));
+    let atlas = nocturne_render::passes::grass::debug_tuft_contact_sheet();
+    crate::modes::capture::write_png(&atlas_path, atlas.width, atlas.height, &atlas.pixels)?;
+    println!("dumped grass tuft atlas ({}x{}) -> {}", atlas.width, atlas.height, atlas_path.display());
     let (w, h) = cli.size.unwrap_or((1280, 800));
     let mut settings = RenderSettings::preset(cli.preset.unwrap_or(QualityPreset::High));
     if let Some(d) = cli.debug_view {

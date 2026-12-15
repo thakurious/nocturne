@@ -81,9 +81,9 @@ impl BiomeKind {
     pub fn tint(self) -> [f32; 3] {
         match self {
             BiomeKind::Mountains => [0.18, 0.17, 0.16],
-            BiomeKind::Forest => [0.068, 0.100, 0.042],
+            BiomeKind::Forest => [0.036, 0.064, 0.018],
             BiomeKind::Desert => [0.42, 0.31, 0.18],
-            BiomeKind::Grassland => [0.115, 0.175, 0.062],
+            BiomeKind::Grassland => [0.058, 0.108, 0.022],
             BiomeKind::Coast => [0.36, 0.31, 0.21],
             BiomeKind::RiverBed => [0.13, 0.11, 0.08],
             BiomeKind::ProvingGround => [0.22, 0.22, 0.21],
