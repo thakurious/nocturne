@@ -25,12 +25,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const GRASS_RADIUS_M: f32 = 30.0;
-// Tuned down from 208 for the 1920 x 1200 High pipelined 60 FPS budget while keeping the 30 m carpet dense.
-const GRASS_GRID_N: u32 = 176;
+const GRASS_RADIUS_M: f32 = 56.0;
+// 112 / 240 = 0.46 m centre spacing with +-0.75 cell warp keeps the near-field tussock carpet lush.
+const GRASS_GRID_N: u32 = 240;
 const GRASS_MAP_SIZE: u32 = 128;
-const GRASS_SPAN_M: f32 = 96.0;
-const GRASS_REBUILD_DIST_M: f64 = 12.0;
+const GRASS_SPAN_M: f32 = 152.0;
+const GRASS_REBUILD_DIST_M: f64 = 16.0;
 /// A soil/ground texture map needs only land-cover resolution; blade texture fields are separate.
 const GRASS_BLADES_PER_TUSSOCK: u32 = 7;
 
@@ -112,11 +112,12 @@ pub const VIEWS: &[TerrainView] = &[
     },
     TerrainView {
         name: "forest_floor",
-        // Open forest-floor pocket: dense woodland grass carpet at the lens, overlapping fern beds
-        // ahead and the nearest oak trunk ~30 m away under the canopy.
-        eye_xz: (-420.0, -1340.0),
-        eye_dy: 2.8,
-        target_xz: (-640.0, -1740.0),
+        // Heart of a lush oak & fern grove (Forest weight 1.0): the lens stands on a dense woodland
+        // grass carpet with overlapping sword fern beds, clustered foreground granite boulders, and
+        // oak trunks framing both sides 12-21 m ahead (none in the centre 2 m) under dappled canopy shade.
+        eye_xz: (82.0, -800.0),
+        eye_dy: 2.2,
+        target_xz: (47.0, -785.0),
         target_dy: 3.0,
         fov_deg: 68.0,
     },
@@ -1516,6 +1517,7 @@ mod tests {
         assert!(kinds.contains(&BiomeKind::ProvingGround), "route biomes: {kinds:?}");
         assert!(kinds.len() >= 3, "expected several biomes along the route, got {kinds:?}");
     }
+
 
 
 

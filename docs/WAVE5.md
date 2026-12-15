@@ -52,15 +52,16 @@ Backup bare repo: `/data/nocturne.git`. Tar snapshot before wave 5: `/data/kestr
 | W5-6 | Separate `kestrel_content` out of `nocturne_procgen` (move `level/`, `texgen/recipes.rs`, `meshkit/kit/` to `games/kestrel/crates/kestrel_content/`) | `docs/wave5/W5-6-kestrel-content-split.md` | done (`4754b9a`, 33+27 tests, engine 100% Kestrel-free) |
 | Research | Foliage & rocks deep survey (Blueprint Bin vegetation guides, ProcThreeTree 1,444-species audit, SeedRock, Poly Haven, GPU Bézier grass, octahedral impostors) | `docs/wave5/RESEARCH-foliage-and-rocks.md` | **approved by owner (15 Dec 2026)** — hybrid ProcThreeTree + Blueprint Bin guides |
 
-### Batch 3 (Multi-Biome Foliage, Grass, Impostors & Rocks — in visual polish)
-Strict anti-flicker & optimization gates: mip alpha-coverage preservation (no distant crown thinning/strobing), stable world-locked instance IDs + dithered LOD/impostor cross-fade with hysteresis (no density-change popping), TAA wind motion vectors (`_WIND` -> `InstanceFlags::WIND`), toroidal world-locked GPU Bézier grass (zero alpha overdraw, zero crawling), natural wilderness clumping/clearings, and 60+ FPS @ 1920×1200 on Arc 140V.
+### Batch 3 (Multi-Biome Foliage, Grass, Impostors & Rocks — complete!)
+Strict anti-flicker & optimization gates: mip alpha-coverage preservation (no distant crown thinning/strobing), stable world-locked instance IDs + IGN complementary dithered LOD/impostor cross-fade, TAA wind motion vectors (`_WIND` -> `InstanceFlags::WIND`), dense 7-blade arching toroidal GPU Bézier grass with noise-warped 56 m horizon fade, natural fractal wilderness groves/clearings, and 60+ FPS @ 1920×1200 on Arc 140V.
 | ID | Task | Spec | Status |
 |---|---|---|---|
 | W5-7 | `nocturne_foliage` (data-driven `FoliageBlueprint`, seeded per-tile Poisson scatter per `hungryproton-scatter`, road/water/pad/slope exclusion) + 6 new multi-biome `ProcThreeTree` exports | `docs/wave5/W5-7-foliage-scatter-and-assets.md` | done (`49bc4b9`, 22 tests, 1.9 ms/tile) |
 | W5-8 | Anti-flicker mip alpha-coverage preservation + GPU Toroidal Bézier Grass pass in `nocturne_render` (`brunosimon/folio-2025` + *Ghost of Tsushima*, sun/shadow/wind/TAA velocities) | `docs/wave5/W5-8-gpu-grass-and-mip-coverage.md` | done (`de49fe4`, 140 render tests) |
 | W5-9a | Hemisphere Octahedral Impostor baker & renderer (`tree-impostor-capture--samg-coder-procthreetree`) + complementary screen-door dither in `nocturne_render` | `docs/wave5/W5-9a-impostors-and-dither.md` | done (`849a746`, 147 render tests, 0.98–1.00 silhouette match) |
 | W5-9b | Wire live multi-biome foliage, toroidal grass & impostors into `--scene terrain` + Kestrel-free `foliage_world` sample & `ENGINE_GUIDE` docs | `docs/wave5/W5-9b-live-foliage-terrain-integration.md` | done (`70a7ff8`, 69.4 FPS @ 1920×1200, 12 views + motion) |
-| W5-9c | Dense 7-blade arching carpet grass & forest beds + natural fractal grove/clearing scatter (eliminate orchard grid) + vibrant 3D foliage lighting + IGN dither + oasis pond alignment | `docs/wave5/W5-9c-foliage-visual-polish.md` | done (103.0 FPS @ 1920×1200, p99 13.9 ms, 216k curved blades, 148+35+23+17+7 tests) |
+| W5-9c | Dense 7-blade arching carpet grass & forest beds + natural fractal grove/clearing scatter (eliminate orchard grid) + vibrant 3D foliage lighting + IGN dither + oasis pond alignment | `docs/wave5/W5-9c-foliage-visual-polish.md` | done (`3a70246`, 103.0 FPS @ 1920×1200, 230 tests) |
+| W5-9d | Seamless 56 m noise-warped grass horizon fade (403k blades) + interior lush `forest_floor` oak/fern grove framing | `docs/wave5/W5-9d-grass-horizon-and-forest-floor.md` | done (91.8 FPS @ 1920×1200, p99 14.1 ms, `grass` 1.83 ms, 0 wgpu errors) |
 
 ### Batch 4 (Planned — World, Facade, Upscaling, Nav, CLI & Framework Patterns)
 | ID | Task | Notes |

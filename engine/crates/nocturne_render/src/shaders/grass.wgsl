@@ -167,17 +167,19 @@ fn vs_main(in: VsIn) -> VsOut {
         return collapsed_vertex();
     }
 
-    // Distance-adaptive blade count + widening LOD (decided before any noise / texture work).
+    // Radius-relative distance-adaptive blade count + widening LOD (decided before any noise / texture work).
+    let d_mid = 0.36 * radius;
+    let d_far = 0.62 * radius;
     let cam_delta = G.camera_pos.xz - wrapped0;
     let cam_d2 = dot(cam_delta, cam_delta);
     var blade_limit = 7u;
     var width_lod = 1.0;
-    if (cam_d2 > 484.0) {
+    if (cam_d2 > d_far * d_far) {
         blade_limit = 2u;
-        width_lod = 2.0;
-    } else if (cam_d2 > 225.0) {
+        width_lod = 2.25;
+    } else if (cam_d2 > d_mid * d_mid) {
         blade_limit = 4u;
-        width_lod = 1.45;
+        width_lod = 1.55;
     }
     if (blade_idx >= blade_limit) {
         return collapsed_vertex();
@@ -227,14 +229,20 @@ fn vs_main(in: VsIn) -> VsOut {
         }
     }
     let edge_dist = length(wrapped - center);
-    let dist_fade = 1.0 - smoothstep(0.62 * radius, 0.96 * radius, edge_dist);
+    // World-locked organic noise warp of the horizon radius: breaks the circular cutoff seam so the
+    // meadow dissolves irregularly into the terrain with zero crawling/shimmering (both waves are pure
+    // functions of world-space `wrapped`).
+    let edge_noise = (wave_macro - 0.5) * (0.28 * radius) + (wave_mid - 0.5) * (0.10 * radius);
+    let dist_fade = 1.0 - smoothstep(0.45 * radius, 0.96 * radius, edge_dist + edge_noise);
     if (dist_fade <= 0.001) {
         return collapsed_vertex();
     }
     let h_wave = clamp(wave_macro * 0.55 + wave_mid * 0.35 + wave_micro * 0.10, 0.0, 1.0);
     let height_mul = mix(0.42, 1.55, smoothstep(0.18, 0.82, h_wave));
     let height_m = max(hd.z, 0.0) * height_mul * (0.72 + 0.35 * in.anchor.z) * dist_fade;
-    let width_m = max(hd.w, 0.0) * dist_fade;
+    // Width fades with sqrt(dist_fade) so distant blades shorten into low-profile turf instead of
+    // turning into thin vertical hairs.
+    let width_m = max(hd.w, 0.0) * sqrt(dist_fade);
     if (height_m <= 1e-4 || width_m <= 1e-4) {
         return collapsed_vertex();
     }
@@ -259,8 +267,10 @@ fn vs_main(in: VsIn) -> VsOut {
     let rnd_bright = fract(r3 * 7.13 + r4 * 5.77);
     let rnd_warm = fract(r2 * 11.11 + r3 * 9.37);
 
-    // Irregular local scatter inside the tussock footprint (radius 0.03..0.28 m) overlapping neighbours.
-    let blade_r = 0.03 + 0.25 * rnd_radius;
+    // Irregular local scatter inside the tussock footprint (radius 0.03..0.28 m) overlapping neighbours;
+    // slightly wider (up to 1.15x) across the LOD bands so 4- and 2-blade tussocks stay solid and seamless.
+    let lod_t = clamp((cam_d2 - d_mid * d_mid) / max(d_far * d_far - d_mid * d_mid, 1e-4), 0.0, 1.0);
+    let blade_r = (0.03 + 0.25 * rnd_radius) * mix(1.0, 1.15, lod_t);
     let blade_ang = rnd_angle * 6.28318530718;
     let blade_off = vec2f(cos(blade_ang), sin(blade_ang));
     let blade_xz = wrapped + blade_off * blade_r;
@@ -437,7 +447,12 @@ fn fs_main(in: FsIn) -> FsOut {
     n = normalize(n + side3 * (in.side_sign * 0.18));
     n = normalize(mix(n, vec3f(0.0, 1.0, 0.0), 0.22));
 
-    let albedo = mix(in.base_rgb, in.tip_rgb, t);
+    // Gently pull distant blades 35% toward the ground-matched base tone so the outer meadow
+    // dissolves seamlessly into the terrain.
+    let radius = U.center_radius.z;
+    let edge_dist = length(in.world.xz - U.center_radius.xy);
+    let far_blend = smoothstep(0.50 * radius, 0.94 * radius, edge_dist);
+    let albedo = mix(mix(in.base_rgb, in.tip_rgb, t), in.base_rgb * 1.25, far_blend * 0.35);
     // Deep soil-crevice root AO with bright sunlit translucent tips.
     let ao = mix(0.26, 1.0, pow(t, 0.65));
 
