@@ -183,7 +183,7 @@ impl FoliageBlueprint {
     ///
     /// Biome grass rules are blended by `BiomeSample::weights` so borders transition smoothly.
     /// Density is forced to `0.0` on paved/dirt roads, Proving Ground / concrete flat pads,
-    /// underwater points, snow cover above `0.35`, and slopes steeper than the blended
+    /// underwater points, snow cover above `0.28`, and slopes steeper than the blended
     /// `max_slope_deg`. The returned height/width/colour values always stay finite.
     pub fn sample_grass_at(&self, terrain: &WorldTerrain, x: f64, z: f64) -> GrassSample {
         let sample = terrain.sample_biome(x, z);
@@ -252,11 +252,11 @@ impl FoliageBlueprint {
         if sample.water_depth > 0.0 {
             density = 0.0;
         }
-        if sample.snow > 0.35 {
+        // Snow fades smoothly from the onset of cover and hard-stops before bright snowbanks.
+        density *= 1.0 - smoothstep(0.08, 0.26, sample.snow);
+        if sample.snow > 0.28 {
             density = 0.0;
         }
-        // Snow fades smoothly just below the hard cutoff so alpine grass does not pop in.
-        density *= 1.0 - smoothstep(0.25, 0.35, sample.snow);
         // Proving-ground flat pads fade out softly around their blend edge.
         let pg = BiomeKind::ProvingGround.index();
         density *= 1.0 - smoothstep(0.15, 0.35, sample.weights[pg]);

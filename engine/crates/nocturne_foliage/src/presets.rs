@@ -610,50 +610,50 @@ pub fn test_ground_foliage(seed: u64) -> FoliageBlueprint {
 
     let grass = [
         // 0 Mountains: short fine alpine heather/sedge, snow cut-off handled by sample_grass_at.
-        // W5-9g: physically grounded linear PBR chlorophyll values (no bright mint patches).
+        // W5-9h: arching alpine sedge flowing along the coherent wind field; H arches to ~0.08-0.17 m.
         GrassBiomeRule {
             density: 0.45,
-            min_height_m: 0.10,
-            max_height_m: 0.24,
+            min_height_m: 0.12,
+            max_height_m: 0.26,
             blade_width_m: 0.014,
-            base_color: [0.022, 0.042, 0.012],
-            tip_color: [0.058, 0.088, 0.026],
+            base_color: [0.036, 0.048, 0.022],
+            tip_color: [0.082, 0.098, 0.046],
             wind_bend: 0.5,
             max_slope_deg: 34.0,
         },
         // 1 Forest: dense lush low woodland sedge / mossy floor woven beneath the ferns.
-        // W5-9g: deep mossy woodland chlorophyll matching the Western Sword Ferns beside it.
+        // W5-9i: harmonious sunlit woodland floor; arched H ~0.16-0.32 m.
         GrassBiomeRule {
             density: 0.92,
-            min_height_m: 0.18,
-            max_height_m: 0.36,
+            min_height_m: 0.28,
+            max_height_m: 0.52,
             blade_width_m: 0.016,
-            base_color: [0.011, 0.036, 0.007],
-            tip_color: [0.038, 0.098, 0.015],
+            base_color: [0.026, 0.056, 0.012],
+            tip_color: [0.078, 0.152, 0.026],
             wind_bend: 0.35,
             max_slope_deg: 32.0,
         },
         // 2 Desert: sparse dusty dry desert bunchgrass (never pale glowing white).
         GrassBiomeRule {
             density: 0.16,
-            min_height_m: 0.14,
+            min_height_m: 0.16,
             max_height_m: 0.34,
             blade_width_m: 0.014,
-            base_color: [0.065, 0.054, 0.024],
-            tip_color: [0.145, 0.122, 0.058],
+            base_color: [0.075, 0.062, 0.028],
+            tip_color: [0.16, 0.135, 0.065],
             wind_bend: 0.45,
             max_slope_deg: 28.0,
         },
         // 3 Grassland: natural ankle-to-knee fine meadow blended with the sunlit terrain tint.
-        // W5-9g: deep rich living meadow root green -> vibrant sunlit meadow green tip.
+        // W5-9i: seamless terrain-matched root green -> soft lush sunlit flowing meadow tip (H ~0.28-0.50 m).
         GrassBiomeRule {
             density: 0.98,
-            min_height_m: 0.24,
-            max_height_m: 0.52,
+            min_height_m: 0.42,
+            max_height_m: 0.76,
             blade_width_m: 0.017,
-            base_color: [0.018, 0.052, 0.009],
-            tip_color: [0.068, 0.145, 0.022],
-            wind_bend: 0.55,
+            base_color: [0.044, 0.086, 0.016],
+            tip_color: [0.108, 0.196, 0.030],
+            wind_bend: 0.62,
             max_slope_deg: 30.0,
         },
         // 4 Coast: sparse dune grass.
@@ -670,11 +670,11 @@ pub fn test_ground_foliage(seed: u64) -> FoliageBlueprint {
         // 5 RiverBed / lake banks: dense lush fine bank sedge / reeds.
         GrassBiomeRule {
             density: 0.92,
-            min_height_m: 0.22,
-            max_height_m: 0.52,
+            min_height_m: 0.30,
+            max_height_m: 0.62,
             blade_width_m: 0.019,
-            base_color: [0.014, 0.045, 0.008],
-            tip_color: [0.052, 0.125, 0.020],
+            base_color: [0.024, 0.058, 0.012],
+            tip_color: [0.075, 0.165, 0.026],
             wind_bend: 0.6,
             max_slope_deg: 32.0,
         },
@@ -692,11 +692,11 @@ pub fn test_ground_foliage(seed: u64) -> FoliageBlueprint {
         // 7 Oasis: dense lush fine oasis floor sedge.
         GrassBiomeRule {
             density: 0.92,
-            min_height_m: 0.22,
-            max_height_m: 0.52,
+            min_height_m: 0.30,
+            max_height_m: 0.62,
             blade_width_m: 0.019,
-            base_color: [0.014, 0.045, 0.008],
-            tip_color: [0.052, 0.125, 0.020],
+            base_color: [0.024, 0.058, 0.012],
+            tip_color: [0.075, 0.165, 0.026],
             wind_bend: 0.45,
             max_slope_deg: 30.0,
         },

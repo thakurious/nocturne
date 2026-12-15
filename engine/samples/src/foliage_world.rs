@@ -184,6 +184,8 @@ pub fn run() -> Result<FoliageWorldResult, String> {
     let gpu = create_device(None).map_err(|e| format!("GPU device: {e}"))?;
     let (width, height) = (640u32, 400u32);
     let mut settings = RenderSettings::preset(QualityPreset::High);
+    settings.material.dust = 0.0;
+    settings.material.skirt = 0.0;
     settings.auto_exposure = false;
     settings.dynamic_resolution = false;
     let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, width, height, settings);

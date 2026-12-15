@@ -1,48 +1,59 @@
-// grass.wgsl: GPU toroidal 4-card multi-blade fine grass tuft-card pass. OWNER: wave 5 W5-9f.
+// grass.wgsl: GPU dual-ring toroidal smooth flowing Bézier-blade grass pass. OWNER: wave 5 W5-9i.
 //
-// Follows the Blueprint Bin guide `grass-rendering--brunosimon-folio-2025`: a fixed population of tussock
-// anchors is generated once in `[-radius, radius]` and wrapped around the camera XZ centre with a floor-based
-// toroidal period S = 2 * radius, so anchors stay world-locked until they cross the window boundary inside the
-// smooth outer fade. Each anchor instance draws 4 intersecting curved cards (3 star-crossed upright curved
-// cards + 1 angled ~32 deg ground-sealing card), each a 6-vertex, 4-triangle 2-segment curved quad (`48`
-// indices / `16` triangles per instance: `card_idx = vi / 6u`, `local_vi = vi % 6u`). Every card samples the
-// procedural 4-layer 256x256 fine grass tuft texture array generated in `passes/grass.rs`: each card paints
-// 20-26 razor-fine overlapping curved blades with stable coverage-preserved mips, so the meadow is a dense
-// full carpet of fine grass blades with zero corn-leaf ribbons and zero naked dirt. A continuous world-space
-// position warp breaks any grid rows, card roots embed 5 cm below the ground, and the vertex shader
-// frustum-culls and applies distance-adaptive card count/width LOD before doing any noise/texture work.
-// Lighting uses the same globals and shadow map as forward.wgsl (groups 0 and 1); the sky/fog composite
-// applies aerial perspective over the depth written.
+// Two nested frustum-biased toroidal anchor populations are generated once: Ring 0 (near) is a compact
+// high-density plush carpet, Ring 1 (mid/far) is a wider rolling carpet with an inner hole around Ring 0.
+// Each anchor wraps around its ring centre with a floor-based toroidal period S = 2 * radius, so anchors stay
+// world-locked until they cross the window boundary inside the smooth fade. Each anchor instance expands in
+// the vertex shader to up to 6 smooth 7-vertex quadratic Bézier blades (`blade_idx = vi / 7u`,
+// `local_vi = vi % 7u`, 90 indices / 30 triangles per anchor; Ring 1 draws only 4 blades / 60 indices):
+// root/mid/upper station pairs plus a single tapered tip vertex, with zero alpha cutout, zero discard and
+// zero tuft texture array. Ring 0 blends a short lush under-carpet tier with tall flowing crest blades; all
+// blades arch gracefully along a coherent world-space wind flow field (swirl + rolling gust waves), blend
+// their soft normals toward +Y, and write exact TAA motion vectors into the velocity target.
 #include "common.wgsl"
 #include "lighting_bindings.wgsl"
 #include "shadow_sampling.wgsl"
 
 struct GrassUniforms {
-    center_radius: vec4f, // xy = window centre XZ, z = radius_m, w = toroidal side S = 2 * radius_m
+    center_radius: vec4f, // xy = ring toroidal centre XZ, z = ring radius_m, w = toroidal side S = 2 * radius_m
     map: vec4f,           // xy = patch origin_xz, z = span_m, w = 1 / span_m
     params: vec4f,        // x = cell size, y = 1 / toroidal side, zw = camera forward XZ
+    ring: vec4f,          // Ring 0: [c0x, c0y, 0, 1]; Ring 1: [c0x, c0y, near_radius, width_scale]
 };
 
 @group(3) @binding(0) var<uniform> U: GrassUniforms;
 @group(3) @binding(1) var height_density: texture_2d<f32>; // Rgba16Float: ground_y, density, height_m, width_m
 @group(3) @binding(2) var color_wind: texture_2d<f32>;     // Rgba8Unorm linear: base_rgb, wind_bend
 @group(3) @binding(3) var tip_color: texture_2d<f32>;      // Rgba8Unorm linear: tip_rgb
-@group(3) @binding(4) var tuft_tex: texture_2d_array<f32>; // Rgba8Unorm: 4 layers of procedural fine tuft sprites
-@group(3) @binding(5) var tuft_samp: sampler;              // linear + mipmap linear + clamp sampler
-@group(3) @binding(6) var patch_samp: sampler;             // linear clamp sampler for base / tip colour
 
+// Manual bilinear `textureLoad` (no sampler binding needed; keeps group 3 at bindings 0..3, and group 1's
+// `lin_samp` is fragment-only so the vertex shader cannot use it).
+fn sample_bilinear(tex: texture_2d<f32>, uv: vec2f) -> vec4f {
+    let dims_i = vec2i(textureDimensions(tex));
+    let p = uv * vec2f(dims_i) - vec2f(0.5);
+    let i = vec2i(floor(p));
+    let f = fract(p);
+    let hi = dims_i - vec2i(1);
+    let i0 = clamp(i, vec2i(0), hi);
+    let i1 = clamp(i + vec2i(1), vec2i(0), hi);
+    let a = textureLoad(tex, i0, 0);
+    let b = textureLoad(tex, vec2i(i1.x, i0.y), 0);
+    let c = textureLoad(tex, vec2i(i0.x, i1.y), 0);
+    let d = textureLoad(tex, i1, 0);
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
 fn sample_hd(uv: vec2f) -> vec4f {
-    return textureSampleLevel(height_density, patch_samp, uv, 0.0);
+    return sample_bilinear(height_density, uv);
 }
 fn sample_cw(uv: vec2f) -> vec4f {
-    return textureSampleLevel(color_wind, patch_samp, uv, 0.0);
+    return sample_bilinear(color_wind, uv);
 }
 fn sample_tip(uv: vec2f) -> vec4f {
-    return textureSampleLevel(tip_color, patch_samp, uv, 0.0);
+    return sample_bilinear(tip_color, uv);
 }
 
 fn grass_hash(p: vec2f) -> f32 {
-    // Sin-free Dave Hoskins hash: MUCH cheaper than trig on the vertex shader (thousands of cards/frame).
+    // Sin-free Dave Hoskins hash: MUCH cheaper than trig on the vertex shader.
     var q = fract(vec3f(p.x, p.y, p.x) * 0.1031);
     q += dot(q, q.yzx + 33.33);
     return fract((q.x + q.y) * q.z);
@@ -57,27 +68,9 @@ fn grass_value_noise(p: vec2f) -> f32 {
     let d = grass_hash(i + vec2f(1.0, 1.0));
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
-// Deterministic per-(tussock, card) random stream.
+// Deterministic per-(anchor, blade) random stream.
 fn blade_rand(seed: vec2f, salt: f32) -> f32 {
     return grass_hash(seed + vec2f(salt * 12.9898, salt * 78.233));
-}
-
-// Dual-wave rolling wind gust displacement as a fraction of card height. `bend` is the per-texel wind_bend
-// value (0..1); zero wind speed stops all sway completely. `clump` is precomputed once per vertex.
-fn grass_wind(xz: vec2f, bend: f32, t: f32, clump: f32) -> vec2f {
-    let w = G.wind.xy;
-    let speed = length(w);
-    if (speed <= 1e-3) {
-        return vec2f(0.0, 0.0);
-    }
-    let dir = w / speed;
-    let side = vec2f(-dir.y, dir.x);
-    let phase = t * (1.25 + 0.22 * min(speed, 12.0)) + dot(xz, vec2f(0.21, 0.17));
-    let wave_a = sin(phase) + 0.45 * sin(phase * 2.17 + dot(xz, vec2f(-0.09, 0.16)) + 0.9);
-    let wave_b = sin(phase * 0.63 - dot(xz, vec2f(0.13, 0.05)) + 2.1);
-    let gust = 0.62 * wave_a + 0.38 * wave_b;
-    let amp = (0.10 + 0.11 * min(speed, 10.0)) * bend * clump;
-    return (dir * gust + side * wave_b * 0.18) * amp;
 }
 
 // Cheap sin-free cloud shadow approximation (same projection and contrast as cloud_shadow, 3 value-noise
@@ -106,13 +99,12 @@ struct VsOut {
     @location(1) base_rgb: vec3f,
     @location(2) tip_rgb: vec3f,
     @location(3) normal: vec3f,
-    @location(4) side: vec2f,
-    @location(5) side_sign: f32,
-    @location(6) uv: vec2f,
-    @location(7) velocity: vec2f,
-    @location(8) cloud_vis: f32,
-    @location(9) @interpolate(flat) layer: u32,
-    @location(10) drift: f32,
+    @location(4) velocity: vec2f,
+    @location(5) cloud_vis: f32,
+    @location(6) gust: f32,
+    @location(7) t: f32,
+    @location(8) drift: f32,
+    @location(9) horizon_fade: f32,
 };
 
 fn collapsed_vertex() -> VsOut {
@@ -123,28 +115,30 @@ fn collapsed_vertex() -> VsOut {
     o.base_rgb = vec3f(0.0);
     o.tip_rgb = vec3f(0.0);
     o.normal = vec3f(0.0, 1.0, 0.0);
-    o.side = vec2f(0.0);
-    o.side_sign = 0.0;
-    o.uv = vec2f(0.0);
     o.velocity = vec2f(0.0);
     o.cloud_vis = 1.0;
-    o.layer = 1u;
+    o.gust = 0.35;
+    o.t = 0.0;
     o.drift = 0.5;
+    o.horizon_fade = 0.0;
     return o;
 }
 
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
-    // 4 intersecting cards per tussock, 6 vertices per 2-segment curved card:
-    // local roles 0=bot-L, 1=bot-R, 2=mid-L, 3=mid-R, 4=top-L, 5=top-R.
-    let card_idx = in.vi / 6u;
-    let local_vi = in.vi % 6u;
-    let is_top_row = local_vi >= 4u;
-    let is_mid_row = local_vi >= 2u && local_vi < 4u;
-    let h_frac = select(select(0.0, 0.5, is_mid_row), 1.0, is_top_row);
-    let side_sign = select(1.0, -1.0, (local_vi % 2u) == 0u);
+    // Up to 6 blades per anchor, 7 vertices per quadratic Bézier ribbon:
+    // local 0/1 = root L/R (t = 0.0), 2/3 = lower mid L/R (t = 0.33),
+    // 4/5 = upper mid L/R (t = 0.67), 6 = tapered tip (t = 1.0).
+    let blade_idx = in.vi / 7u;
+    let local_vi = in.vi % 7u;
+    let side_sign = select(select(1.0, -1.0, (local_vi % 2u) == 0u), 0.0, local_vi == 6u);
+    var h_frac = 0.0;
+    if (local_vi >= 2u && local_vi < 4u) { h_frac = 0.33; }
+    if (local_vi >= 4u && local_vi < 6u) { h_frac = 0.67; }
+    if (local_vi == 6u) { h_frac = 1.0; }
 
     let anchor = in.anchor.xy;
+    let is_far_ring = U.ring.z > 0.5;
     let center = U.center_radius.xy;
     let radius = U.center_radius.z;
     let s = U.center_radius.w;
@@ -157,32 +151,18 @@ fn vs_main(in: VsIn) -> VsOut {
         return collapsed_vertex();
     }
 
-    // Radius-relative distance-adaptive card count + widening LOD (decided before any noise / texture work).
-    let d_near = 0.34 * radius;
-    let d_far = 0.62 * radius;
-    let cam_delta = G.camera_pos.xz - wrapped0;
-    let cam_d2 = dot(cam_delta, cam_delta);
-    var card_limit = 4u;
-    var width_lod = 1.0;
-    if (cam_d2 > d_far * d_far) {
-        card_limit = 2u;
-        width_lod = 1.32;
-    } else if (cam_d2 > d_near * d_near) {
-        card_limit = 3u;
-        width_lod = 1.15;
-    }
-    if (card_idx >= card_limit) {
+    // Ring 1 inner hole early-out BEFORE any heavy texture / noise work.
+    if (is_far_ring && length(wrapped0 - U.ring.xy) < 0.36 * U.ring.z) {
         return collapsed_vertex();
     }
 
-    // Continuous world-space position warp (±0.75 cell) from two octaves of value noise so tussocks never
-    // line up in grid rows or equal spacing — they bunch organically into overlapping mats.
+    // Continuous world-space position warp (±0.65 cell) breaks any grid rows.
     let cell = U.params.x;
     let w_macro_x = grass_value_noise(wrapped0 * 0.38) - 0.5;
     let w_macro_z = grass_value_noise(wrapped0.yx * 0.38 + vec2f(19.7, 7.3)) - 0.5;
     let w_detail = grass_value_noise(wrapped0 * 0.91 + vec2f(3.1, 41.9)) - 0.5;
     let warp = vec2f(w_macro_x * 1.3 + w_detail * 0.7, w_macro_z * 1.3 - w_detail * 0.7);
-    let wrapped = wrapped0 + warp * (0.75 * cell);
+    let wrapped = wrapped0 + warp * (0.65 * cell);
 
     let uv_map = (wrapped - U.map.xy) * U.map.w;
     if (any(uv_map < vec2f(0.01)) || any(uv_map > vec2f(0.99))) {
@@ -195,7 +175,7 @@ fn vs_main(in: VsIn) -> VsOut {
     }
     let ground_y = hd.x;
 
-    // Outside horizontal clip bounds (with margin) collapse the whole tussock.
+    // Outside horizontal clip bounds (with margin) collapse the whole anchor.
     let clip_center = G.view_proj * vec4f(wrapped.x, ground_y, wrapped.y, 1.0);
     if (abs(clip_center.x) > clip_center.w * 1.25 || clip_center.w <= 0.0) {
         return collapsed_vertex();
@@ -206,9 +186,8 @@ fn vs_main(in: VsIn) -> VsOut {
     let wave_mid = grass_value_noise(wrapped * 0.18);
     let wave_micro = grass_value_noise(wrapped * 0.55);
 
-    // Dense meadows / forest beds (density >= 0.65) never punch bare holes: every tussock stays and the
-    // wave below modulates height dramatically. Only naturally sparse biomes (desert sand, coastal dunes,
-    // high alpine rock) thin out into scattered full-size tufts via a deterministic keep test.
+    // Dense meadows / forest beds (density >= 0.65) never punch bare holes: every anchor stays and the
+    // wave below modulates height dramatically. Only naturally sparse biomes thin out into scattered blades.
     let thin = smoothstep(0.05, 0.55, density * (0.4 + 1.1 * wave_mid));
     let sparse = 1.0 - smoothstep(0.45, 0.70, density);
     if (sparse > 0.01) {
@@ -218,101 +197,164 @@ fn vs_main(in: VsIn) -> VsOut {
             return collapsed_vertex();
         }
     }
-    let edge_dist = length(wrapped - center);
-    // World-locked organic noise warp of the horizon radius: breaks the circular cutoff seam so the
-    // meadow dissolves irregularly into the terrain with zero crawling/shimmering.
-    let edge_noise = (wave_macro - 0.5) * (0.28 * radius) + (wave_mid - 0.5) * (0.10 * radius);
-    let dist_fade = 1.0 - smoothstep(0.45 * radius, 0.96 * radius, edge_dist + edge_noise);
+
+    // Ring handoff: wide wavy stochastic band. Ring 0 never shrinks height; it thins blades stochastically
+    // while gently widening survivors, and Ring 1 admits blades across the same band at 100% full height.
+    let near_r = select(radius, U.ring.z, is_far_ring);
+    let near_center = select(U.center_radius.xy, U.ring.xy, is_far_ring);
+    let d0 = length(wrapped - near_center);
+    let edge_noise_near = (wave_macro - 0.5) * (0.24 * near_r) + (wave_mid - 0.5) * (0.10 * near_r);
+    let t_band = smoothstep(0.48 * near_r, 0.98 * near_r, d0 + edge_noise_near);
+    let cs = wrapped * 3.7 + vec2f(f32(blade_idx) * 23.17, f32(blade_idx) * 11.31);
+    let h_rnd = blade_rand(cs, 14.0);
+    var dist_fade = 1.0;
+    var horizon_fade = 0.0;
+    var handoff_w = 1.0;
+    if (!is_far_ring) {
+        if (d0 + edge_noise_near >= 0.98 * near_r || h_rnd < t_band) {
+            return collapsed_vertex();
+        }
+        handoff_w = 1.0 + 0.45 * t_band;
+    } else {
+        if (t_band <= 0.001 || h_rnd >= t_band) {
+            return collapsed_vertex();
+        }
+        let edge_dist = length(wrapped - U.center_radius.xy);
+        let edge_noise_far = (wave_macro - 0.5) * (0.30 * radius) + (wave_mid - 0.5) * (0.12 * radius);
+        let outer_fade = 1.0 - smoothstep(0.50 * radius, 0.98 * radius, edge_dist + edge_noise_far);
+        horizon_fade = smoothstep(0.35 * radius, 0.95 * radius, edge_dist + edge_noise_far);
+        dist_fade = outer_fade;
+    }
     if (dist_fade <= 0.001) {
         return collapsed_vertex();
     }
-    let h_wave = clamp(wave_macro * 0.55 + wave_mid * 0.35 + wave_micro * 0.10, 0.0, 1.0);
-    let height_mul = mix(0.55, 1.32, smoothstep(0.18, 0.82, h_wave));
 
-    // Deterministic per-(wrapped, card_idx) randoms for star-crossed card layout.
-    let cs = wrapped * 3.7 + vec2f(f32(card_idx) * 23.17, f32(card_idx) * 11.31);
+    // Ring 0 renders all 6 blades across its compact ~15 m radius. Ring 1 already draws 4 blades and may thin
+    // to 2 blades with a slight widening beyond 0.62 * radius to keep distant GPU cost tiny.
+    var width_lod = 1.0;
+    if (is_far_ring && length(wrapped - U.center_radius.xy) > 0.62 * radius) {
+        if (blade_idx >= 2u) {
+            return collapsed_vertex();
+        }
+        width_lod = 1.45;
+    }
+
+    let h_wave = clamp(wave_macro * 0.55 + wave_mid * 0.35 + wave_micro * 0.10, 0.0, 1.0);
+    let height_mul = mix(0.68, 1.32, h_wave);
+
+    // Deterministic per-(wrapped, blade_idx) randoms.
     let r1 = blade_rand(cs, 1.0);
     let r2 = blade_rand(cs, 2.0);
     let r3 = blade_rand(cs, 3.0);
     let r4 = blade_rand(cs, 4.0);
-    let r5 = blade_rand(cs, 5.0);
+    let rnd_place = blade_rand(cs, 6.0);
+    let rnd_r = blade_rand(cs, 7.0);
+    let rnd_h = blade_rand(cs, 8.0);
+    let rnd_arch = blade_rand(cs, 9.0);
+    let rnd_w = blade_rand(cs, 10.0);
+    let rnd_angle = blade_rand(cs, 11.0);
 
-    // Full overlapping carpet: `card_w ≈ 0.38..0.70 m` (overlapping neighboring 0.43 m tussocks by ~50%)
-    // while every painted blade inside the card is only ~6 mm wide.
-    let is_ground_card = card_idx == 3u;
-    let footprint = select(1.0, 1.18, is_ground_card);
-    // Organic card size variation (0.72..1.35x) so no two crossed cards read as identical planes.
-    let card_w = clamp(hd.w * 28.0, 0.32, 0.72) * (0.72 + 0.63 * r4) * width_lod * footprint;
-    let card_h = max(hd.z, 0.0) * height_mul * (0.72 + 0.63 * r3) * dist_fade;
-    if (card_h <= 1e-4 || card_w <= 1e-4) {
+    // Uniform-random blade spread across the whole cell (sqrt radius for uniform disc density) so the blades
+    // weave into one continuous meadow instead of pinching into isolated V-bunches.
+    let place_angle = rnd_place * 6.28318530718;
+    let place_r = sqrt(rnd_r) * 0.62 * cell;
+    let blade_xz = wrapped + vec2f(cos(place_angle), sin(place_angle)) * place_r;
+
+    // Two-tier meadow carpet shared identically by both rings: the first 3 blades of Ring 0 (2 of Ring 1)
+    // form a short lush under-layer, while the remaining flowing crest blades arch taller above it.
+    let is_under = (!is_far_ring && blade_idx < 3u) || (is_far_ring && blade_idx < 2u);
+    var tier_h = 0.88 + 0.44 * rnd_h;
+    var tier_w = 1.0;
+    var lean_mul = 0.58 + 0.38 * rnd_arch;
+    var tip_y_scale = 0.74;
+    if (is_under) {
+        tier_h = 0.62 + 0.22 * rnd_h;
+        tier_w = 1.20;
+        lean_mul = 0.72 + 0.32 * rnd_arch;
+        tip_y_scale = 0.62;
+    }
+
+    // Graceful arched blade length (an arched blade's vertical height is ~0.6x H).
+    let H = max(hd.z, 0.0) * height_mul * tier_h * dist_fade;
+    if (H <= 1e-4) {
         return collapsed_vertex();
     }
 
     let cw = sample_cw(uv_map);
     let tip = sample_tip(uv_map);
     let wind_bend = clamp(cw.a, 0.0, 1.0);
-    let t_now = G.time.x;
-    let t_prev = G.time.x - G.time.y;
 
-    // Card yaw: 3 star-crossed cards at yaw + 0 / 60 / 120 deg + jitter, plus 1 angled ground-sealing card.
-    var yaw = in.anchor.w * 6.28318530718 + f32(card_idx) * 1.0471975512 + (r1 - 0.5) * 0.42;
-    if (is_ground_card) {
-        yaw = in.anchor.w * 6.28318530718 + 0.5235987756 + (r1 - 0.5) * 1.1;
-    }
-    // Varied layer selection across cards; angled ground-sealing card always uses dense ground-cover layer 1.
-    var layer = min(u32(r5 * 4.0), 3u);
-    if (is_ground_card) {
-        layer = 1u;
-    }
+    // Coherent world-space wind flow: prevailing direction + broad curling swirl across the hills.
+    let wind = G.wind.xy;
+    let speed = length(wind);
+    let base_raw = select(vec2f(0.85, 0.52), wind / max(speed, 1e-3), speed > 1e-3);
+    let base_dir = normalize(base_raw);
+    let swirl_angle = (grass_value_noise(blade_xz * 0.032) - 0.5) * 1.10 + (rnd_angle - 0.5) * 0.45;
+    let swirl_c = cos(swirl_angle);
+    let swirl_s = sin(swirl_angle);
+    let flow_dir = vec2f(
+        base_dir.x * swirl_c - base_dir.y * swirl_s,
+        base_dir.x * swirl_s + base_dir.y * swirl_c
+    );
 
-    let dir = vec2f(cos(yaw), sin(yaw));
-    let perp = vec2f(-dir.y, dir.x);
-    // Staggered roots (±0.07 m along the card plane + ±0.04 m across) so the crossed cards never share
-    // one rigid vertical seam.
-    let card_stagger = (f32(card_idx) - 1.0) * 0.045 + (r2 - 0.5) * 0.10;
-    let root_xz = wrapped + dir * card_stagger + perp * (r4 - 0.5) * 0.08;
-    let card_right = vec3f(dir.x, 0.0, dir.y);
-    var card_up = vec3f(0.0, 1.0, 0.0);
-    if (is_ground_card) {
-        let tilt = 0.6632251158; // ~38 degrees off-vertical low-lying ground carpet
-        let lean = (r2 - 0.5) * 2.0 * 0.24;
-        card_up = normalize(vec3f(perp.x * sin(tilt + lean), cos(tilt + lean), perp.y * sin(tilt + lean)));
-    } else {
-        // Subtle ±12 degree outward lean per vertical card breaks up rigid intersecting planes.
-        let lean = (r2 - 0.5) * 2.0 * 0.20943951;
-        card_up = normalize(vec3f(perp.x * sin(lean), cos(lean), perp.y * sin(lean)));
-    }
+    // Rolling gust wave sweeping across the meadow. In still air the motion stops (frozen at 0.35) while the
+    // gentle natural prevailing-breeze lay remains.
+    let gust_freq = 1.35 + 0.28 * min(speed, 10.0);
+    let wave_base = dot(blade_xz, base_dir) * 0.24 + grass_value_noise(blade_xz * 0.075) * 4.2;
+    let wave_phase_now = wave_base - G.time.x * gust_freq;
+    let wave_phase_prev = wave_base - (G.time.x - G.time.y) * gust_freq;
+    let gust_now = select(0.35, 0.5 + 0.5 * sin(wave_phase_now), speed > 1e-3);
+    let gust_prev = select(0.35, 0.5 + 0.5 * sin(wave_phase_prev), speed > 1e-3);
 
-    let wind_clump = 0.65 + 0.35 * grass_value_noise(root_xz * 0.12 + vec2f(4.1, 1.7));
-    let wind_now = grass_wind(root_xz, wind_bend, t_now, wind_clump);
-    let wind_prev = grass_wind(root_xz, wind_bend, t_prev, wind_clump);
+    // Sweeping horizontal lean + graceful arched tip height (exact now/prev for TAA motion vectors).
+    let lean_now = H * (lean_mul + 0.38 * gust_now * wind_bend);
+    let lean_prev = H * (lean_mul + 0.38 * gust_prev * wind_bend);
+    let tip_y_now = H * clamp(tip_y_scale - 0.18 * gust_now * wind_bend, 0.32, 0.78);
+    let tip_y_prev = H * clamp(tip_y_scale - 0.18 * gust_prev * wind_bend, 0.32, 0.78);
 
-    // Smooth quadratic bend along h_frac in {0.0, 0.5, 1.0}: base rooted, mid 0.35x, top 1.0x with a subtle
-    // vertical droop as the tuft leans into the wind.
-    let h = h_frac;
-    let bend_h = 0.4 * h + 0.6 * h * h; // 0.0 -> 0.0, 0.5 -> 0.35, 1.0 -> 1.0
-    let droop_now = card_h * 0.10 * bend_h * clamp(length(wind_now) * 2.2, 0.0, 0.8);
-    let droop_prev = card_h * 0.10 * bend_h * clamp(length(wind_prev) * 2.2, 0.0, 0.8);
-    let base = vec3f(root_xz.x, ground_y - 0.05, root_xz.y);
-    let lateral = card_right * (side_sign * 0.5 * card_w);
-    let center_now = base
-        + card_up * (card_h * h)
-        + vec3f(wind_now.x * card_h * bend_h, -droop_now, wind_now.y * card_h * bend_h);
-    let center_prev = base
-        + card_up * (card_h * h)
-        + vec3f(wind_prev.x * card_h * bend_h, -droop_prev, wind_prev.y * card_h * bend_h);
+    let P0 = vec3f(blade_xz.x, ground_y - 0.035, blade_xz.y);
+    let P1_now = P0 + vec3f(flow_dir.x * lean_now * 0.30, H * 0.56, flow_dir.y * lean_now * 0.30);
+    let P2_now = P0 + vec3f(flow_dir.x * lean_now, tip_y_now, flow_dir.y * lean_now);
+    let P1_prev = P0 + vec3f(flow_dir.x * lean_prev * 0.30, H * 0.56, flow_dir.y * lean_prev * 0.30);
+    let P2_prev = P0 + vec3f(flow_dir.x * lean_prev, tip_y_prev, flow_dir.y * lean_prev);
+
+    // Quadratic Bézier evaluation at station t = h_frac.
+    let omt = 1.0 - h_frac;
+    let b0 = omt * omt;
+    let b1 = 2.0 * omt * h_frac;
+    let b2 = h_frac * h_frac;
+    let center_now = P0 * b0 + P1_now * b1 + P2_now * b2;
+    let center_prev = P0 * b0 + P1_prev * b1 + P2_prev * b2;
+    let tang_now = normalize(2.0 * omt * (P1_now - P0) + 2.0 * h_frac * (P2_now - P1_now));
+
+    // Plush ribbon width: ~4.0-5.2 cm base in Grassland Ring 0 (width-compensated on Ring 1), tapering along
+    // pow(1-t, 0.78) to a soft tip, with a view-distance anti-aliasing floor that eliminates 1-px stair-steps.
+    let base_w = max(hd.w, 0.0) * (2.35 + 0.70 * rnd_w) * tier_w * U.ring.w * width_lod * handoff_w * sqrt(max(dist_fade, 0.0));
+    let cam_dist = length(G.camera_pos.xyz - center_now);
+    let min_half_w = cam_dist * 0.0015 * (1.0 - 0.55 * h_frac) * smoothstep(0.0, 0.25, dist_fade);
+    let half_w = max(0.5 * base_w * pow(max(1.0 - h_frac, 0.0), 0.78), min_half_w);
+
+    // Ribbon width perpendicular to flow_dir, gently twisted 55% toward the camera-facing side with
+    // sign-aligned orientation (so edge-on ribbons widen without shrinking/twisting).
+    let flow_side = vec2f(-flow_dir.y, flow_dir.x);
+    let to_cam_v = G.camera_pos.xz - blade_xz;
+    let to_cam = to_cam_v / max(length(to_cam_v), 1e-4);
+    let face_side_raw = vec2f(-to_cam.y, to_cam.x);
+    let face_side = select(-face_side_raw, face_side_raw, dot(flow_side, face_side_raw) >= 0.0);
+    let side_dir = normalize(mix(flow_side, face_side, 0.55));
+    let side3 = vec3f(side_dir.x, 0.0, side_dir.y);
+    let lateral = side3 * (side_sign * half_w);
     let world_now = center_now + lateral;
     let world_prev = center_prev + lateral;
 
-    var n = cross(card_right, card_up);
+    var n = cross(tang_now, side3);
     let nl = length(n);
     n = select(vec3f(0.0, 1.0, 0.0), n / max(nl, 1e-4), nl > 1e-4);
 
-    // Physically grounded chlorophyll colour: modest per-card brightness/warmth micro-variation plus a
-    // world-space macro drift value (interpolated to the fragment) that modulates lush emerald <-> olive-gold.
-    let bright = 0.90 + 0.20 * fract(r3 * 7.13 + r4 * 5.77);
-    let warm = (fract(r2 * 11.11 + r3 * 9.37) - 0.5) * 2.0;
-    let warm_mul = vec3f(1.0 + 0.06 * warm, 1.0 + 0.015 * warm, 1.0 - 0.05 * warm);
+    // Cohesive sunlit meadow colour with gentle ±8% per-blade variation.
+    let bright = 0.92 + 0.16 * fract(r1 * 7.13 + r3 * 5.77);
+    let warm = (fract(r2 * 11.11 + r4 * 9.37) - 0.5) * 2.0;
+    let warm_mul = vec3f(1.0 + 0.04 * warm, 1.0 + 0.012 * warm, 1.0 - 0.035 * warm);
     let base_lit = cw.rgb * warm_mul * bright;
     let tip_lit = tip.rgb * warm_mul * bright;
     let drift = smoothstep(0.32, 0.78, grass_value_noise(wrapped * 0.042 + vec2f(17.3, -9.1)));
@@ -323,14 +365,11 @@ fn vs_main(in: VsIn) -> VsOut {
     o.base_rgb = base_lit;
     o.tip_rgb = tip_lit;
     o.normal = n;
-    o.side = dir;
-    o.side_sign = side_sign;
-    // Card sprite UV: u = 0 left -> 1 right, v = 1 bottom root -> 0 top tips.
-    o.uv = vec2f(select(1.0, 0.0, side_sign < 0.0), 1.0 - h);
-    o.layer = layer;
+    o.gust = gust_now;
+    o.t = h_frac;
     o.drift = drift;
-    // Cloud shadows vary over hundreds of metres: evaluate once per vertex and interpolate across the
-    // card so dense overdraw never pays the cloud noise per fragment.
+    o.horizon_fade = horizon_fade;
+    // Cloud shadows vary over hundreds of metres: evaluate once per vertex and interpolate along the blade.
     o.cloud_vis = grass_cloud_shadow(world_now);
     let cur = G.view_proj_nj * vec4f(world_now, 1.0);
     let prv = G.prev_view_proj_nj * vec4f(world_prev, 1.0);
@@ -346,13 +385,12 @@ struct FsIn {
     @location(1) base_rgb: vec3f,
     @location(2) tip_rgb: vec3f,
     @location(3) normal: vec3f,
-    @location(4) side: vec2f,
-    @location(5) side_sign: f32,
-    @location(6) uv: vec2f,
-    @location(7) velocity: vec2f,
-    @location(8) cloud_vis: f32,
-    @location(9) @interpolate(flat) layer: u32,
-    @location(10) drift: f32,
+    @location(4) velocity: vec2f,
+    @location(5) cloud_vis: f32,
+    @location(6) gust: f32,
+    @location(7) t: f32,
+    @location(8) drift: f32,
+    @location(9) horizon_fade: f32,
 };
 struct FsOut {
     @location(0) color: vec4f,
@@ -406,64 +444,52 @@ fn grass_ambient_irradiance(n: vec3f) -> vec3f {
 
 @fragment
 fn fs_main(in: FsIn) -> FsOut {
-    // Derivatives FIRST in uniform control flow (before any discard / branch).
-    let duvdx = dpdx(in.uv);
-    let duvdy = dpdy(in.uv);
-    let tex = textureSampleGrad(tuft_tex, tuft_samp, in.uv, i32(in.layer), duvdx, duvdy);
-    // Mip-scaled coverage-preserving alpha test (matches forward.wgsl cut-out behavior).
-    let sz = f32(textureDimensions(tuft_tex).x);
-    let mip = max(log2(max(max(length(duvdx), length(duvdy)) * sz, 1e-8)), 0.0);
-    if (tex.a * (1.0 + mip * 0.25) < 0.42) {
-        discard;
-    }
-
     let view_vec = G.camera_pos.xyz - in.world;
     let dist = length(view_vec);
     let v = view_vec / max(dist, 1e-4);
 
-    // Per-pixel blade height from the tuft sprite: 0 at root -> 1 at tip.
-    let t = clamp(tex.g, 0.0, 1.0);
-    // Strong internal blade contrast: deep shadowed clump interior (0.28x) vs crisp lit outer arching blades.
-    let blade_shade = 0.28 + 0.82 * tex.r;
-    var albedo = mix(in.base_rgb, in.tip_rgb, pow(t, 0.85)) * blade_shade;
-    // Macro meadow colour drift: lush deep emerald <-> warm sunlit olive-gold (kept green/olive, never pale).
-    let emerald = vec3f(0.88, 1.05, 0.92);
-    let olive_gold = vec3f(1.18, 1.04, 0.78);
-    albedo *= mix(emerald, olive_gold, clamp(in.drift, 0.0, 1.0));
-    // Subtle golden seed-head / dried-blade accent on the B channel.
-    albedo = mix(albedo, in.tip_rgb * vec3f(1.30, 1.15, 0.65), tex.b * 0.45);
+    // Smooth root-to-tip gradient: seamless terrain-matched root -> sunlit chlorophyll arching tip.
+    let t = clamp(in.t, 0.0, 1.0);
+    let gust = clamp(in.gust, 0.0, 1.0);
+    let hf = clamp(in.horizon_fade, 0.0, 1.0);
+    let far_damp = 1.0 - hf;
+    var albedo = mix(in.base_rgb, in.tip_rgb, smoothstep(0.0, 1.0, t));
+    // Broad velvety Ghost-of-Tsushima wave bands (rich emerald <-> sunlit olive-gold) with a subtle gust lift.
+    albedo *= mix(vec3f(0.84, 0.96, 0.86), vec3f(1.14, 1.05, 0.80), clamp(in.drift, 0.0, 1.0));
+    albedo *= 0.94 + 0.14 * gust * t;
 
-    // Gently pull distant cards toward the ground-matched base tone so the outer meadow
-    // dissolves seamlessly into the terrain.
-    let radius = U.center_radius.z;
-    let edge_dist = length(in.world.xz - U.center_radius.xy);
-    let far_blend = smoothstep(0.48 * radius, 0.95 * radius, edge_dist);
-    albedo = mix(albedo, in.base_rgb * 1.18, far_blend);
+    // Seamless horizon melt: blend up to 90% toward the exact terrain-matched ground tone so Ring 1's outer
+    // edge melts invisibly into the distant hillside.
+    albedo = mix(albedo, in.base_rgb * 1.18, hf * 0.90);
 
-    // Soft terrain-blended normal (75% +Y, 25% card tilt) + rounded tuft cross-shading.
-    let side3 = vec3f(in.side.x, 0.0, in.side.y);
-    var n = normalize(in.normal);
-    if (dot(n, v) < 0.0) {
-        n = -n;
+    // Silky terrain-blended normal: 84% +Y, 16% smooth blade curve (zero harsh faceted strips).
+    var bn = in.normal;
+    let bl = length(bn);
+    bn = select(vec3f(0.0, 1.0, 0.0), bn / max(bl, 1e-4), bl > 1e-4);
+    if (dot(bn, v) < 0.0) {
+        bn = -bn;
     }
-    n = normalize(n + side3 * (in.side_sign * 0.12));
-    n = normalize(mix(n, vec3f(0.0, 1.0, 0.0), 0.75));
+    let n = normalize(mix(vec3f(0.0, 1.0, 0.0), bn, 0.16));
 
-    // Grounded root AO (deep dark crevices at the clump base -> sunlit fine tips).
-    let ao = mix(0.24, 1.0, pow(t, 0.72));
+    // Soft root AO floor: grounded depth without black roots; lifted toward 1.0 across the horizon melt.
+    let ao = mix(mix(0.50, 1.0, pow(t, 0.66)), 1.0, hf * 0.75);
 
     let sun_l = normalize(G.sun_dir.xyz);
     let view_depth = dot(in.world - G.camera_pos.xyz, G.camera_fwd.xyz);
     let sun_vis = grass_sun_shadow(in.world, n, view_depth, in.cloud_vis);
-    let ndl = max(dot(n, sun_l), 0.0);
-    let direct = albedo * (G.sun_illum.xyz / PI) * (ndl * sun_vis * ao);
-    // Gentle sunlit specular sheen on the upper blades.
+    // Soft wrap diffuse (lift damped toward plain Lambert at the horizon) + rolling wind-wave crest sheen.
+    let wrap_ndl_full = clamp((dot(n, sun_l) + 0.28) / 1.28, 0.0, 1.0);
+    let ndl_plain = clamp(dot(n, sun_l), 0.0, 1.0);
+    let wrap_ndl = mix(ndl_plain, wrap_ndl_full, far_damp);
+    let crest = 0.22 * gust * t * far_damp;
+    let direct = albedo * (G.sun_illum.xyz / PI) * ((wrap_ndl * sun_vis + crest * (0.35 + 0.65 * sun_vis)) * ao);
+    // Warm golden-green sunlit specular sheen on upper arching blades.
     let h_vec = normalize(sun_l + v);
-    let spec = pow(max(dot(n, h_vec), 0.0), 24.0) * 0.18 * t * sun_vis;
+    let spec = pow(max(dot(n, h_vec), 0.0), 18.0) * 0.20 * t * sun_vis * (0.55 + 0.45 * gust) * far_damp;
     let sheen = G.sun_illum.xyz * spec * vec3f(1.0, 0.98, 0.84);
 
-    // Soft warm translucent backlight when the sun shines through the blades from behind.
-    let backlight = pow(clamp(dot(v, -sun_l), 0.0, 1.0), 2.5) * 0.48 * t * max(sun_vis, 0.15);
+    // Warm golden-green backlit subsurface translucency along the rolling wave crests.
+    let backlight = pow(clamp(dot(v, -sun_l), 0.0, 1.0), 2.2) * 0.65 * t * max(sun_vis, 0.22) * far_damp;
     let back = albedo * G.sun_illum.xyz * backlight * mix(vec3f(1.0), vec3f(1.0, 0.88, 0.62), 0.5);
 
     let n_amb = normalize(mix(n, vec3f(0.0, 1.0, 0.0), 0.35));

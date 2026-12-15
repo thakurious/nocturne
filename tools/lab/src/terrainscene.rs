@@ -25,17 +25,43 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const GRASS_RADIUS_M: f32 = 52.0;
-// 104 / 240 ~= 0.433 m centre spacing with +-0.75 cell warp and 0.55-0.70 m overlapping multi-blade
-// cards completely carpets the ground with fine grass.
-const GRASS_GRID_N: u32 = 240;
+const GRASS_RADIUS_M: f32 = 44.0;
+// Dual-ring toroidal grass (W5-9i): Ring 0 near plush carpet is ~224^2 anchors x 6 blades over ~30 m,
+// Ring 1 mid/far rolling carpet is ~224^2 anchors x 4 blades over 88 m. 160 m span guarantees Ring 1's
+// 60.7 m forward reach always stays inside the grass patch.
+const GRASS_GRID_N: u32 = 288;
 const GRASS_MAP_SIZE: u32 = 128;
-const GRASS_SPAN_M: f32 = 144.0;
+const GRASS_SPAN_M: f32 = 160.0;
 const GRASS_REBUILD_DIST_M: f64 = 14.0;
-/// 4 intersecting multi-blade cards per tussock, each painting ~20 fine curved blades (~4.6 M blades across
-/// the 57,600 overlapping tussocks). A soil/ground texture map needs only land-cover resolution; blade
-/// texture fields are separate.
-const GRASS_BLADES_PER_TUSSOCK: u32 = 4 * 20;
+/// Blades drawn per anchor on Ring 0 (Ring 1 draws 4).
+const GRASS_BLADES_PER_ANCHOR: u32 = 6;
+
+/// Near ring anchor count per axis matching `GrassPass::ensure_anchors`.
+fn grass_near_grid_n(grid_n: u32) -> u32 {
+    ((grid_n.clamp(32, 320) as f32 * 0.78) as u32).clamp(32, 232)
+}
+
+/// Total grass blades drawn across Ring 0 (6/anchor) and Ring 1 (4/anchor).
+fn grass_total_blades() -> u32 {
+    let near_n = grass_near_grid_n(GRASS_GRID_N);
+    let far_n = near_n;
+    near_n * near_n * GRASS_BLADES_PER_ANCHOR + far_n * far_n * 4
+}
+
+/// Total persistent anchors across Ring 0 and Ring 1.
+fn grass_total_anchors() -> u32 {
+    let near_n = grass_near_grid_n(GRASS_GRID_N);
+    near_n * near_n * 2
+}
+
+/// Render settings for the multi-biome terrain scenes: starts from the quality preset but disables Kestrel's
+/// desert-compound dust overlay and dirt skirt (which otherwise paint beige stripes across green hills).
+pub fn terrain_render_settings(preset: QualityPreset) -> RenderSettings {
+    let mut settings = RenderSettings::preset(preset);
+    settings.material.dust = 0.0;
+    settings.material.skirt = 0.0;
+    settings
+}
 
 /// One named camera shot. `eye_xz`/`target_xz` are world metres; the heights are evaluated against
 /// `WorldTerrain::sample_height` each time so a camera never starts underground.
@@ -345,7 +371,7 @@ fn terrain_pbr_texture(size: u32) -> textures::PbrSet {
     let mut albedo = TextureData::new(n as u32, n as u32, TextureKind::Srgb);
     let mut normal = TextureData::new(n as u32, n as u32, TextureKind::Linear);
     let mut orm = TextureData::new(n as u32, n as u32, TextureKind::Linear);
-    const NORMAL_STRENGTH: f32 = 1.8;
+    const NORMAL_STRENGTH: f32 = 0.65;
     for y in 0..n as i32 {
         for x in 0..n as i32 {
             let hc = at(x, y);
@@ -1229,17 +1255,8 @@ fn camera_from_route(terrain: &WorldTerrain, route: &Route, dist: f64) -> Camera
 }
 
 pub fn run_capture(cli: &Cli, view_names: &[String], out: &std::path::Path, warmup: u32) -> Result<(), String> {
-    // Dump the procedural 2x2 grass tuft contact sheet for direct visual inspection (review6).
-    let atlas_path = std::env::var("NOCTURNE_DUMP_GRASS_TUFTS")
-        .ok()
-        .filter(|p| !p.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| out.join("tufts_atlas.png"));
-    let atlas = nocturne_render::passes::grass::debug_tuft_contact_sheet();
-    crate::modes::capture::write_png(&atlas_path, atlas.width, atlas.height, &atlas.pixels)?;
-    println!("dumped grass tuft atlas ({}x{}) -> {}", atlas.width, atlas.height, atlas_path.display());
     let (w, h) = cli.size.unwrap_or((1280, 800));
-    let mut settings = RenderSettings::preset(cli.preset.unwrap_or(QualityPreset::High));
+    let mut settings = terrain_render_settings(cli.preset.unwrap_or(QualityPreset::High));
     if let Some(d) = cli.debug_view {
         settings.debug_view = d;
     }
@@ -1291,13 +1308,13 @@ pub fn run_capture(cli: &Cli, view_names: &[String], out: &std::path::Path, warm
             st.instances_culled
         );
         println!(
-            "  foliage {}: {} foliage tiles, {} 3D foliage instances, {} impostor instances, {} grass blades ({} tussock anchors), {} grass rebuilds",
+            "  foliage {}: {} foliage tiles, {} 3D foliage instances, {} impostor instances, {} grass blades ({} anchors), {} grass rebuilds",
             name,
             scene.last_foliage_tiles,
             scene.last_foliage_instances,
             scene.last_impostor_instances,
-            GRASS_GRID_N * GRASS_GRID_N * GRASS_BLADES_PER_TUSSOCK,
-            GRASS_GRID_N * GRASS_GRID_N,
+            grass_total_blades(),
+            grass_total_anchors(),
             scene.grass_rebuilds
         );
         let path = out.join(format!("{name}.png"));
@@ -1344,7 +1361,7 @@ pub fn run_capture(cli: &Cli, view_names: &[String], out: &std::path::Path, warm
 
 pub fn run_bench(cli: &Cli, seconds: f32) -> Result<(), String> {
     let (w, h) = cli.size.unwrap_or((1920, 1200));
-    let mut settings = RenderSettings::preset(cli.preset.unwrap_or(QualityPreset::High));
+    let mut settings = terrain_render_settings(cli.preset.unwrap_or(QualityPreset::High));
     if let Some(d) = cli.debug_view {
         settings.debug_view = d;
     }
@@ -1435,7 +1452,7 @@ pub fn run_bench(cli: &Cli, seconds: f32) -> Result<(), String> {
         scene.foliage_cache.active_tiles(),
         foliage_mesh_avg,
         impostor_avg,
-        GRASS_GRID_N * GRASS_GRID_N * GRASS_BLADES_PER_TUSSOCK,
+        grass_total_blades(),
         scene.grass_rebuilds,
         scene.impostor_species
     );

@@ -155,11 +155,16 @@ impl State {
         eprintln!("[kestrel] surface {:?} {:?} {}x{}", config.format, config.present_mode, config.width, config.height);
 
         let preset = cli.preset.unwrap_or(QualityPreset::High);
-        let mut settings = RenderSettings::preset(preset);
+        let mut settings = if crate::terrainscene::is_terrain_scene(cli) {
+            crate::terrainscene::terrain_render_settings(preset)
+        } else {
+            RenderSettings::preset(preset)
+        };
         settings.vsync = !cli.no_vsync;
         if let Some(d) = cli.debug_view {
             settings.debug_view = d;
         }
+        cli.apply_overrides(&mut settings);
         let mut renderer = Renderer::new(&gpu, config.format, config.width, config.height, settings);
         let scene = LabScene::new(&mut renderer, cli);
         let start = scene.start_camera();
@@ -211,7 +216,10 @@ impl State {
         let i = &self.input;
         if i.just_pressed(KeyCode::F4) {
             self.preset = self.preset.next();
-            let mut s = RenderSettings::preset(self.preset);
+            let mut s = match &self.scene {
+                LabScene::Terrain(_) => crate::terrainscene::terrain_render_settings(self.preset),
+                LabScene::General(_) => RenderSettings::preset(self.preset),
+            };
             let cur = self.renderer.settings();
             s.vsync = cur.vsync;
             s.debug_view = cur.debug_view;
