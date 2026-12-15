@@ -22,6 +22,7 @@ pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String>
 
 pub fn run(cli: &Cli, view_names: &[String], out: &Path, warmup: u32) -> Result<(), String> {
     if crate::waterscene::is_water_scene(cli) { return crate::waterscene::run_capture(cli, view_names, out, warmup); } // W4-W1
+    if crate::terrainscene::is_terrain_scene(cli) { return crate::terrainscene::run_capture(cli, view_names, out, warmup); } // W5-3c
     let (w, h) = cli.size.unwrap_or((1280, 800));
     let mut settings = RenderSettings::preset(cli.preset.unwrap_or(QualityPreset::High));
     if let Some(d) = cli.debug_view {
@@ -118,6 +119,7 @@ pub fn run(cli: &Cli, view_names: &[String], out: &Path, warmup: u32) -> Result<
 /// `--list-views`: needs the scene (level views come from the generated points of interest).
 pub fn list_views(cli: &Cli) -> Result<(), String> {
     if crate::waterscene::is_water_scene(cli) { return crate::waterscene::list_views(); } // W4-W1
+    if crate::terrainscene::is_terrain_scene(cli) { return crate::terrainscene::list_views(); } // W5-3c
     let gpu = create_device(None)?;
     let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, 64, 64, RenderSettings::preset(QualityPreset::Low));
     let mut c = cli.clone();

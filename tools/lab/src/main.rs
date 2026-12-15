@@ -8,6 +8,7 @@ mod input;
 mod levelscene;
 mod modes;
 mod scene;
+mod terrainscene; // W5-3c
 mod testscene;
 mod views;
 mod waterscene; // W4-W1

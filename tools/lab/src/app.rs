@@ -8,7 +8,7 @@ use crate::cli::Cli;
 use crate::input::Input;
 use crate::modes::bench::{self, Recorder};
 use crate::scene::Scene;
-use crate::views;
+use crate::terrainscene::TerrainScene;
 use nocturne_core::time::FixedStep;
 use nocturne_render::*;
 use std::sync::Arc;
@@ -38,13 +38,69 @@ struct App {
     error: Option<String>,
 }
 
+/// Scene wrapper so the windowed loop can drive either the generated level/test scene or the live
+/// GPU-streamed terrain scene (`--scene terrain`).
+enum LabScene {
+    General(Scene),
+    Terrain(TerrainScene),
+}
+
+impl LabScene {
+    fn new(renderer: &mut Renderer, cli: &Cli) -> Self {
+        if crate::terrainscene::is_terrain_scene(cli) {
+            LabScene::Terrain(TerrainScene::new(renderer, cli.time_of_day.unwrap_or(10.0)))
+        } else {
+            LabScene::General(Scene::new(renderer, cli))
+        }
+    }
+    fn set_time_of_day(&mut self, t: f32) {
+        match self {
+            LabScene::General(s) => s.set_time_of_day(t),
+            LabScene::Terrain(s) => s.set_time_of_day(t),
+        }
+    }
+    fn time_of_day(&self) -> f32 {
+        match self {
+            LabScene::General(s) => s.time_of_day(),
+            LabScene::Terrain(s) => s.time_of_day(),
+        }
+    }
+    fn tick(&mut self) {
+        match self {
+            LabScene::General(s) => s.tick(),
+            LabScene::Terrain(s) => s.tick(),
+        }
+    }
+    fn frame<'a>(&'a mut self, renderer: &mut Renderer, camera: Camera, alpha: f32, time: f32, dt: f32) -> RenderFrame<'a> {
+        match self {
+            LabScene::General(s) => {
+                let _ = renderer;
+                s.frame(camera, alpha, time, dt)
+            }
+            LabScene::Terrain(s) => s.frame(renderer, camera, alpha, time, dt),
+        }
+    }
+    fn start_camera(&self) -> Camera {
+        match self {
+            LabScene::General(s) => s.start_camera(),
+            LabScene::Terrain(s) => s.start_camera(),
+        }
+    }
+    fn route_camera_at(&self, sim_t: f32, secs: f32) -> Camera {
+        match self {
+            LabScene::General(s) => s.route_camera(sim_t / secs),
+            LabScene::Terrain(s) => s.bench_camera(sim_t),
+        }
+    }
+}
+
 struct State {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
     renderer: Renderer,
-    scene: Scene,
+    scene: LabScene,
     input: Input,
     cam: FlyCamera,
     step: FixedStep,
@@ -105,7 +161,7 @@ impl State {
             settings.debug_view = d;
         }
         let mut renderer = Renderer::new(&gpu, config.format, config.width, config.height, settings);
-        let scene = Scene::new(&mut renderer, cli);
+        let scene = LabScene::new(&mut renderer, cli);
         let start = scene.start_camera();
         let cam = FlyCamera::from_camera(&start);
         let bench = bench_seconds.map(|s| (Recorder::default(), s));
@@ -198,7 +254,7 @@ impl State {
         }
         let (camera, alpha, dt) = if let Some((_, secs)) = &self.bench {
             let t = self.step.sim_time() as f32;
-            (self.scene.route_camera(t / *secs), 1.0, self.step.dt())
+            (self.scene.route_camera_at(t, *secs), 1.0, self.step.dt())
         } else {
             let dt = real_dt.min(0.1) as f32;
             self.cam.update(&self.input, dt);
@@ -217,7 +273,7 @@ impl State {
         };
         let view = tex.texture.create_view(&Default::default());
         let t0 = Instant::now();
-        let frame = self.scene.frame(camera, alpha, time, dt);
+        let frame = self.scene.frame(&mut self.renderer, camera, alpha, time, dt);
         let stats = self.renderer.render(&frame, &view);
         self.window.pre_present_notify();
         self.gpu.queue.present(tex);

@@ -263,6 +263,13 @@ impl Renderer {
         self.pool.upload_lods(&self.device, &self.queue, lods)
     }
 
+    /// Replace an existing mesh's geometry in place, reusing its fixed vertex/index slot via `queue.write_buffer`.
+    /// Bounds, centre and radius are refreshed for culling. Fails without touching anything when the mesh is too
+    /// large for the slot (`MeshId` is invalid, or it needs more vertices or indices than the original upload).
+    pub fn update_mesh(&mut self, id: MeshId, mesh: &MeshData) -> Result<(), String> {
+        self.pool.update_in_place(&self.queue, id, mesh)
+    }
+
     /// Announce how many materials are about to be created so the texture arrays are allocated once at the right
     /// size (otherwise they grow in steps of 8 layers with a GPU copy each time).
     pub fn reserve_materials(&mut self, count: u32) {
@@ -681,5 +688,79 @@ impl Renderer {
             output_size: self.output_size,
         };
         (stats, pixels)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::QualityPreset;
+    use glam::Vec3;
+    use nocturne_core::MeshData;
+
+    fn tri_mesh(offset: f32, scale: f32, n: usize) -> MeshData {
+        let mut m = MeshData::default();
+        for i in 0..n {
+            let p = if i < 3 { Vec3::new(offset + (i == 1) as i32 as f32 * scale, 0.0, (i == 2) as i32 as f32 * scale) } else { Vec3::new(offset + scale, scale, 1.0) };
+            m.positions.push(p.to_array());
+            m.normals.push([0.0, 0.0, 1.0]);
+            m.tangents.push([1.0, 0.0, 0.0, 1.0]);
+            m.uvs.push([0.0, 0.0]);
+            m.colors.push([1.0; 4]);
+        }
+        m.indices = vec![0, 1, 2];
+        m
+    }
+
+    #[test]
+    fn update_mesh_reuses_slot_and_rejects_oversized() {
+        let gpu = match crate::create_device(None) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("SKIP (no GPU): {e}");
+                return;
+            }
+        };
+        let mut r = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, 64, 64, RenderSettings::preset(QualityPreset::Low));
+        let id = r.upload_mesh(&tri_mesh(0.0, 2.0, 3));
+        let count = r.mesh_count();
+        let before = *r.pool.get(id).expect("uploaded mesh record");
+        assert_eq!(before.lods[0].vertex_cap, 3);
+        assert_eq!(before.lods[0].index_cap, 3);
+        assert_eq!(before.lods[0].base_vertex, 0);
+        assert_eq!(before.lods[0].first_index, 0);
+
+        // Same vertex/index count, moved and rescaled: writes into the same slot and refreshes bounds.
+        r.update_mesh(id, &tri_mesh(10.0, 4.0, 3)).expect("in-place update");
+        let after = *r.pool.get(id).expect("updated mesh record");
+        assert_eq!(r.mesh_count(), count, "update_mesh must not add pool entries");
+        assert_eq!(after.lods[0].base_vertex, before.lods[0].base_vertex);
+        assert_eq!(after.lods[0].first_index, before.lods[0].first_index);
+        assert_eq!(after.lods[0].index_count, 3);
+        assert_eq!(after.lods[0].vertex_cap, 3);
+        assert_eq!(after.lods[0].index_cap, 3);
+        assert!((after.bounds.min.x - 10.0).abs() < 1e-5, "{:?}", after.bounds);
+        assert!((after.bounds.max.x - 14.0).abs() < 1e-5, "{:?}", after.bounds);
+        assert!((after.center - Vec3::new(12.0, 0.0, 2.0)).length() < 1e-5, "{:?}", after.center);
+        assert!(after.radius > before.radius, "radius {} -> {}", before.radius, after.radius);
+
+        // A smaller mesh reuses the slot and lowers index_count without shrinking caps.
+        r.update_mesh(id, &tri_mesh(10.0, 4.0, 3)).expect("same-size update");
+        let mut fewer = tri_mesh(1.0, 1.0, 3);
+        fewer.indices.clear();
+        r.update_mesh(id, &fewer).expect("empty-index update reuses slot");
+        let empty = *r.pool.get(id).expect("record");
+        assert_eq!(empty.lods[0].index_count, 0);
+        assert_eq!(r.mesh_count(), count);
+
+        // An oversized mesh is rejected cleanly and the existing record is left unchanged.
+        let err = r.update_mesh(id, &tri_mesh(0.0, 1.0, 4)).expect_err("4 vertices exceed the 3-vertex slot");
+        assert!(err.contains("slot"), "{err}");
+        let still = *r.pool.get(id).expect("record");
+        assert_eq!(still.lods[0].index_count, 0, "failed update must not touch the record");
+        assert!((still.bounds.min.x - 1.0).abs() < 1e-5);
+        assert_eq!(r.mesh_count(), count);
+        assert!(r.update_mesh(MeshId(999), &tri_mesh(0.0, 1.0, 3)).is_err(), "invalid MeshId rejected");
+        assert_eq!(gpu.errors(), 0);
     }
 }

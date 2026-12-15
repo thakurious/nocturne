@@ -98,6 +98,13 @@ impl Recorder {
     }
 
 
+    /// Standard JSON object plus extra `"key": value` fields (already JSON-formatted) inserted before the closing brace.
+    pub fn json_with_extra(&self, adapter: &str, settings: &RenderSettings, size: (u32, u32), render_size: (u32, u32), seconds: f32, windowed: bool, extra_fields: &str) -> String {
+        let base = self.json(adapter, settings, size, render_size, seconds, windowed);
+        let trimmed = base.strip_suffix('}').unwrap_or(&base);
+        format!("{trimmed}, {extra_fields}}}")
+    }
+
     pub fn json(&self, adapter: &str, settings: &RenderSettings, size: (u32, u32), render_size: (u32, u32), seconds: f32, windowed: bool) -> String {
         let n = self.frame_ms.len().max(1);
         let mut sorted = self.frame_ms.clone();
@@ -131,6 +138,7 @@ impl Recorder {
 /// Offscreen benchmark (default).
 pub fn run(cli: &Cli, seconds: f32) -> Result<(), String> {
     if crate::waterscene::is_water_scene(cli) { return crate::waterscene::run_bench(cli, seconds); } // W4-W1
+    if crate::terrainscene::is_terrain_scene(cli) { return crate::terrainscene::run_bench(cli, seconds); } // W5-3c
     let (w, h) = cli.size.unwrap_or((1920, 1200));
     let mut settings = RenderSettings::preset(cli.preset.unwrap_or(QualityPreset::High));
     if let Some(d) = cli.debug_view {

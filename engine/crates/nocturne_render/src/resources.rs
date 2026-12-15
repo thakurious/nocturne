@@ -62,6 +62,10 @@ pub struct LodRange {
     pub first_index: u32,
     pub index_count: u32,
     pub base_vertex: i32,
+    /// Vertex slots allocated for this level at upload; `update_in_place` may not exceed it.
+    pub vertex_cap: u32,
+    /// Index slots allocated for this level at upload; `update_in_place` may not exceed it.
+    pub index_cap: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -153,48 +157,51 @@ impl MeshPool {
     }
 
     fn upload_level(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mesh: &MeshData) -> (LodRange, Aabb, Vec3, f32) {
-        let mut m = mesh.clone();
-        m.fill_missing();
-        let n = m.positions.len();
-        // Defensive: drop triangles that reference missing vertices rather than crash the GPU.
-        let mut indices: Vec<u32> = Vec::with_capacity(m.indices.len());
-        for tri in m.indices.chunks_exact(3) {
-            if tri.iter().all(|&i| (i as usize) < n) {
-                indices.extend_from_slice(tri);
-            }
-        }
-        if indices.len() != m.indices.len() {
-            eprintln!("[nocturne_render] upload_mesh: dropped {} out-of-range indices", m.indices.len() - indices.len());
-        }
-        let mut verts = Vec::with_capacity(n);
-        let mut bounds = Aabb::EMPTY;
-        for i in 0..n {
-            let p = m.positions[i];
-            bounds.grow(Vec3::from_array(p));
-            let nr = m.normals[i];
-            let t = m.tangents[i];
-            let c = m.colors[i];
-            verts.push(Vertex {
-                pos: p,
-                normal: [snorm16(nr[0]), snorm16(nr[1]), snorm16(nr[2]), 0],
-                tangent: [snorm16(t[0]), snorm16(t[1]), snorm16(t[2]), if t[3] < 0.0 { -32767 } else { 32767 }],
-                uv: m.uvs[i],
-                color: [unorm8(c[0]), unorm8(c[1]), unorm8(c[2]), unorm8(c[3])],
-            });
-        }
-        if n == 0 {
-            bounds = Aabb::new(Vec3::ZERO, Vec3::ZERO);
-        }
-        let center = bounds.center();
-        let radius = m.positions.iter().map(|p| (Vec3::from_array(*p) - center).length()).fold(0.0f32, f32::max);
-
+        let (verts, indices, bounds, center, radius) = pack_mesh(mesh);
+        let n = verts.len();
         self.ensure_capacity(device, queue, n as u64, indices.len() as u64);
         queue.write_buffer(&self.vbuf, self.vcount * VERTEX_STRIDE, bytemuck::cast_slice(&verts));
         queue.write_buffer(&self.ibuf, self.icount * 4, bytemuck::cast_slice(&indices));
-        let range = LodRange { first_index: self.icount as u32, index_count: indices.len() as u32, base_vertex: self.vcount as i32 };
+        let range = LodRange {
+            first_index: self.icount as u32,
+            index_count: indices.len() as u32,
+            base_vertex: self.vcount as i32,
+            vertex_cap: n as u32,
+            index_cap: indices.len() as u32,
+        };
         self.vcount += n as u64;
         self.icount += indices.len() as u64;
         (range, bounds, center, radius)
+    }
+
+    /// Overwrite an existing mesh's LOD 0 slots in place without growing the buffers or changing its `MeshId`.
+    /// Returns `Err` (leaving the mesh untouched) when the new mesh needs more vertices or indices than its
+    /// upload-time slot, so neighbouring meshes in the shared buffers are never overwritten.
+    pub fn update_in_place(&mut self, queue: &wgpu::Queue, id: MeshId, mesh: &MeshData) -> Result<(), String> {
+        let rec = self.meshes.get_mut(id.0 as usize).ok_or_else(|| format!("update_mesh: invalid MeshId({})", id.0))?;
+        let (verts, indices, bounds, center, radius) = pack_mesh(mesh);
+        let (nv, ni) = (verts.len() as u32, indices.len() as u32);
+        let range = &mut rec.lods[0];
+        if nv > range.vertex_cap || ni > range.index_cap {
+            return Err(format!(
+                "update_mesh: mesh needs {nv} vertices / {ni} indices, slot MeshId({}) holds {} / {}",
+                id.0, range.vertex_cap, range.index_cap
+            ));
+        }
+        if range.base_vertex < 0 {
+            return Err(format!("update_mesh: MeshId({}) has a negative base vertex", id.0));
+        }
+        if !verts.is_empty() {
+            queue.write_buffer(&self.vbuf, range.base_vertex as u64 * VERTEX_STRIDE, bytemuck::cast_slice(&verts));
+        }
+        if !indices.is_empty() {
+            queue.write_buffer(&self.ibuf, range.first_index as u64 * 4, bytemuck::cast_slice(&indices));
+        }
+        range.index_count = ni;
+        rec.bounds = bounds;
+        rec.center = center;
+        rec.radius = radius;
+        Ok(())
     }
 
     fn ensure_capacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, add_v: u64, add_i: u64) {
@@ -223,6 +230,45 @@ impl MeshPool {
         }
         queue.submit([enc.finish()]);
     }
+}
+
+/// Convert a CPU `MeshData` into GPU vertices and cleaned triangle indices, with cached bounds and sphere.
+fn pack_mesh(mesh: &MeshData) -> (Vec<Vertex>, Vec<u32>, Aabb, Vec3, f32) {
+    let mut m = mesh.clone();
+    m.fill_missing();
+    let n = m.positions.len();
+    // Defensive: drop triangles that reference missing vertices rather than crash the GPU.
+    let mut indices: Vec<u32> = Vec::with_capacity(m.indices.len());
+    for tri in m.indices.chunks_exact(3) {
+        if tri.iter().all(|&i| (i as usize) < n) {
+            indices.extend_from_slice(tri);
+        }
+    }
+    if indices.len() != m.indices.len() {
+        eprintln!("[nocturne_render] upload_mesh: dropped {} out-of-range indices", m.indices.len() - indices.len());
+    }
+    let mut verts = Vec::with_capacity(n);
+    let mut bounds = Aabb::EMPTY;
+    for i in 0..n {
+        let p = m.positions[i];
+        bounds.grow(Vec3::from_array(p));
+        let nr = m.normals[i];
+        let t = m.tangents[i];
+        let c = m.colors[i];
+        verts.push(Vertex {
+            pos: p,
+            normal: [snorm16(nr[0]), snorm16(nr[1]), snorm16(nr[2]), 0],
+            tangent: [snorm16(t[0]), snorm16(t[1]), snorm16(t[2]), if t[3] < 0.0 { -32767 } else { 32767 }],
+            uv: m.uvs[i],
+            color: [unorm8(c[0]), unorm8(c[1]), unorm8(c[2]), unorm8(c[3])],
+        });
+    }
+    if n == 0 {
+        bounds = Aabb::new(Vec3::ZERO, Vec3::ZERO);
+    }
+    let center = bounds.center();
+    let radius = m.positions.iter().map(|p| (Vec3::from_array(*p) - center).length()).fold(0.0f32, f32::max);
+    (verts, indices, bounds, center, radius)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1215,5 +1261,20 @@ mod tests {
         let r = resample_square(&t, 8);
         assert_eq!(r.len(), 8 * 8 * 4);
         assert_eq!(&r[0..4], &[10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn pack_mesh_fills_missing_and_drops_bad_indices() {
+        let mut m = MeshData::default();
+        m.positions = vec![[1.0, 2.0, 3.0], [-1.0, 0.0, 5.0]];
+        m.indices = vec![0, 1, 2, 0, 1, 0];
+        let (verts, indices, bounds, center, radius) = pack_mesh(&m);
+        assert_eq!(verts.len(), 2);
+        assert_eq!(verts[0].normal[1], 32767, "missing normals filled with +Y");
+        assert_eq!(indices, vec![0, 1, 0], "triangle referencing vertex 2 dropped");
+        assert_eq!(bounds.min, Vec3::new(-1.0, 0.0, 3.0));
+        assert_eq!(bounds.max, Vec3::new(1.0, 2.0, 5.0));
+        assert_eq!(center, Vec3::new(0.0, 1.0, 4.0));
+        assert!((radius - 3.0f32.sqrt()).abs() < 1e-5);
     }
 }

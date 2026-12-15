@@ -19,6 +19,7 @@ impl Renderer {
   pub fn settings(&self) -> &RenderSettings;  pub fn set_settings(&mut self, s: RenderSettings);   // applied next frame
   pub fn upload_mesh(&mut self, mesh: &MeshData) -> MeshId;
   pub fn upload_mesh_lods(&mut self, lods: &[&MeshData]) -> MeshId;                              // LOD0 first, max 4
+  pub fn update_mesh(&mut self, id: MeshId, mesh: &MeshData) -> Result<(), String>;              // in-place slot reuse; Err if larger than upload
   pub fn create_material(&mut self, desc: &MaterialDesc) -> MaterialId;
   pub fn render(&mut self, frame: &RenderFrame, target: &wgpu::TextureView) -> FrameStats;
   pub fn render_to_rgba8(&mut self, frame: &RenderFrame) -> Vec<u8>;                             // sRGB bytes, output size
@@ -28,7 +29,9 @@ impl Renderer {
 }
 ```
 Deviations from ARCHITECTURE 5.5: `create_instance`/`create_device_with` exist because a surface must be created from the same
-instance as the adapter; `upload_mesh_lods`, `reset_history`, sync-timing helpers added. `Renderer::new` panics (with a file:line
+instance as the adapter; `upload_mesh_lods`, `update_mesh`, `reset_history`, sync-timing helpers added. `update_mesh` overwrites an
+existing mesh's LOD 0 vertex/index slot via `queue.write_buffer` (bounded by the upload-time capacities in `LodRange`), refreshes its
+bounds and rejects an oversized mesh with `Err` without touching neighbouring slots or changing `mesh_count()`. `Renderer::new` panics (with a file:line
 shader message) if a shader fails to compile; wgpu validation errors panic via the uncaptured-error handler (set `NOCTURNE_WGPU_LENIENT=1`
 to log instead; `Gpu::errors()` counts them).
 

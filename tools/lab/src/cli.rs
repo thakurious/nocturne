@@ -27,6 +27,10 @@ pub struct Cli {
     pub time_of_day: Option<f32>,
     /// Use the synthetic foundation test scene instead of the generated level.
     pub scene_test: bool,
+    /// Use the live GPU-streamed 5 x 5 km dynamic terrain scene (`--scene terrain`).
+    pub scene_terrain: bool,
+    /// `--bench --pipelined`: keep 2 frames in flight like the windowed game (no per-frame wait).
+    pub pipelined: bool,
     /// Material texture edge length for the generated level (256, 512, 1024, 2048).
     pub texture_size: u32,
     /// `--set key=value` overrides applied on top of the preset (ablation runs).
@@ -105,9 +109,10 @@ pub const USAGE: &str = "nocturne_lab [OPTIONS]
   --bc-report                    compress the level's materials (no GPU): PSNR / angular error, encode time, cache check
   --fx SCENARIO                  effects + HUD demo (--out DIR --size WxH --warmup N); scenarios:
                                     firefight, explosion, sparks, sand, hud, menu-spawn, menu-sandbox, help, pause
-common: --scene level|test (default level)   --tex 256|512|1024|2048 (level texture size, default 512)
+common: --scene level|test|water|terrain (default level)   --tex 256|512|1024|2048 (level texture size, default 512)
         --preset low|medium|high|ultra   --debug-view lit|albedo|normals|roughness|metallic|depth|velocity|ao|batch
-        --time-of-day H   --no-vsync   --exit-after FRAMES (windowed runs: quit by itself, never grabs the mouse)";
+        --time-of-day H   --no-vsync   --drs on|off   --pipelined (2 frames in flight)
+        --exit-after FRAMES (windowed runs: quit by itself, never grabs the mouse)";
 
 fn parse_size(s: &str) -> Result<(u32, u32), String> {
     let (w, h) = s.split_once(['x', 'X']).ok_or_else(|| format!("bad --size '{s}', expected WxH"))?;
@@ -119,7 +124,7 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
 }
 
 pub fn parse(args: &[String]) -> Result<Cli, String> {
-    let mut cli = Cli { mode: Mode::Play, size: None, preset: None, debug_view: None, exit_after: None, no_vsync: false, time_of_day: None, scene_test: false, texture_size: 512, overrides: Vec::new(), ab: Vec::new(), converge: 8, seq_frames: 0, seq_yaw: 4.0 };
+    let mut cli = Cli { mode: Mode::Play, size: None, preset: None, debug_view: None, exit_after: None, no_vsync: false, time_of_day: None, scene_test: false, scene_terrain: false, pipelined: false, texture_size: 512, overrides: Vec::new(), ab: Vec::new(), converge: 8, seq_frames: 0, seq_yaw: 4.0 };
     let (mut capture, mut bench, mut list, mut bc_report, mut fx) = (None::<Vec<String>>, false, false, false, None::<String>);
     let (mut out, mut warmup, mut seconds, mut windowed) = (PathBuf::from("captures"), 30u32, 10.0f32, false);
     let mut it = args.iter();
@@ -147,13 +152,26 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--list-views" => list = true,
             "--bc-report" => bc_report = true,
             "--fx" => fx = Some(val(&mut it, a)?),
+            "--pipelined" => cli.pipelined = true,
+            "--drs" => {
+                let v = val(&mut it, a)?;
+                let on = match v.as_str() {
+                    "on" | "1" | "true" => true,
+                    "off" | "0" | "false" => false,
+                    _ => return Err(format!("--drs expects on|off, got '{v}'")),
+                };
+                cli.overrides.push(("drs".to_string(), if on { 1.0 } else { 0.0 }));
+            }
             "--scene" => {
                 let v = val(&mut it, a)?;
+                cli.overrides.retain(|(k, _)| k != "__scene_water");
+                cli.scene_terrain = false;
                 cli.scene_test = match v.as_str() {
                     "test" => true,
                     "level" => false,
                     "water" => { cli.overrides.push(("__scene_water".to_string(), 1.0)); false } // W4-W1
-                    _ => return Err(format!("unknown scene '{v}' (test|level)")),
+                    "terrain" => { cli.scene_terrain = true; false } // W5-3c
+                    _ => return Err(format!("unknown scene '{v}' (test|level|water|terrain)")),
                 };
             }
             "--set" => {
@@ -205,6 +223,16 @@ mod tests {
         assert!(matches!(c.mode, Mode::Capture { ref views, .. } if views == &["overview", "lights"]));
         assert_eq!(c.size, Some((640, 400)));
         assert_eq!(c.preset, Some(QualityPreset::Low));
+    }
+    #[test]
+    fn terrain_scene_and_bench_flags_parse() {
+        let c = p("--scene terrain --capture mountains --pipelined --drs off --bench --seconds 4").unwrap();
+        assert!(c.scene_terrain);
+        assert!(c.pipelined);
+        assert!(c.overrides.iter().any(|(k, v)| k == "drs" && *v == 0.0));
+        assert!(matches!(c.mode, Mode::Capture { .. }));
+        assert!(!p("--scene water --capture sea_horizon").unwrap().scene_terrain);
+        assert!(p("--scene dunes").is_err());
     }
     #[test]
     fn bad_args_error() {
