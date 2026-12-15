@@ -41,6 +41,8 @@ pub struct Cli {
     pub fov: Option<f32>,
     /// `--no-viewmodel`: hide the weapon (named level views hide it anyway).
     pub no_viewmodel: bool,
+    /// `--bench --pipelined`: offscreen bench that keeps 2 frames in flight like the windowed game (no `wait_idle`).
+    pub pipelined: bool,
 }
 
 pub const USAGE: &str = "kestrel [OPTIONS]
@@ -49,6 +51,7 @@ pub const USAGE: &str = "kestrel [OPTIONS]
                                  --script NAME[:TICKS] runs a scripted input sequence first (see --list-scripts)
   --bench                        scripted route benchmark WITH the sim and a scripted firefight; one JSON object
                                  (--seconds S --size WxH --preset P --windowed --script NAME)
+                                 --pipelined: 2 frames in flight like the game (frame pacing); default waits for the GPU every frame
   --headless-sim --ticks N [--bot]   full sim, no GPU, no audio; prints JSON, exit 1 on failed invariants
   --list-views                   print the named camera views
   --list-scripts                 print the scripted sequences
@@ -86,6 +89,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
         sensitivity: None,
         fov: None,
         no_viewmodel: false,
+        pipelined: false,
     };
     let (mut capture, mut bench, mut list, mut list_scripts, mut headless, mut selftest) = (None::<Vec<String>>, false, false, false, false, false);
     let (mut out, mut warmup, mut seconds, mut windowed) = (PathBuf::from("captures"), 30u32, 10.0f32, false);
@@ -124,6 +128,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--sens" => cli.sensitivity = Some(val(&mut it, a)?.parse().map_err(|_| "bad --sens")?),
             "--fov" => cli.fov = Some(val(&mut it, a)?.parse().map_err(|_| "bad --fov")?),
             "--no-viewmodel" => cli.no_viewmodel = true,
+            "--pipelined" => cli.pipelined = true,
             "--drs" => {
                 cli.drs = Some(match val(&mut it, a)?.as_str() {
                     "on" | "1" | "true" => true,

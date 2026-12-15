@@ -121,7 +121,7 @@ pub fn run(cli: &Cli, seconds: f32) -> Result<(), String> {
     apply_list(&cli.overrides, &mut settings);
     let gpu = create_device(None)?;
     let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, w, h, settings);
-    renderer.set_sync_timings(true);
+    renderer.set_sync_timings(!cli.pipelined); // pipelined: per-pass GPU ms arrive a few frames late, nothing waits
     let mut game: Game = crate::modes::make_game(&mut renderer, cli, None);
     game.set_manual_stepping();
     game.force_viewmodel = true;
@@ -152,6 +152,13 @@ pub fn run(cli: &Cli, seconds: f32) -> Result<(), String> {
     let ab = !cli.ab.is_empty();
     let sim_start = game.stats.sim_ms_sum;
     let _ = sim_start;
+    // Pipelined pacing: the game keeps up to MAX_IN_FLIGHT frames queued (CPU prepares N+1 while the GPU draws N). The frame time
+    // is then the wall interval between frames, not CPU + GPU added together (docs/ENGINE_REVIEW.md section 1).
+    const MAX_IN_FLIGHT: usize = 2;
+    let pipelined = cli.pipelined;
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut submitted = 0usize;
+    let mut last = Instant::now();
     for fi in 0..total {
         let arm_b = ab && fi >= WARMUP_FRAMES && ((fi - WARMUP_FRAMES) / 12) % 2 == 1;
         if ab && (fi == 0 || fi >= WARMUP_FRAMES && (fi - WARMUP_FRAMES) % 12 == 0) {
@@ -170,9 +177,25 @@ pub fn run(cli: &Cli, seconds: f32) -> Result<(), String> {
         let cam = if k < PLAYER_VIEW_FRAMES { None } else { Some(route_camera(&route, (k - PLAYER_VIEW_FRAMES) as f32 / ((seconds * 60.0) - PLAYER_VIEW_FRAMES as f32).max(1.0), 75.0)) };
         let frame = game.frame(&renderer, 1.0, kiln_core::SIM_DT, kiln_core::SIM_DT, cam, (w, h));
         let stats = renderer.render(&frame, &view);
-        renderer.wait_idle();
+        let ms = if pipelined {
+            submitted += 1;
+            let d = done.clone();
+            renderer.queue().on_submitted_work_done(move || {
+                d.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            });
+            while submitted - done.load(std::sync::atomic::Ordering::Acquire) > MAX_IN_FLIGHT {
+                let _ = renderer.device().poll(wgpu::PollType::Poll);
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+            let now = Instant::now();
+            let ms = now.duration_since(last).as_secs_f32() * 1000.0;
+            last = now;
+            ms
+        } else {
+            renderer.wait_idle();
+            t0.elapsed().as_secs_f32() * 1000.0
+        };
         game.last_perf = Some(stats.clone());
-        let ms = t0.elapsed().as_secs_f32() * 1000.0;
         let scale = stats.render_size.0 as f32 / w as f32;
         if arm_b {
             rec_b.seen = WARMUP_FRAMES + 1;
@@ -183,7 +206,8 @@ pub fn run(cli: &Cli, seconds: f32) -> Result<(), String> {
     }
     let errs = gpu.errors();
     let extra = format!(
-        "\"script\": \"{}\", \"sim\": {{\"ticks\": {}, \"entities_last\": {}, \"machines_alive_last\": {}, \"kills_last\": {}, \"sim_reported_ms_avg\": {:.4}}}, \"muzzle_offset_m\": {{\"mean\": {:.4}, \"max\": {:.4}, \"shots\": {}, \"screen_px_mean\": {:.1}}}, ",
+        "\"pacing\": \"{}\", \"script\": \"{}\", \"sim\": {{\"ticks\": {}, \"entities_last\": {}, \"machines_alive_last\": {}, \"kills_last\": {}, \"sim_reported_ms_avg\": {:.4}}}, \"muzzle_offset_m\": {{\"mean\": {:.4}, \"max\": {:.4}, \"shots\": {}, \"screen_px_mean\": {:.1}}}, ",
+        if pipelined { "pipelined_2_in_flight" } else { "serialised_wait_idle" },
         spec,
         game.stats.ticks,
         game.snap.entities.len(),
