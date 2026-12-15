@@ -44,18 +44,24 @@ Backup bare repo: `/data/nocturne.git`. Tar snapshot before wave 5: `/data/kestr
 | W5-3e | Fix `shadows.rs` stale `WORLD_SLOT` shadows, full-horizon LOD4, ocean foam dots, crisp PBR material, engine `DynamicMeshPool`, `ENGINE_GUIDE` + sample | `docs/wave5/W5-3e-terrain-shadows-horizon-and-docs.md` | done (`ec5cfaf`, 134 render + 6 sample tests, full horizon, 96.6 FPS) |
 | W5-3f | Eliminate macro/micro terrain tiling patterns & domain-warp biome borders | `docs/wave5/W5-3f-terrain-tiling-and-borders.md` | done (86.14 FPS @ 1920×1200, p99 16.58 ms, all 8 captures verified) |
 
-### Batch 2 (Engine extraction — running in parallel, strictly disjoint files)
+### Batch 2 (Engine extraction — complete!)
 | ID | Task | Spec | Status |
 |---|---|---|---|
-| W5-4 | `nocturne_platform` crate (surface, rebindable action input, paths) + `wgpu::Backends::PRIMARY` / `GpuCapabilities` (Linux/Windows/macOS) | `docs/wave5/W5-4-platform-and-backends.md` | running |
-| W5-5 | `nocturne_app` crate (fixed-step loop, deterministic PNG capture, unified `BenchRecorder`/`PacingController`, common CLI parsers; rewire `nocturne_lab`) | `docs/wave5/W5-5-app-crate.md` | running |
-| W5-6 | Separate `kestrel_content` out of `nocturne_procgen` (move `level/`, `texgen/recipes.rs`, `meshkit/kit/` to `games/kestrel/crates/kestrel_content/`) | `docs/wave5/W5-6-kestrel-content-split.md` | running |
-| Research | Foliage & rocks deep survey (Blueprint Bin vegetation guides, ProcThreeTree 1,444-species audit, SeedRock, Poly Haven, GPU Bézier grass, octahedral impostors) | `docs/wave5/RESEARCH-foliage-and-rocks.md` | ready for owner review |
+| W5-4 | `nocturne_platform` crate (surface, rebindable action input, paths) + `wgpu::Backends::PRIMARY` / `GpuCapabilities` (Linux/Windows/macOS) | `docs/wave5/W5-4-platform-and-backends.md` | done (`d8b4f3c`, 21+136+85 tests) |
+| W5-5 | `nocturne_app` crate (fixed-step loop, deterministic PNG capture, unified `BenchRecorder`/`PacingController`, common CLI parsers; rewire `nocturne_lab`) | `docs/wave5/W5-5-app-crate.md` | done (`ac29609`, 30+16 tests) |
+| W5-6 | Separate `kestrel_content` out of `nocturne_procgen` (move `level/`, `texgen/recipes.rs`, `meshkit/kit/` to `games/kestrel/crates/kestrel_content/`) | `docs/wave5/W5-6-kestrel-content-split.md` | done (`4754b9a`, 33+27 tests, engine 100% Kestrel-free) |
+| Research | Foliage & rocks deep survey (Blueprint Bin vegetation guides, ProcThreeTree 1,444-species audit, SeedRock, Poly Haven, GPU Bézier grass, octahedral impostors) | `docs/wave5/RESEARCH-foliage-and-rocks.md` | **approved by owner (15 Dec 2026)** — hybrid ProcThreeTree + Blueprint Bin guides |
 
-### Batch 3 (Planned — 5×5 km testbed world, culling, nav, world & facade)
+### Batch 3 (Multi-Biome Foliage, Grass, Impostors & Rocks — Batch 3a running now)
+Strict anti-flicker & optimization gates: mip alpha-coverage preservation (no distant crown thinning/strobing), stable world-locked instance IDs + dithered LOD/impostor cross-fade with hysteresis (no density-change popping), TAA wind motion vectors (`_WIND` -> `InstanceFlags::WIND`), toroidal world-locked GPU Bézier grass (zero alpha overdraw, zero crawling), and 60+ FPS @ 1920×1200 on Arc 140V.
+| ID | Task | Spec | Status |
+|---|---|---|---|
+| W5-7 | `nocturne_foliage` (data-driven `FoliageBlueprint`, seeded per-tile Poisson scatter per `hungryproton-scatter`, road/water/pad/slope exclusion) + 6 new multi-biome `ProcThreeTree` exports | `docs/wave5/W5-7-foliage-scatter-and-assets.md` | running |
+| W5-8 | Anti-flicker mip alpha-coverage preservation + GPU Toroidal Bézier Grass pass in `nocturne_render` (`brunosimon/folio-2025` + *Ghost of Tsushima*, sun/shadow/wind/TAA velocities) | `docs/wave5/W5-8-gpu-grass-and-mip-coverage.md` | running |
+| W5-9 | Hemisphere Octahedral Impostor baker & renderer (`tree-impostor-capture--samg-coder-procthreetree`) + dithered LOD cross-fade + wire foliage, GPU grass & impostors into live 5×5 km `--scene terrain` + motion-sequence flicker audit | next after 3a | planned |
+
+### Batch 4 (Planned — World, Facade, Upscaling, Nav & CLI)
 | ID | Task | Notes |
 |---|---|---|
-| W5-7 | `nocturne_world` (entity storage spike + unified scene description) + `nocturne` facade crate | Games link only `nocturne` |
-| W5-8 | GPU-driven culling / Hi-Z occlusion + octahedral impostors (ROADMAP 5.3) | Compute frustum + depth pyramid culling; Metal fallback path |
-| W5-9 | Tiled navmesh (`navmesh-rs` adoption, ROADMAP 5.5) + 5×5 km `games/testbed` program (ROADMAP §11) | Multi-biome streaming world with roads, scatter, free camera |
-| W5-10 | `nocturne` CLI (`tools/cli/`, JSON envelope + acceptance gate, ROADMAP 5.9) + Effekseer-class effects comparison (D13) | Agent interface + measured effects bar |
+| W5-10 | Temporal upscaling (High preset ~80% → 1920×1200) + pass-budget shrink (AO/clouds/post) | Measured with `--ab` bench + FLIP comparison |
+| W5-11 | `nocturne_world` + `nocturne` facade crate + `nocturne` CLI (`tools/cli/`, ROADMAP 5.9) + tiled navmesh (`navmesh-rs`, ROADMAP 5.5) | Games link only `nocturne` |

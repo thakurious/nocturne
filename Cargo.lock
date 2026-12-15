@@ -1144,6 +1144,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nocturne_foliage"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "nocturne_core",
+ "nocturne_terrain",
+]
+
+[[package]]
 name = "nocturne_gameplay"
 version = "0.1.0"
 dependencies = [
@@ -1163,8 +1172,10 @@ dependencies = [
  "kestrel_proto",
  "nocturne_ai",
  "nocturne_app",
+ "nocturne_asset",
  "nocturne_audio",
  "nocturne_core",
+ "nocturne_foliage",
  "nocturne_physics",
  "nocturne_procgen",
  "nocturne_render",

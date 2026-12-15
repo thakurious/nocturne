@@ -24,6 +24,7 @@ members = [
     "engine/crates/nocturne_platform",
     "engine/crates/nocturne_app",
     "games/kestrel/crates/kestrel_content",
+    "engine/crates/nocturne_foliage",
 ]
 
 [workspace.package]
@@ -64,6 +65,7 @@ nocturne_gameplay = { path = "engine/crates/nocturne_gameplay" }
 nocturne_terrain = { path = "engine/crates/nocturne_terrain" }
 nocturne_platform = { path = "engine/crates/nocturne_platform" }
 nocturne_app = { path = "engine/crates/nocturne_app" }
+nocturne_foliage = { path = "engine/crates/nocturne_foliage" }
 kestrel_content = { path = "games/kestrel/crates/kestrel_content" }
 
 # One profile for everything: always build/test/run with --release.
