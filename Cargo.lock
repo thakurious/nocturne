@@ -786,6 +786,7 @@ dependencies = [
  "nocturne_asset",
  "nocturne_audio",
  "nocturne_core",
+ "nocturne_gameplay",
  "nocturne_physics",
  "nocturne_procgen",
  "nocturne_render",
@@ -816,6 +817,7 @@ dependencies = [
  "nocturne_core",
  "nocturne_procgen",
  "nocturne_render",
+ "nocturne_ui",
 ]
 
 [[package]]
@@ -1118,6 +1120,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nocturne_gameplay"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "nocturne_core",
+ "nocturne_render",
+]
+
+[[package]]
 name = "nocturne_lab"
 version = "0.1.0"
 dependencies = [
@@ -1186,12 +1197,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "nocturne_terrain"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "nocturne_core",
+ "nocturne_procgen",
+]
+
+[[package]]
 name = "nocturne_trace"
 version = "0.1.0"
 dependencies = [
  "glam",
  "nocturne_core",
  "nocturne_procgen",
+]
+
+[[package]]
+name = "nocturne_ui"
+version = "0.1.0"
+dependencies = [
+ "nocturne_render",
 ]
 
 [[package]]

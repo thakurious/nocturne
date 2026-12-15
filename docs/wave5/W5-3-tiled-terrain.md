@@ -1,7 +1,7 @@
 # W5-3: `nocturne_terrain` — 5×5 km multi-biome tiled terrain, `f64` world precision, quadtree LOD meshing, and background streaming
 
 Read `AGENTS.md`, `docs/WAVE5.md`, and `docs/ROADMAP.md` sections 5, 10, and 11 first.
-Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (you are running in an isolated git worktree of this repo).
+Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (shared workspace; strictly disjoint file ownership with sibling agents W5-1 and W5-2).
 
 ## Goal
 
@@ -32,9 +32,8 @@ Build the new CPU engine crate `engine/crates/nocturne_terrain/` that powers Noc
 
 ## Files you own
 
-- NEW crate: `engine/crates/nocturne_terrain/Cargo.toml`, `engine/crates/nocturne_terrain/README.md`, `engine/crates/nocturne_terrain/src/{lib,coords,biomes,roads,field,mesh,stream}.rs`
-- MODIFY: `Cargo.toml` (add `"engine/crates/nocturne_terrain"` to `[workspace].members` and `nocturne_terrain = { path = "engine/crates/nocturne_terrain" }` to `[workspace.dependencies]`)
-- Do NOT edit `nocturne_core`, `nocturne_procgen`, `nocturne_render`, `kestrel*`, or any other existing crate.
+- `engine/crates/nocturne_terrain/README.md` and `engine/crates/nocturne_terrain/src/{lib,coords,biomes,roads,field,mesh,stream}.rs` (`engine/crates/nocturne_terrain/Cargo.toml` and root `Cargo.toml` are ALREADY wired — do NOT edit root `Cargo.toml`!)
+- Do NOT edit `nocturne_core`, `nocturne_procgen`, `nocturne_render`, `nocturne_ui`, `nocturne_gameplay`, `kestrel*`, or any other existing crate. Do NOT run any `git commit`, `git reset`, `git checkout`, or `git stash` commands (the orchestrator commits after review).
 
 ## What to build (exact design contract)
 
@@ -129,7 +128,6 @@ A5. Verify `nocturne_terrain/Cargo.toml` adds ZERO new third-party dependencies 
 
 ## Finishing
 
-Commit your work cleanly on your worktree branch with a clear commit message (never push or reset). Report:
-1. Commit hash and branch name.
-2. Exact files created/modified.
-3. Exact test counts, measured tile generation time (LOD 0 ms), biome coverage summary, and command outputs for A1–A5.
+Do NOT run `git commit` or `git push`. Leave your edited/created files cleanly on disk and report:
+1. Exact files created/modified.
+2. Exact test counts, measured tile generation time (LOD 0 ms), biome coverage summary, and command outputs for A1–A5.

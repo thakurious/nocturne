@@ -1,0 +1,10 @@
+[package]
+name = "nocturne_terrain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam = { workspace = true }
+nocturne_core = { workspace = true }
+nocturne_procgen = { workspace = true }

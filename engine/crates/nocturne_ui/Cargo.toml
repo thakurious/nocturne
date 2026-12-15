@@ -1,0 +1,8 @@
+[package]
+name = "nocturne_ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nocturne_render = { workspace = true }

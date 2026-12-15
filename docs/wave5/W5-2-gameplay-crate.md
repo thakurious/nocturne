@@ -1,7 +1,7 @@
 # W5-2: Extract `nocturne_gameplay` crate + generic 3D camera rigs
 
 Read `AGENTS.md` and `docs/WAVE5.md` first.
-Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (you are running in an isolated git worktree of this repo).
+Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (shared workspace; strictly disjoint file ownership with sibling agents W5-1 and W5-3).
 
 ## Goal
 
@@ -23,11 +23,9 @@ Rewire `games/kestrel/crates/kestrel` to use `nocturne_gameplay` while keeping a
 
 ## Files you own
 
-- NEW crate: `engine/crates/nocturne_gameplay/Cargo.toml`, `engine/crates/nocturne_gameplay/README.md`, `engine/crates/nocturne_gameplay/src/{lib,spring,interp,freecam,probe,camera_rig}.rs`
-- MODIFY: `Cargo.toml` (add `"engine/crates/nocturne_gameplay"` to `[workspace].members` and `nocturne_gameplay = { path = "engine/crates/nocturne_gameplay" }` to `[workspace.dependencies]`)
-- MODIFY: `games/kestrel/crates/kestrel/Cargo.toml` (add `nocturne_gameplay = { workspace = true }`)
-- MODIFY: `games/kestrel/crates/kestrel/src/spring.rs`, `freecam.rs`, `interp.rs`, `probe.rs` (delegate/re-export from `nocturne_gameplay`, keeping only the Kestrel-specific `PlayerView` / `LevelDesc` glue functions in `kestrel`)
-- Do NOT edit `kestrel_present`, `kestrel_sim`, `nocturne_render`, `nocturne_procgen`, or any other crate.
+- `engine/crates/nocturne_gameplay/README.md` and `engine/crates/nocturne_gameplay/src/{lib,spring,interp,freecam,probe,camera_rig}.rs` (`engine/crates/nocturne_gameplay/Cargo.toml`, root `Cargo.toml`, and `games/kestrel/crates/kestrel/Cargo.toml` are ALREADY wired — do NOT edit root `Cargo.toml`!)
+- `games/kestrel/crates/kestrel/src/spring.rs`, `freecam.rs`, `interp.rs`, `probe.rs` (delegate/re-export from `nocturne_gameplay`, keeping only the Kestrel-specific `PlayerView` / `LevelDesc` glue functions in `kestrel`)
+- Do NOT edit `kestrel_present`, `kestrel_sim`, `nocturne_render`, `nocturne_procgen`, `nocturne_ui`, `nocturne_terrain`, or any other crate. Do NOT run any `git commit`, `git reset`, `git checkout`, or `git stash` commands (the orchestrator commits after review).
 
 ## What to build
 
@@ -71,7 +69,6 @@ A5. Verify `nocturne_gameplay/Cargo.toml` has ZERO `kestrel*`, `nocturne_procgen
 
 ## Finishing
 
-Commit your work cleanly on your worktree branch with a clear commit message (never push or reset). Report:
-1. Commit hash and branch name.
-2. Exact files created/modified.
-3. Exact test counts and command outputs for A1–A5.
+Do NOT run `git commit` or `git push`. Leave your edited/created files cleanly on disk and report:
+1. Exact files created/modified.
+2. Exact test counts and command outputs for A1–A5.

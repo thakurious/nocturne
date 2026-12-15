@@ -1,7 +1,7 @@
 # W5-1: Extract `nocturne_ui` crate + generic immediate-mode UI widgets
 
 Read `AGENTS.md` and `docs/WAVE5.md` first.
-Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (you are running in an isolated git worktree of this repo).
+Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (shared workspace; strictly disjoint file ownership with sibling agents W5-2 and W5-3).
 
 ## Goal
 
@@ -21,11 +21,9 @@ Rewire `games/kestrel/crates/kestrel_present` to depend on `nocturne_ui` so Kest
 
 ## Files you own
 
-- NEW crate: `engine/crates/nocturne_ui/Cargo.toml`, `engine/crates/nocturne_ui/README.md`, `engine/crates/nocturne_ui/src/{lib,draw,font,text,widgets}.rs`
-- MODIFY: `Cargo.toml` (add `"engine/crates/nocturne_ui"` to `[workspace].members` and `nocturne_ui = { path = "engine/crates/nocturne_ui" }` to `[workspace.dependencies]`)
-- MODIFY: `games/kestrel/crates/kestrel_present/Cargo.toml` (add `nocturne_ui = { workspace = true }`)
-- MODIFY: `games/kestrel/crates/kestrel_present/src/lib.rs`, `hud.rs`, and remove duplicated code from `draw.rs`, `font.rs`, `text.rs` (either delete those 3 files and import `nocturne_ui`, or keep tiny re-export shims if internal paths need them — preferring clean direct imports from `nocturne_ui`!)
-- Do NOT edit any other crate (`nocturne_render`, `kestrel`, `nocturne_lab`, etc.).
+- `engine/crates/nocturne_ui/README.md` and `engine/crates/nocturne_ui/src/{lib,draw,font,text,widgets}.rs` (`engine/crates/nocturne_ui/Cargo.toml` and root `Cargo.toml` and `games/kestrel/crates/kestrel_present/Cargo.toml` are ALREADY wired — do NOT edit root `Cargo.toml` or any `Cargo.toml` unless strictly needed inside `nocturne_ui/Cargo.toml` without adding external crates!)
+- `games/kestrel/crates/kestrel_present/src/{lib,hud,draw,font,text}.rs` (replace duplicated code in `draw.rs`, `font.rs`, `text.rs` with `nocturne_ui` imports or thin re-export shims; do NOT touch `fx.rs` or `menu.rs` unless needed for imports).
+- Do NOT edit root `Cargo.toml`, `kestrel`, `nocturne_render`, `nocturne_gameplay`, `nocturne_terrain`, or any other crate. Do NOT run any `git commit`, `git reset`, `git checkout`, or `git stash` commands (the orchestrator commits after review).
 
 ## What to build
 
@@ -63,7 +61,6 @@ A5. Verify `nocturne_ui/Cargo.toml` has ZERO `kestrel*` dependencies and ZERO `w
 
 ## Finishing
 
-Commit your work cleanly on your worktree branch with a clear commit message (never push or reset). Report:
-1. Commit hash and branch name.
-2. Exact files created/modified/removed.
-3. Exact test counts and command outputs for A1–A5.
+Do NOT run `git commit` or `git push`. Leave your edited/created files cleanly on disk and report:
+1. Exact files created/modified/removed.
+2. Exact test counts and command outputs for A1–A5.

@@ -11,6 +11,7 @@ nocturne_audio = { workspace = true }
 nocturne_procgen = { workspace = true }
 nocturne_ai = { workspace = true }
 nocturne_render = { workspace = true }
+nocturne_gameplay = { workspace = true }
 nocturne_asset = { workspace = true }
 kestrel_proto = { workspace = true }
 kestrel_sim = { workspace = true }
