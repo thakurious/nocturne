@@ -1,0 +1,685 @@
+//! The renderer: owns every pass, the resource tables and the per-frame orchestration.
+//!
+//! FRAME ORDER (docs/ARCHITECTURE.md 5.5). Each `// [n]` marker below is where that step is called; to add a
+//! pass: create passes/<name>.rs, add a field, construct it in `Renderer::new`, and add three lines in
+//! `render_impl`:   `let s = self.timer.begin(&mut enc, pass_names::X); self.x.record(&mut ctx, &mut enc); self.timer.end(&mut enc, s);`
+//!
+//! Guide: `frame-graph--google-filament`. We deliberately do NOT build a dependency-graph compiler: the pass list is
+//! fixed and ordered, transient targets are owned by `Targets`. What we kept from Filament: the declared, ordered
+//! pass list, per-pass resource ownership, and "culled passes cost nothing" (settings-gated passes return early).
+
+use crate::culling::{CullContext, CullView, DrawBatch};
+use crate::globals::{GlobalsGpu, GlobalsInput, HistoryMatrices};
+use crate::gpu::Gpu;
+use crate::layouts::BindLayouts;
+use crate::passes::{self, clouds::CloudsPass, clusters::ClusterPass, decals::DecalsPass, forward::ForwardPass, gtao::GtaoPass, particles::ParticlesPass, post::PostPass, prepass::PrepassPass, shadows::ShadowPass, sky::SkyPass, taa::TaaPass, ui::UiPass, water::WaterPass, Counters, PassCtx, PrepareCtx};
+use crate::resources::{MaterialTable, MeshPool};
+use crate::settings::{DebugView, RenderSettings};
+use crate::targets::{render_size_for, Targets};
+use crate::timing::{pass_names, PassStat, PassTimer};
+use crate::types::*;
+use glam::Vec2;
+use kiln_core::{MeshData, profiler};
+use std::time::Instant;
+
+/// Statistics for one rendered frame. GPU numbers arrive a few frames late unless `set_sync_timings(true)`.
+#[derive(Clone, Debug, Default)]
+pub struct FrameStats {
+    /// CPU time spent inside `render` (recording + submit), milliseconds.
+    pub cpu_ms: f32,
+    /// GPU time span from the first to the last timed pass of the latest completed frame. 0 when unavailable.
+    pub gpu_ms: f32,
+    pub gpu_timing_available: bool,
+    /// Per pass CPU (this frame) and GPU (latest completed frame) times, stable names in `timing::pass_names`.
+    pub passes: Vec<PassStat>,
+    /// Draw calls and triangles summed over every pass that drew (prepass and forward both count).
+    pub draw_calls: u32,
+    pub triangles: u64,
+    /// Triangles of the main camera view alone (each triangle once, viewmodel included): what one geometry pass of the
+    /// camera draws. `triangles - 2 * triangles_main_view` is roughly what the shadow passes drew.
+    pub triangles_main_view: u64,
+    /// Main-view instances that changed LOD level since the previous frame (popping candidates).
+    pub lod_switches: u32,
+    /// Main-camera instances that survived culling (viewmodels included) / were rejected.
+    pub instances_drawn: u32,
+    pub instances_culled: u32,
+    pub batches: u32,
+    pub lights: u32,
+    pub render_size: (u32, u32),
+    pub output_size: (u32, u32),
+}
+
+pub struct Renderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    output_format: wgpu::TextureFormat,
+    output_size: (u32, u32),
+    settings: RenderSettings,
+    pending: Option<RenderSettings>,
+    /// Floor height / compound radius reported by the content loader (dirt skirt), used when the settings leave `ground_radius` 0.
+    content_ground: Option<(f32, f32)>,
+    layouts: BindLayouts,
+    pool: MeshPool,
+    materials: MaterialTable,
+    targets: Targets,
+    globals_buf: wgpu::Buffer,
+    instance_buf: wgpu::Buffer,
+    instance_cap: u64,
+    frame_bg: wgpu::BindGroup,
+    lin_sampler: wgpu::Sampler,
+    cull: CullContext,
+    main_batches: Vec<DrawBatch>,
+    vm_batches: Vec<DrawBatch>,
+    // passes ([n] = position in the frame order)
+    shadows: ShadowPass,   // [2]
+    prepass: PrepassPass,  // [3]
+    gtao: GtaoPass,        // [4]
+    clusters: ClusterPass, // [5]
+    sky: SkyPass,          // [6] LUTs, [8] sky + fog
+    forward: ForwardPass,  // [7]
+    water: WaterPass,      // [7b] wave 4: after the opaque scene, before sky + fog
+    gi: crate::gi::GiVolume, // probe bounce light (updated on the CPU each frame, read by ambient.wgsl)
+    clouds: CloudsPass,    // [8]
+    taa: TaaPass,          // [9] moved up: resolve now runs BEFORE transparents (docs/WAVE3.md section 7)
+    decals: DecalsPass,    // [10a]
+    particles: ParticlesPass, // [10b]
+    post: PostPass,        // [11]
+    ui: UiPass,            // [12]
+    timer: PassTimer,
+    sync_timings: bool,
+    frame_index: u32,
+    history: Option<HistoryMatrices>,
+    exposure: crate::exposure::ExposureController,
+    drs: crate::drs::Drs,
+    offscreen: Option<(wgpu::Texture, wgpu::TextureView, (u32, u32))>,
+    timestamps: bool,
+}
+
+const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+impl Renderer {
+    pub fn new(gpu: &Gpu, output_format: wgpu::TextureFormat, width: u32, height: u32, settings: RenderSettings) -> Self {
+        let device = gpu.device.clone();
+        let queue = gpu.queue.clone();
+        let layouts = BindLayouts::new(&device);
+        let pool = MeshPool::new(&device);
+        let mut materials = MaterialTable::new(&device, &queue, &layouts.material, gpu.bc_textures);
+        materials.set_sampling(&device, &layouts.material, settings.anisotropy, settings.texture_mip_skip());
+        let output_size = (width.max(1), height.max(1));
+        let targets = Targets::new(&device, output_size, settings.render_scale);
+        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("globals"),
+            size: std::mem::size_of::<GlobalsGpu>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let instance_cap = 4096;
+        let instance_buf = Self::make_instance_buf(&device, instance_cap);
+        let frame_bg = Self::make_frame_bg(&device, &layouts, &globals_buf, &instance_buf, &materials.buffer);
+        let lin_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("linear clamp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let shadows = ShadowPass::new(&device, &queue, &layouts);
+        let prepass = PrepassPass::new(&device, &layouts);
+        let gtao = GtaoPass::new(&device, &queue);
+        let clusters = ClusterPass::new(&device, &queue);
+        let sky = SkyPass::new(&device, &queue, &layouts);
+        let forward = ForwardPass::new(&device, &layouts);
+        let water = WaterPass::new(&device, &queue, &layouts);
+        let gi = crate::gi::GiVolume::new(&device);
+        let mut clouds = CloudsPass::new(&device, &queue, &layouts);
+        clouds.resize(&device, targets.render_size); // match the real initial size (not just a later rescale)
+        let decals = DecalsPass::new(&device, &layouts);
+        let particles = ParticlesPass::new(&device, &layouts);
+        let taa = TaaPass::new(&device);
+        let post = PostPass::new(&device, &layouts);
+        let ui = UiPass::new(&device, &queue);
+        let timer = PassTimer::new(&device, gpu.timestamps, gpu.timestamp_period_ns);
+        Self {
+            device,
+            queue,
+            output_format,
+            output_size,
+            settings,
+            pending: None,
+            content_ground: None,
+            layouts,
+            pool,
+            materials,
+            targets,
+            globals_buf,
+            instance_buf,
+            instance_cap,
+            frame_bg,
+            lin_sampler,
+            cull: CullContext::default(),
+            main_batches: Vec::new(),
+            vm_batches: Vec::new(),
+            shadows,
+            prepass,
+            gtao,
+            clusters,
+            sky,
+            forward,
+            water,
+            gi,
+            clouds,
+            decals,
+            particles,
+            taa,
+            post,
+            ui,
+            timer,
+            sync_timings: false,
+            frame_index: 0,
+            history: None,
+            exposure: Default::default(),
+            drs: crate::drs::Drs::new(Self::drs_config(&settings)),
+            offscreen: None,
+            timestamps: gpu.timestamps,
+        }
+    }
+
+    fn make_instance_buf(device: &wgpu::Device, cap: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("instances"),
+            size: cap * std::mem::size_of::<crate::culling::InstanceGpu>() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn make_frame_bg(device: &wgpu::Device, l: &BindLayouts, globals: &wgpu::Buffer, inst: &wgpu::Buffer, mats: &wgpu::Buffer) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("frame (group 0)"),
+            layout: &l.frame,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: inst.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: mats.as_entire_binding() },
+            ],
+        })
+    }
+
+    /// `depth` is what binding 10 (`prepass_depth`) samples. Normally the live depth target; the water pass WRITES
+    /// that target, so it gets a second group that samples `targets.depth_copy` instead (a texture cannot be an
+    /// attachment and a sampled binding in the same pass).
+    fn make_lighting_bg(&self, depth: &wgpu::TextureView) -> wgpu::BindGroup {
+        let e = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+        use wgpu::BindingResource as R;
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lighting (group 1)"),
+            layout: &self.layouts.lighting,
+            entries: &[
+                e(0, R::TextureView(&self.shadows.map_view)),
+                e(1, R::Sampler(&self.shadows.sampler)),
+                e(2, self.shadows.uniform.as_entire_binding()),
+                e(3, self.clusters.light_buffer.as_entire_binding()),
+                e(4, self.clusters.cluster_buffer.as_entire_binding()),
+                e(5, R::TextureView(self.gtao.ao_view())),
+                e(6, R::Sampler(&self.lin_sampler)),
+                e(7, R::TextureView(&self.sky.lut_a)),
+                e(8, R::TextureView(&self.sky.lut_b)),
+                e(9, R::TextureView(&self.sky.aerial)),
+                e(10, R::TextureView(depth)),
+                e(11, R::TextureView(&self.gi.view)),
+            ],
+        })
+    }
+
+    // ---------------------------------------------------------------- public API
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let size = (width.max(1), height.max(1));
+        if size == self.output_size {
+            return;
+        }
+        self.output_size = size;
+        self.drs.reset();
+        self.rebuild_targets();
+    }
+
+    pub fn settings(&self) -> &RenderSettings {
+        self.pending.as_ref().unwrap_or(&self.settings)
+    }
+
+    /// Applied at the start of the next frame.
+    pub fn set_settings(&mut self, s: RenderSettings) {
+        self.pending = Some(s);
+    }
+
+    pub fn upload_mesh(&mut self, mesh: &MeshData) -> MeshId {
+        self.pool.upload(&self.device, &self.queue, mesh)
+    }
+
+    /// Upload a mesh with up to 4 levels of detail (LOD 0 = full detail first). The cull step picks a level per
+    /// instance from projected bounding-sphere size scaled by `RenderSettings::lod_bias`.
+    pub fn upload_mesh_lods(&mut self, lods: &[&MeshData]) -> MeshId {
+        self.pool.upload_lods(&self.device, &self.queue, lods)
+    }
+
+    /// Announce how many materials are about to be created so the texture arrays are allocated once at the right
+    /// size (otherwise they grow in steps of 8 layers with a GPU copy each time).
+    pub fn reserve_materials(&mut self, count: u32) {
+        self.materials.reserve(count);
+    }
+
+    /// VRAM, compression and cache figures for the material textures.
+    pub fn texture_stats(&self) -> crate::resources::TextureStats {
+        self.materials.stats
+    }
+
+    /// Edge length of the material texture arrays (0 before the first material).
+    pub fn texture_size_px(&self) -> u32 {
+        self.materials.texture_size()
+    }
+
+    /// Tell the renderer where the flat floor of the level is (world y) and how far from the origin it extends, so the
+    /// dirt-skirt overlay knows which vertical faces touch the ground. Optional; the skirt is off without it.
+    pub fn set_ground_level(&mut self, y: f32, radius: f32) {
+        self.content_ground = Some((y, radius));
+    }
+
+    pub fn textures_compressed(&self) -> bool {
+        self.materials.is_compressed()
+    }
+
+    pub fn create_material(&mut self, desc: &MaterialDesc) -> MaterialId {
+        self.materials.create(&self.device, &self.queue, &self.layouts.material, desc)
+    }
+
+    /// Material from imported assets: textures of any size in the hero arrays, or factors only (game shell, wave 3).
+    pub fn create_imported_material(&mut self, desc: &crate::resources::ImportedMaterialDesc) -> MaterialId {
+        self.materials.create_imported(&self.device, &self.queue, &self.layouts.material, desc)
+    }
+
+    /// Announce how many imported-texture materials are coming so the hero arrays are allocated once.
+    pub fn reserve_hero_materials(&mut self, count: u32) {
+        self.materials.reserve_hero(count);
+    }
+
+    /// Render to `target` (must be `output_format`, output size).
+    pub fn render(&mut self, frame: &RenderFrame, target: &wgpu::TextureView) -> FrameStats {
+        let fmt = self.output_format;
+        self.render_impl(frame, target, fmt, None).0
+    }
+
+    /// Offscreen render + readback to tightly packed RGBA8 (sRGB-encoded) at output size.
+    pub fn render_to_rgba8(&mut self, frame: &RenderFrame) -> Vec<u8> {
+        self.render_to_rgba8_with_stats(frame).0
+    }
+
+    pub fn render_to_rgba8_with_stats(&mut self, frame: &RenderFrame) -> (Vec<u8>, FrameStats) {
+        let size = self.output_size;
+        if self.offscreen.as_ref().map(|o| o.2) != Some(size) {
+            let t = passes::simple_2d_texture(&self.device, "offscreen output", size, OFFSCREEN_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+            let v = t.create_view(&Default::default());
+            self.offscreen = Some((t, v, size));
+        }
+        let (tex, view, _) = self.offscreen.take().unwrap();
+        let (stats, px) = self.render_impl(frame, &view, OFFSCREEN_FORMAT, Some(&tex));
+        self.offscreen = Some((tex, view, size));
+        (px.unwrap_or_default(), stats)
+    }
+
+    /// Forget the previous frame's matrices (camera cut): velocity becomes zero on the next frame.
+    pub fn reset_history(&mut self) {
+        self.exposure.reset();
+        self.post.reset_metering();
+        self.taa.reset();
+        self.history = None;
+    }
+
+    /// When true, `render` waits for the GPU and reads this frame's GPU timings immediately (benchmarks).
+    pub fn set_sync_timings(&mut self, on: bool) {
+        self.sync_timings = on;
+    }
+
+    pub fn wait_idle(&self) {
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
+    pub fn gpu_timestamps_available(&self) -> bool {
+        self.timestamps
+    }
+    pub fn output_size(&self) -> (u32, u32) {
+        self.output_size
+    }
+    pub fn render_size(&self) -> (u32, u32) {
+        self.targets.render_size
+    }
+    pub fn mesh_count(&self) -> usize {
+        self.pool.meshes.len()
+    }
+    pub fn material_count(&self) -> u32 {
+        self.materials.count
+    }
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+    /// Install the UI glyph atlas (8-bit coverage). Called by the UI layer once.
+    /// Hand over the static scene that bounce light is computed from (`None` turns probe light off). Tracing
+    /// starts on a worker thread; shading switches from the global ambient to probe light when results arrive.
+    pub fn set_gi_source(&mut self, source: Option<crate::gi::GiSource>) {
+        self.gi.set_source(source);
+    }
+
+    /// True while probe light is still being computed for the current camera and lighting. Capture tools render
+    /// until this is false so pictures are repeatable.
+    pub fn gi_pending(&self) -> bool {
+        self.gi.pending()
+    }
+
+    pub fn set_ui_font_atlas(&mut self, w: u32, h: u32, coverage: &[u8]) {
+        self.ui.set_font_atlas(&self.device, &self.queue, w, h, coverage);
+    }
+
+    // ---------------------------------------------------------------- internals
+
+    /// Render scale in force: the configured one, or the dynamic-resolution controller's choice (bounded by `drs_min_scale` and `render_scale`).
+    fn scale_for(&self, s: &RenderSettings) -> f32 {
+        if s.dynamic_resolution {
+            self.drs.scale().clamp(s.drs_min_scale.min(s.render_scale), s.render_scale)
+        } else {
+            s.render_scale
+        }
+    }
+
+    fn drs_config(s: &RenderSettings) -> crate::drs::DrsConfig {
+        crate::drs::DrsConfig { target_ms: s.drs_target_ms, min_scale: s.drs_min_scale, max_scale: s.render_scale, step: 0.05 }
+    }
+
+    /// Latest GPU timing for the dynamic-resolution controller: whole frame and the part that scales with render pixels.
+    fn drs_sample(&self, s: &RenderSettings) -> Option<crate::drs::DrsSample> {
+        let total = self.timer.last_gpu_total?;
+        let mut pixel = 0.0;
+        for (n, ms) in &self.timer.last_gpu {
+            let scales = matches!(*n, pass_names::PREPASS | pass_names::GTAO | pass_names::FORWARD | pass_names::SKY | pass_names::CLOUDS | pass_names::TRANSPARENT)
+                || (*n == pass_names::TAA && s.upscaler == crate::settings::Upscaler::Spatial);
+            if scales {
+                pixel += *ms;
+            }
+        }
+        Some(crate::drs::DrsSample { gpu_ms: total, pixel_ms: pixel })
+    }
+
+    fn rebuild_targets(&mut self) {
+        self.targets = Targets::new(&self.device, self.output_size, self.scale_for(&self.settings));
+        self.gtao.resize(&self.device, self.targets.render_size);
+        self.clouds.resize(&self.device, self.targets.render_size);
+        self.history = None;
+    }
+
+    fn apply_pending(&mut self) {
+        if let Some(s) = self.pending.take() {
+            self.drs.set_config(Self::drs_config(&s));
+            let rescale = render_size_for(self.output_size, self.scale_for(&s)) != self.targets.render_size;
+            let resample = s.anisotropy != self.settings.anisotropy || s.texture_detail != self.settings.texture_detail;
+            self.settings = s;
+            if resample {
+                self.materials.set_sampling(&self.device, &self.layouts.material, s.anisotropy, s.texture_mip_skip());
+            }
+            if rescale {
+                self.rebuild_targets();
+            }
+        }
+    }
+
+    fn render_impl(&mut self, frame: &RenderFrame, target: &wgpu::TextureView, target_format: wgpu::TextureFormat, readback: Option<&wgpu::Texture>) -> (FrameStats, Option<Vec<u8>>) {
+        let t_total = Instant::now();
+        let _prof = profiler::scope("render");
+        self.apply_pending();
+        if self.settings.dynamic_resolution && render_size_for(self.output_size, self.scale_for(&self.settings)) != self.targets.render_size {
+            self.rebuild_targets(); // dynamic resolution moved the scale (quantised, spaced out by the controller)
+        }
+        self.frame_index = self.frame_index.wrapping_add(1);
+        self.timer.begin_frame();
+        let settings = self.settings;
+        let render_size = self.targets.render_size;
+
+        // ---- [1] lights, globals, cull + batch (main camera, viewmodel, shadow cascades), upload
+        let t_cull = Instant::now();
+        self.shadows.select_spots(frame, &settings); // lamps that cast shadows this frame (lighting)
+        let light_count = self.clusters.prepare(&self.queue, frame, &settings, render_size, &self.shadows.spot_assign); // [5] CPU part runs early: its count feeds globals
+        let jitter: Vec2 = if settings.taa { self.taa.jitter(self.frame_index, render_size, &settings) } else { Vec2::ZERO };
+        // Exposure (lighting): target EV from the environment, optionally steered by the post pass's measurement.
+        let exposure = self.exposure.update(frame.env.ev100, frame.env.exposure_bias, self.post.measured_log2_luminance(), settings.auto_exposure, frame.dt);
+        self.gi.update(&self.queue, frame.camera.pos, &frame.env, settings.gi_quality != crate::settings::Level::Off && settings.debug_view == DebugView::Lit, frame.dt);
+        let (globals, new_history) = GlobalsGpu::build(&GlobalsInput {
+            camera: &frame.camera,
+            env: &frame.env,
+            settings: &settings,
+            render_size,
+            output_size: self.output_size,
+            jitter,
+            history: self.history,
+            time: frame.time,
+            dt: frame.dt,
+            frame_index: self.frame_index,
+            light_count,
+            exposure,
+            gi: self.gi.uniforms(),
+        });
+        self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+
+        let mut mat = settings.material;
+        if mat.ground_radius == 0.0 {
+            if let Some((y, r)) = self.content_ground {
+                mat.ground_y = y;
+                mat.ground_radius = r;
+            }
+        }
+        self.materials.set_knobs(&self.queue, &mat);
+        self.cull.begin_frame();
+        self.cull.view_px_height = self.output_size.1 as f32;
+        self.cull.min_instance_px = settings.min_instance_px;
+        self.cull.main_lod_bias = settings.lod_bias;
+        self.main_batches.clear();
+        self.vm_batches.clear();
+        let main_view = CullView {
+            frustum: Some(crate::culling::Frustum::from_view_proj(&globals.view_proj)),
+            eye: frame.camera.pos,
+            forward: frame.camera.forward(),
+            require: InstanceFlags::NONE,
+            exclude: InstanceFlags::VIEWMODEL,
+            lod_bias: settings.lod_bias,
+            tan_half_fov: (frame.camera.fov_y * 0.5).tan(),
+        };
+        let main_stats = self.cull.cull_sort_batch(frame.instances, &self.pool, &main_view, &mut self.main_batches);
+        let vm_view = CullView { frustum: None, eye: frame.camera.pos, forward: frame.camera.forward(), require: InstanceFlags::VIEWMODEL, exclude: InstanceFlags::NONE, lod_bias: 0.0, tan_half_fov: 0.0 };
+        let vm_stats = self.cull.cull_sort_batch(frame.instances, &self.pool, &vm_view, &mut self.vm_batches);
+        let main_view_tris = crate::culling::batch_triangles(&self.pool, &self.main_batches) + crate::culling::batch_triangles(&self.pool, &self.vm_batches);
+        if std::env::var_os("KILN_CULL_REPORT").is_some() {
+            // Heaviest main-view batches: (triangles, mesh id, lod, instances).
+            let mut rows: Vec<(u64, u32, u8, u32)> = self.main_batches.iter().filter_map(|b| {
+                let rec = self.pool.get(b.mesh)?;
+                let l = &rec.lods[(b.lod as usize).min(rec.lod_count.saturating_sub(1) as usize)];
+                Some(((l.index_count / 3) as u64 * b.instance_count as u64, b.mesh.0, b.lod, b.instance_count))
+            }).collect();
+            rows.sort_by(|a, b| b.0.cmp(&a.0));
+            for r in rows.iter().take(10) {
+                eprintln!("[cull report] {:>8} tris  mesh {:<4} lod {} x{}", r.0, r.1, r.2, r.3);
+            }
+        }
+        {
+            let mut pctx = PrepareCtx { device: &self.device, queue: &self.queue, frame, settings: &settings, pool: &self.pool, globals: &globals, cull: &mut self.cull };
+            self.shadows.prepare(&mut pctx); // [2] CPU part: cascade fit + per-cascade cull
+        }
+        // One storage buffer for every view's instances.
+        let need = self.cull.arena.len().max(1) as u64;
+        if need > self.instance_cap {
+            while self.instance_cap < need {
+                self.instance_cap *= 2;
+            }
+            self.instance_buf = Self::make_instance_buf(&self.device, self.instance_cap);
+            self.frame_bg = Self::make_frame_bg(&self.device, &self.layouts, &self.globals_buf, &self.instance_buf, &self.materials.buffer);
+        }
+        if !self.cull.arena.is_empty() {
+            self.queue.write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(&self.cull.arena));
+        }
+        self.timer.cpu_scope(pass_names::CULL, t_cull.elapsed().as_secs_f32() * 1000.0);
+
+        self.gtao.prepare(&self.device, render_size, settings.gtao_quality); // AO resources must exist before the lighting bind group
+        let lighting_bg = self.make_lighting_bg(&self.targets.depth.view);
+        let water_lighting_bg = if frame.water.is_empty() { None } else { Some(self.make_lighting_bg(&self.targets.depth_copy.view)) };
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        let debug_scene = settings.debug_view == DebugView::Lit;
+        let mut resolved = 0usize;
+        let counters;
+        {
+            let mut ctx = PassCtx {
+                device: &self.device,
+                queue: &self.queue,
+                frame,
+                settings: &settings,
+                targets: &self.targets,
+                layouts: &self.layouts,
+                pool: &self.pool,
+                frame_bg: &self.frame_bg,
+                lighting_bg: &lighting_bg,
+                material_bg: &self.materials.bind_group,
+                main_batches: &self.main_batches,
+                viewmodel_batches: &self.vm_batches,
+                globals: &globals,
+                counters: Counters::default(),
+            };
+            // [2] shadow cascades
+            let s = self.timer.begin(&mut enc, pass_names::SHADOWS);
+            self.shadows.record(&mut ctx, &mut enc);
+            self.timer.end(&mut enc, s);
+            // [3] depth + normal/roughness + velocity prepass
+            let s = self.timer.begin(&mut enc, pass_names::PREPASS);
+            self.prepass.record(&mut ctx, &mut enc);
+            self.timer.end(&mut enc, s);
+            // [4] GTAO
+            let s = self.timer.begin(&mut enc, pass_names::GTAO);
+            self.gtao.record(&mut ctx, &mut enc);
+            self.timer.end(&mut enc, s);
+            // [5] light clustering (GPU part)
+            let s = self.timer.begin(&mut enc, pass_names::CLUSTERS);
+            self.clusters.record(&mut ctx, &mut enc);
+            self.timer.end(&mut enc, s);
+            // [6] atmosphere LUT upkeep
+            let s = self.timer.begin(&mut enc, pass_names::ATMOSPHERE);
+            self.sky.update_luts(&mut ctx, &mut enc);
+            self.timer.end(&mut enc, s);
+            // [7] opaque forward PBR
+            let s = self.timer.begin(&mut enc, pass_names::FORWARD);
+            self.forward.record(&mut ctx, &mut enc);
+            self.timer.end(&mut enc, s);
+            // [7b] water (wave 4). Copies the opaque colour + depth, then draws the surface with depth write, so
+            // everything after it (fog, clouds, TAA, particles) treats water as ordinary geometry.
+            if let (true, Some(wbg)) = (debug_scene, water_lighting_bg.as_ref()) {
+                let s = self.timer.begin(&mut enc, pass_names::WATER);
+                self.water.record(&mut ctx, &mut enc, wbg);
+                self.timer.end(&mut enc, s);
+            }
+            // [8] sky + fog composite, clouds
+            if debug_scene {
+                let s = self.timer.begin(&mut enc, pass_names::SKY);
+                self.sky.record(&mut ctx, &mut enc);
+                self.timer.end(&mut enc, s);
+                let s = self.timer.begin(&mut enc, pass_names::CLOUDS);
+                self.clouds.record(&mut ctx, &mut enc);
+                self.timer.end(&mut enc, s);
+            }
+            // [9] TAA resolve
+            let s = self.timer.begin(&mut enc, pass_names::TAA);
+            if settings.taa && self.taa.record(&mut ctx, &mut enc) {
+                resolved = 1;
+            } else {
+                self.taa.skipped();
+            }
+            self.timer.end(&mut enc, s);
+            // [10] transparents: decals (first; they modify the look of the opaque surfaces underneath), then
+            // particle sprites and debug lines. Moved AFTER the TAA resolve (docs/WAVE3.md section 7): drawn into
+            // whatever buffer the frame is carrying forward from here (the TAA output when it ran, else `hdr[0]`
+            // directly when TAA is off — in that case `G.jitter` is already zero, so `view_proj == view_proj_nj`
+            // and the sizes already match, which is why the particles/decals shaders always use the UNJITTERED
+            // matrix and a `FxParams.depth_scale` ratio rather than assuming any particular path was taken).
+            // Skipped for non-Lit debug views, same as sky/clouds above.
+            if debug_scene {
+                let (transp_target, transp_size): (&wgpu::TextureView, (u32, u32)) =
+                    if resolved == 1 { (self.taa.output_view().unwrap(), self.taa.output_size().unwrap()) } else { (&self.targets.hdr[0].view, self.targets.render_size) };
+                let s = self.timer.begin(&mut enc, pass_names::TRANSPARENT);
+                self.decals.record(&mut ctx, &mut enc, transp_target, transp_size);
+                self.particles.record(&mut ctx, &mut enc, transp_target, transp_size, frame.camera.pos, frame.camera.forward());
+                self.timer.end(&mut enc, s);
+            }
+            // [11] bloom + exposure metering, then upscale + tonemap -> target
+            let s = self.timer.begin(&mut enc, pass_names::BLOOM);
+            self.post.record_bloom(&mut ctx, &mut enc, self.taa.output_view().zip(self.taa.output_size()));
+            self.timer.end(&mut enc, s);
+            let s = self.timer.begin(&mut enc, pass_names::POST);
+            self.post.record(&mut ctx, &mut enc, target, target_format, resolved, self.taa.output_view().zip(self.taa.output_size()));
+            self.timer.end(&mut enc, s);
+            // [12] UI overlay at output resolution
+            let s = self.timer.begin(&mut enc, pass_names::UI);
+            self.ui.record(&mut ctx, &mut enc, target, target_format);
+            self.timer.end(&mut enc, s);
+            counters = ctx.counters;
+        }
+        self.timer.finish(&mut enc);
+
+        // Optional readback of the finished target.
+        let mut staging = None;
+        if let Some(tex) = readback {
+            let (w, h) = self.output_size;
+            let bpr = (w * 4 + 255) & !255;
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size: (bpr * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            enc.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) } },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            staging = Some((buf, bpr, w, h));
+        }
+        self.queue.submit([enc.finish()]);
+        let cpu_ms = t_cull.elapsed().as_secs_f32() * 1000.0;
+        self.post.after_submit();
+        self.timer.after_submit(&self.device, self.sync_timings);
+        if settings.dynamic_resolution {
+            let sample = self.drs_sample(&settings);
+            self.drs.update(sample);
+        }
+        self.history = Some(new_history);
+
+        let pixels = staging.map(|(buf, bpr, w, h)| {
+            buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.expect("readback map"));
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            let data = buf.slice(..).get_mapped_range().expect("readback range");
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for row in 0..h as usize {
+                out.extend_from_slice(&data[row * bpr as usize..row * bpr as usize + (w * 4) as usize]);
+            }
+            out
+        });
+
+        let passes = self.timer.stats();
+        let stats = FrameStats {
+            cpu_ms: cpu_ms.max(t_total.elapsed().as_secs_f32() * 1000.0 * 0.0),
+            gpu_ms: self.timer.last_gpu_total.unwrap_or(0.0),
+            gpu_timing_available: self.timer.last_gpu_total.is_some(),
+            passes,
+            draw_calls: counters.draw_calls,
+            triangles: counters.triangles,
+            triangles_main_view: main_view_tris,
+            lod_switches: main_stats.lod_switches,
+            instances_drawn: main_stats.drawn + vm_stats.drawn,
+            instances_culled: main_stats.culled,
+            batches: main_stats.batches + vm_stats.batches,
+            lights: light_count,
+            render_size,
+            output_size: self.output_size,
+        };
+        (stats, pixels)
+    }
+}

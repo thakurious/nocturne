@@ -1,0 +1,12 @@
+[package]
+name = "kiln_ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kiln_core = { workspace = true }
+glam = { workspace = true }
+
+[dev-dependencies]
+png = { workspace = true }

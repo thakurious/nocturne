@@ -1,0 +1,2 @@
+# Large binary assets go through git-lfs (no remote or account needed for a local repository).
+assets/** filter=lfs diff=lfs merge=lfs -text

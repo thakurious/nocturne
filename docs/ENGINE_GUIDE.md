@@ -1,0 +1,918 @@
+# Kiln engine guide: how to build a game with Kiln
+
+Workspace root: `R = /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
+Kiln is the `kiln_*` engine crates; Kestrel Range (`kestrel*`) is the first game built on it. Every API name below
+exists in the source; every executable example is copied from `crates/kiln_samples/`, where it compiles and runs.
+Run every cargo command from `R`, always with `--release` and `nice -n 10`; wrap GPU commands in the GPU lock
+(see `AGENTS.md`). Engine-wide conventions are right-handed, +Y up, -Z forward, metres, seconds, kilograms, radians,
+column vectors (`glam`), fixed 60 Hz simulation, deterministic `kiln_core::Rng`. Water, fluid and the rifle's newer
+part animation are in progress (`docs/WAVE4.md`) and are not documented here.
+
+---
+
+## kiln_core
+
+### What it does
+
+Shared data contract for all engine and game crates: transforms, axis-aligned and oriented boxes, rays, regular-grid
+heightfields, CPU meshes and textures, deterministic PCG32 random numbers, fixed-step time accumulation and a cheap
+CPU profiler. Everything is plain data plus small pure helpers.
+
+### What it does not do
+
+No GPU, audio, OS or file IO; no ECS/scene graph; no serialization traits; no physics, AI, rendering or game rules.
+It defines the types those crates exchange and the units/axes every other crate follows.
+
+### Types and functions
+
+| Name | Signature | When to use |
+|---|---|---|
+| `Transform` | `pub struct Transform { pub pos: Vec3, pub rot: Quat, pub scale: Vec3 }` | Object or spawn pose; `matrix()` builds T*R*S, `lerp()` interpolates between sim ticks. |
+| `Aabb` | `pub struct Aabb { pub min: Vec3, pub max: Vec3 }` | Bounds for culling, broadphase, mesh measurement and model bounds. |
+| `Obb` | `pub struct Obb { pub center: Vec3, pub half: Vec3, pub rot: Quat }` | Static colliders, nav obstacles and audio occlusion boxes. |
+| `Ray` | `pub struct Ray { pub origin: Vec3, pub dir: Vec3 }` | World-space ray; `Ray::new(origin, dir)` normalises the direction. |
+| `Heightfield` | `pub struct Heightfield { pub nx: usize, pub nz: usize, pub cell: f32, pub origin: Vec3, pub heights: Vec<f32> }` | Shared terrain grid for physics, navigation, procgen and rendering. |
+| `Heightfield::height_at` | `pub fn height_at(&self, x: f32, z: f32) -> f32` | Bilinear ground height at world XZ (clamped to the edge). |
+| `MeshData` | `pub struct MeshData { pub positions: Vec<[f32; 3]>, pub normals: Vec<[f32; 3]>, pub tangents: Vec<[f32; 4]>, pub uvs: Vec<[f32; 2]>, pub colors: Vec<[f32; 4]>, pub indices: Vec<u32> }` | CPU mesh uploaded to the renderer; CCW triangles, per-vertex attributes. |
+| `TextureData` | `pub struct TextureData { pub width: u32, pub height: u32, pub kind: TextureKind, pub pixels: Vec<u8> }` | RGBA8 albedo (sRGB), normal (linear +Y) or ORM (linear, channels AO/roughness/metallic/height). |
+| `Rng` | `pub struct Rng` | Deterministic PCG32 stream (`new(seed)`, `f32`, `range`, `fork`, `unit_sphere`); same seed gives same result. |
+| `SurfaceKind` | `pub enum SurfaceKind` | Material class driving friction/restitution defaults, footsteps, impacts and decals. |
+| `FixedStep` | `pub struct FixedStep` | Feed real frame deltas, get fixed 60 Hz tick count and render interpolation alpha. |
+| `SIM_DT` | `pub const SIM_DT: f32 = 1.0 / SIM_HZ` | Timestep for every fixed simulation tick (60 Hz). |
+
+### Minimal working example
+
+```rust
+    let n = 65usize;
+    let hf = Heightfield::new_flat(n, n, 1.0, Vec3::new(-32.0, 0.0, -32.0));
+    // Wall spans x = -6..6, z = -1..1, from the ground to y = 3.
+    let wall = Obb::axis_aligned(Vec3::new(0.0, 1.5, 0.0), Vec3::new(6.0, 1.5, 1.0));
+    let params = NavParams { cell_size: 0.5, ..NavParams::default() };
+    let nav = NavGrid::build(&hf, &[wall], &params);
+```
+Source: crates/kiln_samples/src/nav_path.rs
+
+### Units and conventions
+
+- Right-handed, +Y up, -Z forward, +X right; metres, seconds, kilograms, radians. `Transform::matrix()` is `T * R * S`.
+- `Heightfield` sample `(ix, iz)` sits at world `(origin.x + ix*cell, origin.y + h, origin.z + iz*cell)`;
+  `heights[iz * nx + ix]` (z rows). `height_at` is bilinear and clamped outside the grid.
+- `MeshData` is indexed triangles with counter-clockwise front faces. `tangents.w` is the bitangent sign
+  (`bitangent = cross(normal, tangent.xyz) * tangent.w`, glTF style, image-UP). Vertex colour alpha multiplies AO and is
+  the wind weight for `WIND` instances.
+- `TextureData`: albedo is sRGB (`TextureKind::Srgb`); normal and ORM are linear; ORM channels are r = AO,
+  g = roughness, b = metallic, a = height (0.5 = mean surface).
+- `Rng` is deterministic per seed; never use wall-clock time or `HashMap` iteration order for simulation randomness.
+
+### Costs
+
+- `FixedStep` holds time in integer nanoseconds: 60 Hz step, 100 ms delta clamp, at most 6 catch-up ticks per frame
+  (`crates/kiln_core/src/time.rs`).
+- Profiler history is 240 frames × at most 64 named scopes per thread (`crates/kiln_core/src/profiler.rs`).
+- Tests: 14 passed in about 0.1 s (`nice -n 10 cargo test --release -p kiln_core`).
+
+### Mistakes that fail silently
+
+- Building `MeshData` by hand without filling all attribute arrays: the renderer expects equal-length arrays; call
+  `MeshData::fill_missing()` or `is_consistent()` (`crates/kiln_core/src/mesh.rs`).
+- Using the wrong `TextureKind`: albedo uploaded as `Linear` looks too dark, data maps uploaded as `Srgb` are decoded
+  wrongly (`crates/kiln_core/src/mesh.rs`).
+- Forgetting that heightfield rows are indexed `[iz * nx + ix]` produces transposed terrain (`crates/kiln_core/src/geom.rs`).
+- Reading wall-clock time or iterating a `HashMap` in deterministic code breaks same-seed reproducibility
+  (`crates/kiln_core/src/rng.rs`, `docs/ARCHITECTURE.md` section 3).
+
+---
+
+## kiln_render
+
+### What it does
+
+The wgpu renderer: takes a borrowed `RenderFrame` description (camera, environment, mesh instances, lights,
+particles, decals, debug lines, UI draw list) and draws it through a fixed ordered pass list (shadows, prepass, GTAO,
+clusters, forward PBR, sky/clouds, TAA, decals/particles, post, UI). Provides headless offscreen rendering to RGBA8
+and readback (`render_to_rgba8`), GPU timing stats, quality presets and material texture compression/caching.
+
+### What it does not do
+
+It does not own the window, surface or swapchain (the game creates them and passes a `wgpu::TextureView` to
+`render`). It does not author meshes, materials, particles, decals, HUD or game logic: callers supply `MeshData`,
+`TextureData`, `MaterialDesc`, `RenderFrame` slices and `UiDrawList`. It does not render water details here (that
+pass is in progress, `docs/WAVE4.md`).
+
+### Types and functions
+
+| Name | Signature | When to use |
+|---|---|---|
+| `create_device` | `pub fn create_device(compatible_surface: Option<&wgpu::Surface>) -> Result<Gpu, String>` | Headless device (pass `None`) or surface-compatible device creation. |
+| `create_device_with` | `pub fn create_device_with(instance: wgpu::Instance, compatible_surface: Option<&wgpu::Surface>) -> Result<Gpu, String>` | Windowed path after `create_instance()` and surface creation. |
+| `Renderer::new` | `pub fn new(gpu: &Gpu, output_format: wgpu::TextureFormat, width: u32, height: u32, settings: RenderSettings) -> Self` | Create the renderer for an output format and size. |
+| `Renderer::upload_mesh` | `pub fn upload_mesh(&mut self, mesh: &MeshData) -> MeshId` | Upload a CPU mesh (`upload_mesh_lods` accepts up to 4 LODs). |
+| `Renderer::create_material` | `pub fn create_material(&mut self, desc: &MaterialDesc) -> MaterialId` | Create a material from albedo/normal/ORM textures and factors. |
+| `Renderer::render_to_rgba8` | `pub fn render_to_rgba8(&mut self, frame: &RenderFrame) -> Vec<u8>` | Headless offscreen render + readback (sRGB RGBA8 bytes at output size). |
+| `Renderer::render_to_rgba8_with_stats` | `pub fn render_to_rgba8_with_stats(&mut self, frame: &RenderFrame) -> (Vec<u8>, FrameStats)` | Same with per-frame CPU/GPU/triangle/draw statistics. |
+| `Renderer::render` | `pub fn render(&mut self, frame: &RenderFrame, target: &wgpu::TextureView) -> FrameStats` | Present into a caller-provided target view (windowed play). |
+| `RenderSettings` | `pub struct RenderSettings` | Quality knobs: render scale, shadows, GTAO, TAA, bloom, fog, SSR, LOD bias, material knobs, post, DRS. |
+| `RenderSettings::preset` | `pub fn preset(p: QualityPreset) -> Self` | Start from `Low`, `Medium`, `High` or `Ultra` defaults. |
+| `Camera` | `pub struct Camera` | View pose and lens; `Camera::look_at(eye, target, fov_y)` and `Camera::new(pos, rot, fov_y)`. |
+| `MaterialDesc::standard` | `pub fn standard(albedo: &'a kiln_core::TextureData, normal: &'a kiln_core::TextureData, orm: &'a kiln_core::TextureData) -> Self` | Standard opaque PBR material descriptor from three textures. |
+
+### Minimal working example
+
+```rust
+    let gpu = create_device(None).map_err(|e| format!("GPU device: {e}"))?;
+    let (width, height) = (640u32, 400u32);
+    let mut renderer = Renderer::new(
+        &gpu,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        width,
+        height,
+        RenderSettings::preset(QualityPreset::High),
+    );
+
+    // One mesh (a 1 m bevel box centred on the origin) reused for the floor and the three objects.
+    let mesh: MeshData = kiln_procgen::meshkit::bevel_box(Vec3::splat(0.5), 0.04, 2);
+    if !mesh.is_consistent() {
+        return Err("bevel_box mesh is not consistent".into());
+    }
+    let mesh_id = renderer.upload_mesh(&mesh);
+
+    let albedo = TextureData::solid(16, 16, TextureKind::Srgb, [190, 168, 132, 255]);
+    let normal = TextureData::solid(16, 16, TextureKind::Linear, [128, 128, 255, 255]);
+    // ORM: r = AO, g = roughness, b = metallic, a = height (0.5 = mean surface).
+    let orm = TextureData::solid(16, 16, TextureKind::Linear, [255, 170, 20, 128]);
+    let material_id = renderer.create_material(&MaterialDesc::standard(&albedo, &normal, &orm));
+```
+Source: crates/kiln_samples/src/render_scene.rs
+
+```rust
+    let camera = Camera::look_at(Vec3::new(0.0, 2.1, 5.2), Vec3::new(0.0, 0.55, 0.0), 55f32.to_radians());
+    let env = Environment::at_time(17.5);
+    let lights = [Light::point(Vec3::new(-2.0, 3.0, 2.5), [1.0, 0.85, 0.7], 4.0, 8.0)];
+    let ui = UiDrawList::default();
+
+    let mut pixels = Vec::new();
+    let mut last_stats = FrameStats::default();
+    let frames = 4u32;
+    for i in 0..frames {
+        let frame = RenderFrame {
+            camera,
+            time: i as f32 / 60.0,
+            dt: 1.0 / 60.0,
+            env,
+            instances: &instances,
+            lights: &lights,
+            particles: &[],
+            decals: &[],
+            lines: &[],
+            ui: &ui,
+            water: &[],
+        };
+        let (px, stats) = renderer.render_to_rgba8_with_stats(&frame);
+        pixels = px;
+        last_stats = stats;
+    }
+```
+Source: crates/kiln_samples/src/render_scene.rs
+
+### Units and conventions
+
+- Reverse-Z infinite projection: near = 0.05 m, depth 1 = near, depth 0 = infinity/sky, `Depth32Float`, compare
+  `Greater`. Scene colour is linear HDR `Rgba16Float`; only the post pass writes the display format and applies sRGB.
+- Light units (docs/WAVE3.md section 3, crates/kiln_render/README.md section 1): illuminance in kilolux, luminance in
+  kilonits, `Light::intensity` in kilocandela, `EntityView::emissive` in kilonits. `Environment::at_time(hours)` gives
+  the analytic day cycle; override fields after building it. Exposure scale is `2^exposure_bias`.
+- Material texture rules: albedo sRGB, normal linear +Y with mips renormalised, ORM linear with r=AO, g=roughness,
+  b=metallic, a=height. `MaterialDesc.roughness/metallic` multiply ORM g/b; factor-only materials use a flat layer.
+- `MeshInstance` flags: `CAST_SHADOW`, `VIEWMODEL` (own FOV and compressed depth), `NO_CULL_FRUSTUM`, `WIND`
+  (vertex alpha sway), `UNLIT`. `prev_transform` is last frame's transform for velocity; pass `transform` again if unknown.
+- Triplanar is world-space (slides on moving objects); POM does not write displaced depth; LOD error uses output
+  resolution height; `reset_history()` on camera cuts.
+
+### Costs
+
+- culling 20,000 instances (16 meshes): about 1 ms cull+sort+upload on this machine (`crates/kiln_render/README.md`
+  section 8; GPU test `cull_sort_upload_20k_instances_cpu_time`).
+- Texture compression: 31 materials at 1024 px cold encode 6.7 s on 3 threads, warm cache 0.11 s; VRAM 167.8 MB
+  compressed vs 671 MB plain at 1024, 41.9 MB at 512 (`docs/guide-notes/wave2-perf-materials.md` sections 0 and 3).
+- Particles/decals: ~1 ns per soft-layer pixel; one explosion at 8 m 0.3 to 0.8 ms, firefight ~0.2 ms; stress of 40
+  simultaneous explosions 1.6 to 2.5 ms, over the 0.7 ms transparent budget
+  (`crates/kiln_render/README.md` last section, `docs/guide-notes/wave3-effects-hud.md`).
+- Measured by `render_scene` (640x400 High, headless): 4 instances, 9 draw calls, 6000 triangles, 0.555 ms CPU,
+  3.706 ms GPU on the Intel integrated adapter (`crates/kiln_samples/src/render_scene.rs` output).
+- `kiln_render` tests: 86 unit + 5 GPU integration tests pass, 1 ignored, about 5.5 s under the GPU lock (measured).
+
+### Mistakes that fail silently
+
+- Running two GPU programs at once: Mesa can SIGSEGV or corrupt timings; always use the GPU lock
+  (`crates/kiln_render/README.md` section 10, `docs/WAVE4.md` section 2).
+- Wrong winding/tangent conventions: faces are culled or normal maps shade inverted; keep CCW and
+  `bitangent = cross(normal, tangent.xyz) * tangent.w` (`crates/kiln_render/README.md` section 1).
+- Albedo must be `TextureKind::Srgb` while normal/ORM must be `Linear`; mixing them silently changes brightness/normals
+  (`crates/kiln_core/src/mesh.rs`, `crates/kiln_render/README.md` section 1).
+- Not calling `Renderer::reset_history()` after a camera cut leaves TAA/velocity ghosts
+  (`crates/kiln_render/README.md`, `docs/guide-notes/wave3-shell.md`).
+- Forgetting `Renderer::set_ui_font_atlas` leaves HUD text as blank glyphs; source docs say it must be called once at
+  startup (`docs/WAVE3.md` section 8, `crates/kestrel_present/src/lib.rs`).
+- GPU timings are 2 to 4 frames latent unless `set_sync_timings(true)` (`crates/kiln_render/README.md` section 10).
+- `Renderer::new` panics on shader compile failure and wgpu validation errors panic via the uncaptured-error handler
+  unless `KILN_WGPU_LENIENT=1` (`crates/kiln_render/README.md` section 1).
+
+---
+
+## kiln_physics
+
+### What it does
+
+Pure-CPU 3D rigid-body physics: dynamic boxes, spheres and capsules; static OBBs and heightfield terrain; persistent
+contact manifolds; soft-step solver with warm starting; broadphase dynamic AABB tree; sleeping islands; ray, sphere-cast,
+capsule-cast and overlap queries; contact events; and a kinematic capsule `CharacterController` with sliding,
+autostep, ground snapping and body pushing.
+
+### What it does not do
+
+No joints, vehicles, soft bodies, cloth or fracture; no convex hulls or general triangle-mesh colliders; no
+multi-threading; the character controller is not a rigid body and cannot be pushed by bodies. It does not know about
+rendering, audio or game rules; contact events only report geometry/surface/impulse data.
+
+### Types and functions
+
+| Name | Signature | When to use |
+|---|---|---|
+| `PhysicsWorld::new` | `pub fn new(gravity: Vec3) -> Self` | Create an empty world, normally with `Vec3::new(0.0, -9.81, 0.0)`. |
+| `PhysicsWorld::add_static` | `pub fn add_static(&mut self, obb: Obb, surface: SurfaceKind, user: u64) -> StaticHandle` | Add fixed box colliders (floors, walls, static props). |
+| `PhysicsWorld::set_heightfield` | `pub fn set_heightfield(&mut self, hf: Heightfield, surface: SurfaceKind)` | Install terrain collision from a `Heightfield`. |
+| `PhysicsWorld::add_body` | `pub fn add_body(&mut self, mut desc: BodyDesc) -> BodyHandle` | Spawn a dynamic rigid body; keep the generational handle. |
+| `PhysicsWorld::step` | `pub fn step(&mut self, dt: f32)` | Advance one fixed tick with `kiln_core::SIM_DT`. |
+| `PhysicsWorld::body` | `pub fn body(&self, h: BodyHandle) -> Option<&Body>` | Read pose/velocity/mass/sleep state; `body_mut` exists for writes. |
+| `PhysicsWorld::apply_impulse` | `pub fn apply_impulse(&mut self, h: BodyHandle, impulse: Vec3, world_point: Option<Vec3>)` | Push/hit a body; wakes it and applies torque when a world point is given. |
+| `PhysicsWorld::raycast` | `pub fn raycast(&self, ray: Ray, max_t: f32, filter: QueryFilter) -> Option<RayHit>` | Hitscan, line-of-sight, ground probes; filter controls statics/bodies and exclusions. |
+| `BodyDesc` | `pub struct BodyDesc` | Body setup: shape, pose, velocities, density/mass, friction, restitution, surface, user, CCD, layers, fixed. |
+| `BodyDesc::with_surface` | `pub fn with_surface(mut self, s: SurfaceKind) -> Self` | Copy friction/restitution defaults from a `SurfaceKind`. |
+| `Shape` | `pub enum Shape` | Collision primitive: `Box { half: Vec3 }`, `Sphere { radius: f32 }`, `Capsule { radius: f32, half_height: f32 }`. |
+| `CharacterController::move_and_slide` | `pub fn move_and_slide(&self, world: &mut PhysicsWorld, state: &mut CharacterState, desired_delta: Vec3, dt: f32)` | Move a kinematic player capsule with collision response and ground state. |
+
+### Minimal working example
+
+```rust
+pub fn run() -> Result<PhysicsDropResult, String> {
+    let mut world = PhysicsWorld::new(Vec3::new(0.0, -9.81, 0.0));
+    // Top surface at y = 0 so a box with half-extent 0.25 rests with its centre at y = 0.25.
+    world.add_static(
+        Obb::axis_aligned(Vec3::new(0.0, -0.5, 0.0), Vec3::new(20.0, 0.5, 20.0)),
+        SurfaceKind::Concrete,
+        0,
+    );
+
+    let mut handles = Vec::new();
+    for row in 0..4 {
+        for col in 0..5 {
+            let i = row * 5 + col;
+            let x = (col as f32 - 2.0) * 0.8;
+            let z = (row as f32 - 1.5) * 0.8;
+            let y = 0.5 + 0.15 * i as f32;
+            let desc = BodyDesc::new(Shape::Box { half: Vec3::splat(0.25) }, Vec3::new(x, y, z))
+                .with_surface(SurfaceKind::Wood);
+            handles.push(world.add_body(desc));
+        }
+    }
+
+    let ticks = 300u32;
+    for _ in 0..ticks {
+        world.step(SIM_DT);
+    }
+
+    let mut heights = Vec::with_capacity(handles.len());
+    for h in &handles {
+        let b = world.body(*h).ok_or_else(|| format!("body {h:?} disappeared"))?;
+        if !b.pos.is_finite() {
+            return Err(format!("non-finite position on body {h:?}: {:?}", b.pos));
+        }
+        heights.push(b.pos.y);
+    }
+    let stats = world.stats();
+    Ok(PhysicsDropResult { heights, ticks, bodies: stats.bodies as u32, awake: stats.awake as u32 })
+}
+```
+Source: crates/kiln_samples/src/physics_drop.rs
+
+### Units and conventions
+
+- +Y up, metres, kilograms, seconds, right-handed. Gravity is normally `(0, -9.81, 0)`; the game may scale gravity
+  for the player capsule only (`docs/ARCHITECTURE.md` section 3).
+- `Shape::Box { half }` uses half-extents. `Shape::Capsule { radius, half_height }` has a local-Y axis and
+  `half_height` is the half-length of the internal segment between hemisphere centres (total height =
+  `2 * (half_height + radius)`).
+- `BodyDesc::density` is kg/m³ used unless `mass: Some(kg)` overrides it. `fixed: true` gives infinite mass and
+  zero velocity (moved via `body_mut`); `can_sleep` controls island sleeping.
+- Friction/restitution come from `SurfaceKind::physical()` unless overridden; default collision layer is
+  `LAYER_DEFAULT` (bit 0), mask `u32::MAX`. `ContactEventConfig` thresholds notable collisions (defaults
+  `min_begin_speed` 0.4, `min_impact_speed` 1.5, `cooldown_s` 0.12, `max_queued` 512) in `crates/kiln_physics/src/world.rs`.
+- Bodies store `prev_pos`/`prev_rot` for render interpolation. `QueryFilter::{all, statics_only, bodies_only, excluding}`.
+
+### Costs
+
+- `nice -n 10 cargo run --release -p kiln_physics --example physics_bench` measured on this machine:
+  300-body pile active phase avg 0.6137 ms (p50 0.6517, p95 0.9825, worst 1.1768 ms); resting phase avg 0.0005 ms;
+  all 839 steps avg 0.2993 ms, worst 1.1768 ms; final awake 0; max penetration 0.0047 m.
+  1000 sleeping boxes + 50 awake spheres over 180 steps: avg 0.1284 ms (p95 0.2904, worst 0.3567).
+- Tests: 30 passed across 7 test files, about 0.6 s wall time (measured).
+
+### Mistakes that fail silently
+
+- Mutating a body through `body_mut` does not wake it; call `wake(h)` or use `apply_impulse` (documented in
+  `docs/ARCHITECTURE.md` section 5.1 and `crates/kiln_physics/src/world.rs`).
+- Treating `half_height` as the full height of a capsule gives a capsule almost twice as tall
+  (`crates/kiln_physics/src/shape.rs`).
+- Expecting determinism across a different body creation/removal order: only same-machine, same-binary, same-order
+  runs are bit-identical (`crates/kiln_physics/src/world.rs` header, `docs/guide-notes/physics.md`).
+- Relying on bodies to push the kinematic character: `CharacterController` pushes bodies, bodies only block it
+  (`crates/kiln_physics/src/character.rs` header).
+- Skipping `ccd: true` on fast small bodies lets them tunnel through static walls/terrain; the default is `false`
+  (`crates/kiln_physics/src/body.rs`).
+- Using stale `BodyHandle`s after removal: generational handles return `None`, so handle that instead of unwrapping
+  (`crates/kiln_physics/src/world.rs` `body`).
+
+---
+
+## kiln_audio
+
+### What it does
+
+Real-time-capable audio engine with one mixer core shared by the device callback and offline rendering: buses, voice
+ranking with virtual voices, spatial panning/attenuation/propagation delay, FDN reverb, look-ahead limiter, procedural
+synthesis of every sound (`SoundBank`), adaptive music director, WAV read/write and numeric analysis. Same seed and
+timeline produce the same offline audio.
+
+### What it does not do
+
+No sound-file synthesis pipeline or external sample library; no convolution reverb/HRTF; no gameplay event mapping
+(that is `kestrel_sound`); no window/UI; agents must not open real audio devices—use `AudioEngine::offline` and WAV
+analysis. Voice cap is fixed at construction (`AudioConfig::max_real_voices`, default 48).
+
+### Types and functions
+
+| Name | Signature | When to use |
+|---|---|---|
+| `AudioEngine::offline` | `pub fn offline(sample_rate: u32) -> Self` | Headless/test engine; pull stereo samples with `render`. |
+| `AudioEngine::start` | `pub fn start() -> Self` | Open the default audio device for play; falls back to a null device. |
+| `AudioEngine::register` | `pub fn register(&mut self, buf: SoundBuffer) -> SoundId` | Register synthesised or loaded PCM data. |
+| `AudioEngine::play` | `pub fn play(&mut self, sound: SoundId, p: PlayParams) -> VoiceHandle` | Start a voice with bus/gain/pitch/spatial/loop/priority settings. |
+| `AudioEngine::render` | `pub fn render(&mut self, frames: usize) -> Vec<f32>` | Pull interleaved stereo samples from an offline engine. |
+| `AudioEngine::set_listener` | `pub fn set_listener(&mut self, pos: Vec3, forward: Vec3, up: Vec3, vel: Vec3)` | Set listener pose/velocity for spatial voices. |
+| `SoundBank::generate` | `pub fn generate(engine: &mut AudioEngine, seed: u64) -> Self` | Synthesise and register every game sound variant; call once at startup. |
+| `SoundBank::id` | `pub fn id(&self, kind: SoundKind, variant: u32) -> SoundId` | Get a seeded variant handle for a `SoundKind`. |
+| `PlayParams` | `pub struct PlayParams` | Voice options; start from `PlayParams::on(bus)` and chain `at`, `with_gain`, `with_pitch`, `looping`. |
+| `SoundKind` | `pub enum SoundKind` | The full sound catalogue (weapons, impacts, footsteps, machines, ambience, UI). |
+| `SoundBuffer` | `pub struct SoundBuffer { pub sample_rate: u32, pub channels: u8, pub samples: Vec<f32> }` | Mono/stereo PCM buffer; helpers `mono`, `stereo`, `frames`, `duration_s`. |
+| `write_wav` | `pub fn write_wav<P: AsRef<Path>>(path: P, sample_rate: u32, channels: u16, samples: &[f32]) -> io::Result<()>` | Dump interleaved samples as 16-bit PCM WAV for offline checks. |
+
+### Minimal working example
+
+```rust
+pub fn run(path: &str) -> Result<AudioOfflineResult, String> {
+    let sample_rate = 48_000u32;
+    let mut engine = AudioEngine::offline(sample_rate);
+
+    // 0.25 s of a 440 Hz sine is exactly 110 cycles, so looping it has no discontinuity.
+    let mut osc = Osc::new(Wave::Sine, sample_rate as f32);
+    let tone: Vec<f32> = (0..(sample_rate / 4)).map(|_| osc.tick(440.0) * 0.8).collect();
+    let id = engine.register(SoundBuffer::mono(sample_rate, tone));
+    engine.play(id, PlayParams::on(Bus::Sfx).with_gain(0.5).looping());
+
+    let frames = sample_rate as usize * 2;
+    let samples = engine.render(frames);
+    if samples.len() != frames * 2 {
+        return Err(format!("render returned {} samples, expected {}", samples.len(), frames * 2));
+    }
+
+    write_wav(path, sample_rate, 2, &samples).map_err(|e| format!("write {path}: {e}"))?;
+    let r = report(&samples, 2, sample_rate as f32);
+    if !r.peak.is_finite() || r.peak <= 0.0 {
+        return Err(format!("silent or non-finite output, peak {}", r.peak));
+    }
+    if r.nan_count > 0 {
+        return Err(format!("{} non-finite samples in output", r.nan_count));
+    }
+```
+Source: crates/kiln_samples/src/audio_offline.rs
+
+### Units and conventions
+
+- Samples are `f32` in [-1, 1], interleaved stereo on the engine output; `SoundBuffer` can be mono or stereo with its
+  own `sample_rate`. Mixer buses: `Master`, `Sfx`, `Weapons`, `Ambience`, `Music`, `Ui` (`Bus::ALL`).
+- `PlayParams`: `priority` 0..255 (128 neutral), `occlusion` 0..1, `reverb_send` 0..1, `start_delay_s` seconds;
+  `Spatial::{pos, vel, min_dist, max_dist, rolloff}` uses inverse-distance rolloff with fade to silence by 1.5x max_dist.
+- `AcousticEnv::outdoor()` and `AcousticEnv::bunker()` select reverb FDN parameters. Music starts disabled:
+  `engine.music().set_enabled(true)`; `set_intensity(0..1)` is smoothed and changes layers on bar boundaries.
+- Propagation delay uses `SPEED_OF_SOUND` 343 m/s in `kestrel_sound`; engine `play_propagated` computes delay from
+  listener distance. Offline rendering is chunking-independent/deterministic (tests).
+
+### Costs
+
+- `SoundBank::generate` measured by `nice -n 10 cargo run --release -p kiln_audio --example audio_dump -- /data/kestrel-scratch/w4-W4/audio --quick`:
+  0.377 s on 3 threads, 225 buffers, 226.4 s of audio, 43.5 MB.
+- `audio_offline` sample: renders 96,000 stereo frames (2.0 s at 48 kHz) to a 384,044-byte WAV; measured peak 0.2828,
+  RMS 0.1999, clipped 0.
+- Default voice cap 48 (`AudioConfig::max_real_voices`, `crates/kiln_audio/src/mixer.rs`); `kestrel_sound` tests take
+  about 8.9 s because each scenario builds the bank; `kiln_audio` tests: 32 passed, 1 ignored, about 6.7 s.
+
+### Mistakes that fail silently
+
+- A mono buffer panned to the centre loses 3 dB per channel (equal-power pan: 0.8 amplitude × 0.5 gain / sqrt(2) =
+  0.2828 peak in the sample), not 0.4; account for it when setting expected levels (`crates/kiln_samples/src/audio_offline.rs`).
+- Forgetting `set_listener` leaves spatial voices evaluated relative to the origin, so distance/panning are wrong
+  (`crates/kiln_audio/src/engine.rs`, `crates/kiln_audio/src/voice.rs`).
+- Music is silent until `set_enabled(true)` (engine doc comment; `docs/WAVE3.md` section 8).
+- Trying to "fix" propagation delay in whole mixer blocks made distant blasts arrive ~80 ms early; the engine keeps
+  fractional delay for the voice (`docs/guide-notes/wave3-sound.md`, "What no guide covered").
+- Using a real device in agent tasks breaks the machine-courtesy rule; use `AudioEngine::offline` (`docs/WAVE4.md`
+  section 2).
+- 16-bit `write_wav` clamps samples to [-1, 1]; use `write_wav_f32` if you need unclamped floats (`crates/kiln_audio/src/wav.rs`).
+
+---
+
+## kiln_procgen
+
+### What it does
+
+Deterministic procedural content for Kestrel Range: noise/fractals, heightfield terrain with hydraulic erosion and
+chunk/LOD meshes, a mesh kit (box/bevel/cylinder/sphere/capsule/torus/lathe/extrude/pipe/beams/stairs and kitbash
+pieces/assemblies), 31 procedural PBR texture recipes, Poisson-disc scatter and the full `generate_level` layout.
+Same seed produces the same level (hash-checked).
+
+### What it does not do
+
+It does not render or upload anything (that is `kiln_render`) and has no skeletal animation, skinning, UV unwrap,
+booleans or dynamic simulation. The built-in `generate_level` builds one specific map (Kestrel Range proving ground);
+a different game uses the lower-level generators (terrain, meshkit, texgen, scatter) or writes its own level layout.
+
+### Types and functions
+
+| Name | Signature | When to use |
+|---|---|---|
+| `generate_level` | `pub fn generate_level(p: &LevelGenParams) -> LevelDesc` | Generate the full Kestrel Range `LevelDesc` from a seed. |
+| `LevelGenParams` | `pub struct LevelGenParams` | Seed, texture size (256/512/1024), terrain samples, erosion droplets. |
+| `LevelGenParams::fast` | `pub fn fast() -> Self` | Smaller textures/fewer droplets for tests and quick captures. |
+| `LevelDesc` | `pub struct LevelDesc` | Level contract: heightfield, mesh/material libraries, statics, scatter, prop defs, dynamics, lights, spawns, parts, POIs. |
+| `MaterialKind` | `pub enum MaterialKind` | Names the 31 built-in PBR surface looks (`MaterialKind::all()`). |
+| `MaterialKind::generate` | `pub fn generate(kind: MaterialKind, size: u32, seed: u64) -> TextureSet` | Generate one tileable albedo/normal/ORM texture set. |
+| `material_def` | `pub fn material_def(kind: MaterialKind, size: u32, seed: u64) -> MaterialDef` | Texture set plus scalar parameters for the renderer. |
+| `bevel_box` | `pub fn bevel_box(half: Vec3, r: f32, segs: usize) -> Mesh` | Rounded/chamfered box primitive for props, floors and samples. |
+| `fbm2` | `pub fn fbm2(x: f32, y: f32, seed: u32, octaves: u32, lacunarity: f32, gain: f32) -> f32` | Fractal Brownian motion for terrain/scatter/texture fields. |
+| `generate_terrain` | `pub fn generate_terrain(p: &TerrainParams) -> TerrainData` | Terrain heightfield generation/erosion without the full level. |
+| `build_chunks` | `pub fn build_chunks(t: &TerrainData, chunk_cells: usize, pads: &[FlatPad]) -> Vec<TerrainChunk>` | Split terrain data into mesh chunks (see `build_chunks_lod` for LOD). |
+| `poisson_disc` | `pub fn poisson_disc(rng: &mut Rng, min: Vec2, max: Vec2, radius_at: &dyn Fn(Vec2) -> Option<f32>, max_points: usize) -> Vec<Vec2>` | Evenly spaced scatter points with variable radius. |
+
+### Minimal working example
+
+```rust
+pub fn run() -> Result<GenLevelResult, String> {
+    let params = LevelGenParams { seed: 2026, ..LevelGenParams::fast() };
+    let a = generate_level(&params);
+    let b = generate_level(&params);
+    let first = LevelCounts::from_level(params.seed, &a);
+    let second = LevelCounts::from_level(params.seed, &b);
+    let identical = a.meshes.len() == b.meshes.len()
+        && a.statics.len() == b.statics.len()
+        && a.scatter.len() == b.scatter.len()
+        && a.dynamics.len() == b.dynamics.len()
+        && a.lights.len() == b.lights.len()
+        && first.triangles == second.triangles
+        && first.scatter_instances == second.scatter_instances
+        && first.hash == second.hash;
+    if first.triangles == 0 {
+        return Err("level generation produced no triangles".into());
+    }
+    Ok(GenLevelResult { first, second, identical })
+}
+```
+Source: crates/kiln_samples/src/gen_level.rs
+
+### Units and conventions
+
+- Metres, +Y up, -Z north (level site plan in `crates/kiln_procgen/src/level/mod.rs`). Default level: 513x513
+  heightfield samples at 1 m cells (512 m square, origin centred), floor base height `FLOOR_HEIGHT` 6.0.
+- All randomness is seeded (`Rng`, `seed: u64`); `generate_level(fast)` with the same seed gives identical counts and
+  `level_hash` (measured in the sample). Material textures: albedo sRGB, normal linear +Y up, ORM linear; row 0 is the
+  top and +V points DOWN the image, also the direction weathering runs (`crates/kiln_procgen/src/texgen/mod.rs`).
+- `LevelDesc` fields index into `meshes`/`materials`; `prop_defs` has one entry per `PropKind` (12); LOD meshes are
+  named `<name>#lod1`, `<name>#lod2`; `PartLibrary` assemblies are named "drone", "walker", "turret", "vm_*",
+  "grenade", "plasma_bolt". `LevelDesc::mesh_index`, `material_index`, `prop_def` do name lookups.
+
+### Costs
+
+- `generate_level(LevelGenParams::fast())`: measured 3.56 s in the `kiln_procgen` level test; seed 2026 sample
+  produces 601 meshes, 31 materials, 334 statics (64 terrain chunks), 11 scatter batches with 3631 instances, 113
+  dynamics, 12 prop defs, 61 lights, 18 enemy spawns, 28 patrol points, 14 POIs, 2,540,695 triangles; two runs took
+  about 7.9 s (`nice -n 10 cargo run --release -p kiln_samples --example gen_level`).
+- `kiln_procgen` tests: 58 passed, 1 ignored, about 19 s wall time (measured).
+- Mesh kit and texgen tests run in under 0.1 s; the cost is level generation + texture recipes.
+
+### Mistakes that fail silently
+
+- Setting UVs with +V pointing up on vertical surfaces makes weathering/rust streaks run upward; +V is down
+  (`crates/kiln_procgen/src/texgen/mod.rs` header).
+- `triplanar: true` projects in world space and slides on moving objects; use UV-mapped materials for dynamic props
+  (`crates/kiln_render/README.md` section 10).
+- Passing a `LevelGenParams::fast()` level to a high-quality capture still costs seconds and uses smaller textures;
+  use full parameters for final content (`crates/kiln_procgen/src/types.rs`).
+- Treating `PropDef::shape` as render-mesh bounds: shapes must match the mesh within tolerance (checked by
+  `crates/kiln_procgen/tests/level.rs`).
+- Forgetting `PropKind::ALL`/`prop_defs` correspondence breaks prop spawning by `u16` index in the sim.
+
+---
+
+## kiln_ai
+
+### What it does
+
+Engine-agnostic AI toolkit: a walkability/clearance navigation grid with A* and any-angle smoothing over a
+`Heightfield` with OBB obstacles, perception (sight cone/LOS closure, hearing with distance falloff and occlusion,
+awareness meters, stimulus log), a reactive behaviour tree runtime with typed blackboard, steering behaviours and
+avoidance (seek/arrive/flee/pursue/evade/wander, predictive avoidance, whiskers, ORCA, `Vehicle`), path following and
+time-sliced path queues, flight altitude field, cover/flank queries and utility scoring.
+
+### What it does not do
+
+It does not touch physics, rendering or audio directly: world queries are closures or host methods. It is not a full
+navmesh (grid only, 2D walkability), has no character animation, no global planner/goap beyond simple utility, and the
+behaviour tree requires a `'static` context type.
+
+### Types and functions
+
+| Name | Signature | When to use |
+|---|---|---|
+| `NavGrid::build` | `pub fn build(hf: &Heightfield, obstacles: &[Obb], params: &NavParams) -> Self` | Build a walkability/clearance grid from terrain and static OBBs. |
+| `NavGrid::find_path` | `pub fn find_path(&self, from: Vec3, to: Vec3, out: &mut Vec<Vec3>) -> bool` | Find a smoothed any-angle path between two points; false when unreachable. |
+| `NavGrid::nearest_walkable` | `pub fn nearest_walkable(&self, p: Vec3, max_radius: f32) -> Option<Vec3>` | Snap a position to the closest walkable cell within a radius. |
+| `NavGrid::stamp_obstacle` | `pub fn stamp_obstacle(&mut self, obb: &Obb, blocked: bool)` | Add/remove a dynamic obstacle (then refresh components when needed). |
+| `NavParams` | `pub struct NavParams` | Cell size, slope limit, step height, agent height/radius, snap radius, comfort clearance, heuristic weight. |
+| `path_length_xz` | `pub fn path_length_xz(p: &[Vec3]) -> f32` | Measure the horizontal length of a path polyline. |
+| `Perceiver::see` | `pub fn see(&mut self, id: u32, obs: &Observer, target: &SightTarget, los: &mut dyn FnMut(Vec3, Vec3) -> bool) -> SightSample` | Feed one sight evaluation using a caller line-of-sight closure. |
+| `Perceiver::hear` | `pub fn hear(&mut self, listener: Vec3, ev: &NoiseEvent, source: Option<u32>, occlusion: Option<&mut dyn FnMut(Vec3, Vec3) -> f32>) -> Option<Heard>` | Feed a noise event; awareness rises with distance falloff/occlusion. |
+| `BehaviorTree` | `pub struct BehaviorTree<C>` | Reactive behaviour tree over a user context with a typed `Blackboard`. |
+| `action` | `pub fn action<C: 'static>(name: &str, f: impl FnMut(&mut Tick<C>) -> Status + 'static) -> N<C>` | Leaf action node returning `Success`/`Failure`/`Running`. |
+| `seek` | `pub fn seek<V: Vector>(pos: V, target: V, max_speed: f32) -> V` | Desired velocity toward a target (works for `Vec2` and `Vec3`). |
+| `Vehicle` | `pub struct Vehicle<V: Vector>` | Acceleration/turn-rate-limited point mass; `step(desired, dt)` integrates it. |
+
+### Minimal working example
+
+```rust
+pub fn run() -> Result<NavPathResult, String> {
+    let n = 65usize;
+    let hf = Heightfield::new_flat(n, n, 1.0, Vec3::new(-32.0, 0.0, -32.0));
+    // Wall spans x = -6..6, z = -1..1, from the ground to y = 3.
+    let wall = Obb::axis_aligned(Vec3::new(0.0, 1.5, 0.0), Vec3::new(6.0, 1.5, 1.0));
+    let params = NavParams { cell_size: 0.5, ..NavParams::default() };
+    let nav = NavGrid::build(&hf, &[wall], &params);
+    if !nav.is_walkable(Vec3::new(-16.0, 0.0, -12.0)) || !nav.is_walkable(Vec3::new(16.0, 0.0, 12.0)) {
+        return Err("start or goal cell is not walkable".into());
+    }
+    let start = Vec3::new(-16.0, 0.0, -12.0);
+    let goal = Vec3::new(16.0, 0.0, 12.0);
+    let mut path = Vec::new();
+    let found = nav.find_path(start, goal, &mut path);
+    if !found || path.len() < 2 {
+        return Err(format!("no path found (found={found}, waypoints={})", path.len()));
+    }
+    for p in &path {
+        if !p.is_finite() {
+            return Err(format!("non-finite waypoint {p:?}"));
+        }
+    }
+    let length_m = path_length_xz(&path);
+    let straight_m = (goal - start).length();
+```
+Source: crates/kiln_samples/src/nav_path.rs
+
+### Units and conventions
+
+- Grid spacing `cell_size` metres (0.5 to 1.0 typical). Heights come from the `Heightfield`; cells steeper than
+  `max_slope_deg` (default 40) or whose adjacent height difference exceeds `max_step` (0.6 m) are blocked. Obstacles
+  block cells when their vertical span overlaps `[ground + max_step, ground + agent_height]`.
+- Clearance is stored in 1/16 m units, capped at 8 m; a cell is walkable for radius `r` iff `clear >= r`. Default
+  agent radius 0.4 m, agent height 1.8 m, snap radius 8 m.
+- Paths are smoothed XZ polylines at ground height; `path_length_xz` sums XZ distance. Component labels make
+  unreachable checks O(1) (`ComponentState::{Exact, MaybeSplit, Stale}`); blocking edits may leave labels valid for
+  reachability until `refresh_components()`.
+- Perception formulas use distance/light/occlusion closures; hearing falloff is squared normalised distance, with
+  awareness stored per target and a general meter. All randomness uses `kiln_core::Rng`.
+
+### Costs
+
+- `kiln_ai` `nav_perf` test measured: 1025x1025 = 1,050,625 cells build 102 ms, 11.6 MB, 15 components; typical
+  ~100 m paths mean 0.033 ms, worst 0.266 ms; worst across map 0.771 ms; unreachable 0.0001 ms; stamp 10x10 m box
+  0.11 ms; component refresh (512x512) 3.49 ms.
+- Tests: 54 passed, 2 ignored, about 0.43 s wall time (measured).
+- A full grid build on the 512 m world is ~100 ms and ~12 MB, so build once at level load and update dynamically with
+  `stamp_obstacle`/`refresh_components`.
+
+### Mistakes that fail silently
+
+- An unreachable goal without component labelling floods the 1M-cell grid for 40 to 100 ms; this was measured and
+  fixed with components/`PathQueue` (`docs/guide-notes/wave3-simulation.md` line ~199, `docs/guide-notes/ai.md`).
+- Blocking/unblocking obstacles via `stamp_obstacle` without refreshing components can leave `MaybeSplit`/`Stale`
+  labels; trust only the documented guarantees (`crates/kiln_ai/src/nav/mod.rs`, `docs/guide-notes/ai.md`).
+- Using `kiln_ai::bt` with a context that borrows per-tick state fails because leaf closures require `'static`;
+  `kestrel_enemies` chose explicit state machines for this reason (`crates/kestrel_enemies/src/lib.rs` header).
+- Assuming `find_path` fails hard when start/goal are blocked: it snaps within `snap_radius`; check `nearest_walkable`
+  or `is_walkable` explicitly (`crates/kiln_ai/src/nav/mod.rs`).
+- `PathFollower` outputs a target/status and never moves the agent; steering/motion is the caller's job
+  (`docs/guide-notes/ai.md`).
+
+---
+
+## kiln_asset
+
+### What it does
+
+Imports binary glTF 2.0 (`.glb`) models made outside the engine: bounds-checked container/JSON parsing, accessors
+(all component types, normalised, byte stride, sparse, missing buffer views), triangle primitives (list/strip/fan),
+node hierarchy transforms, smooth normals/tangents computed when absent, PBR metallic-roughness factors and textures,
+PNG image decoding, and mesh hygiene (drop degenerate triangles, renormalise). Also provides mesh/texture helpers and
+parsers for bundled weapon metadata JSON files.
+
+### What it does not do
+
+No `.gltf` + external `.bin` loading, no JPEG textures, no animation/skinning/morph targets, no `doubleSided` import,
+no streaming/async loading and no level/material database. `translucent` is only a flag; rendering glass is not done
+here. It does not upload to the GPU (`kiln_render` does) and does not attach weapon textures automatically unless you
+call `attach_png_set`/`attach_texture_set`.
+
+### Types and functions
+
+| Name | Signature | When to use |
+|---|---|---|
+| `load_glb_file` | `pub fn load_glb_file(path: &std::path::Path) -> Result<ImportedModel, AssetError>` | Load a `.glb` from disk, resolving relative image URIs next to the file. |
+| `load_glb` | `pub fn load_glb(name: &str, bytes: &[u8]) -> Result<ImportedModel, AssetError>` | Load a `.glb` already in memory. |
+| `ImportedModel` | `pub struct ImportedModel` | Loaded model: `name`, `parts`, `materials`, `warnings`. |
+| `ImportedPart` | `pub struct ImportedPart` | One drawable primitive: `name`, `mesh: MeshData`, `material` index, `local` transform. |
+| `ImportedMaterial` | `pub struct ImportedMaterial` | PBR factors, optional albedo/normal/ORM textures, `translucent` flag. |
+| `triangle_count` | `pub fn triangle_count(model: &ImportedModel) -> usize` | Total triangles over all parts. |
+| `triangle_report` | `pub fn triangle_report(model: &ImportedModel) -> Vec<(String, usize)>` | Per-part triangle counts for inspection/validation. |
+| `model_bounds` | `pub fn model_bounds(model: &ImportedModel) -> Aabb` | Bounding box in the model's local space. |
+| `attach_png_set` | `pub fn attach_png_set(model: &mut ImportedModel, dir: &std::path::Path, stem: &str) -> Result<(), AssetError>` | Attach `<stem>_albedo.png`, `<stem>_normal.png`, `<stem>_orm.png` to every material. |
+| `parse_parts_json` | `pub fn parse_parts_json(text: &str) -> Result<PartsMap, AssetError>` | Parse weapon moving-part metadata (pivots, travel, sockets). |
+| `parse_materials_json` | `pub fn parse_materials_json(text: &str) -> Result<WeaponMeta, AssetError>` | Parse weapon material marker JSON. |
+| `load_png_file` | `pub fn load_png_file(path: &std::path::Path, srgb: bool) -> Result<TextureData, AssetError>` | Decode a standalone PNG as sRGB (albedo) or linear `TextureData`. |
+
+### Minimal working example
+
+```rust
+pub fn run() -> Result<LoadModelResult, String> {
+    let path = model_path();
+    if !path.exists() {
+        return Err(format!("model not found at {}", path.display()));
+    }
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let model = load_glb_file(&path).map_err(|e| format!("load {}: {e}", path.display()))?;
+    if model.parts.is_empty() {
+        return Err("model has no parts".into());
+    }
+    let parts = model
+        .parts
+        .iter()
+        .map(|p| PartInfo {
+            name: p.name.clone(),
+            triangles: p.mesh.triangle_count(),
+            vertices: p.mesh.vertex_count(),
+            material: p.material,
+        })
+        .collect();
+```
+Source: crates/kiln_samples/src/load_model.rs
+
+### Units and conventions
+
+- glTF and the engine are both right-handed, +Y up, counter-clockwise front faces, so positions/winding/node transforms
+  are copied unchanged. UVs have top-left origin in both; tangents follow
+  `bitangent = cross(normal, tangent.xyz) * tangent.w` (glTF style, image-UP) (`crates/kiln_asset/src/glb.rs` header).
+- Texture conversion: albedo sRGB RGBA8; normal linear +Y; ORM = occlusion in r, roughness g, metallic b, height a
+  (flat 0.5 when the source has no height map). glTF metallic-roughness channel order is translated by the importer.
+- Measured model conventions (docs/WAVE3.md section 8): `vx9.glb` faces +X (~1.17 m along barrel axis),
+  `vx9_low.glb` faces -Z with 32 named moving parts, `mk4_pistol.glb` faces -Z (~0.38 m). Files are metres, +Y up,
+  translations only; `materials.json` markers are in that model frame.
+- `AssetError::{Io, Format, Unsupported}` distinguishes failure kinds; non-fatal problems go into `model.warnings`.
+  `clean_model` drops degenerate triangles and renormalises non-unit normals.
+
+### Costs
+
+- `kiln_asset` tests: 36 passed, about 11.3 s wall time; the five weapon integration tests take 11.27 s of that
+  (loading/validating glb files on this machine).
+- `load_model` sample measured on `assets/weapons/mk4_pistol/mk4_pistol.glb`: 13 parts, 11 materials, 8568 triangles,
+  bounds size 0.035 x 0.156 x 0.383 m, 1 warning (`nice -n 10 cargo run --release -p kiln_samples --example load_model`).
+- `vx9.glb` holds 40,790 triangles; 5 degenerate are dropped -> 40,785 (`crates/kiln_asset/tests/weapons.rs`).
+- The bundled weapon files load synchronously; there is no background loader (guide notes `docs/guide-notes/wave3-asset-import.md`).
+
+### Mistakes that fail silently
+
+- Expecting embedded albedo in the bundled weapon GLBs: `mk4_pistol.glb` has no albedo textures at all (all
+  `albedo: false` in the sample output); textures are attached separately with `attach_png_set`/`attach_texture_set`
+  (`crates/kiln_asset/src/ops.rs`, `docs/WAVE3.md` section 8).
+- JPEG images are skipped per texture with the material field left `None`; check `albedo/normal/orm.is_some()` and
+  `model.warnings` rather than assuming textures exist (`crates/kiln_asset/src/glb.rs`).
+- Ignoring `model.warnings` hides dropped degenerate triangles and out-of-range UVs (`crates/kiln_asset/src/glb.rs`).
+- Assuming `doubleSided` is honoured: it is not imported (`docs/WAVE3.md` section 8).
+- Treating `translucent` as complete glass: the renderer has no transmission pass; callers decide how to draw lenses
+  (`crates/kiln_asset/src/glb.rs` `ImportedMaterial`).
+- Loading a relative path without resolving textures relative to the file's directory makes URI images fail
+  (`load_glb_file` uses the file's parent; `load_glb` has no base directory).
+
+---
+
+## How Kestrel puts them together
+
+### What it does
+
+The Kestrel Range game composes every engine crate through one fixed-step, one-way data flow (docs/WAVE3.md section 3):
+
+1. **Input**: the shell (`crates/kestrel/src/input.rs`, `crates/kestrel/src/game.rs`) accumulates keyboard/mouse state
+   into `PlayerInput` (held/pressed edge buttons, look delta, move axis) and `SandboxCmd` list.
+2. **Simulation tick**: `kiln_core::FixedStep` issues 60 Hz ticks. Each tick calls
+   `kestrel_sim::World::tick(&PlayerInput, &[SandboxCmd], &mut Vec<GameEvent>)`. Inside the tick, `kestrel_sim` owns
+   the physics world, player, weapons, props and a `kiln_ai::nav::NavGrid`, and ticks `kestrel_enemies::EnemySystem`
+   through the `EnemyHost` trait (`crates/kestrel_proto/src/lib.rs`, implemented in `crates/kestrel_sim/src/host.rs`).
+3. **Snapshot**: `World::snapshot(&mut Snapshot)` produces the full drawable/audible state (`PlayerView`,
+   `EntityView` list with current and previous poses, `LightView`, `BeamView`, `HudView`, `SimStats`, wind, time).
+   Events carry everything needed to present them; presentation and sound never query the sim.
+4. **Presentation**: `kestrel_present::Presenter::on_events(events, &snapshot)` once per tick, then once per render
+   frame `update(dt, &camera, &snapshot)`, then `particles()`, `decals()`, `lights(&mut out)` and `hud(...)` into a
+   `UiDrawList`. The shell maps snapshot entities and the first-person viewmodel to `MeshInstance`s, interpolating
+   `prev_pos/prev_rot` by the fixed-step alpha, and calls `kiln_render::Renderer::render` (or `render_to_rgba8` in
+   headless modes) with the `RenderFrame`.
+5. **Sound**: `kestrel_sound::SoundDirector::on_events(events, &snapshot)` once per tick and `update(&snapshot, dt)`
+   once per frame with REAL frame time; it drives `kiln_audio::AudioEngine` (voices, loops, listener, music).
+   `SoundDirector::new` builds the whole `SoundBank` once at startup; music starts disabled until enabled.
+
+### What it does not do
+
+The engine crates do not contain this loop; it lives in the `kestrel*` crates and must be reproduced by another game.
+The order above is not optional: events/snapshot have ownership rules (ids below `ENEMY_ID_BASE` belong to the sim,
+machine ids at or above it; poses are final world poses with `prev_*` one tick earlier), and presentation/sound must
+not query simulation state. Game-specific data such as collision layers, light unit scaling and muzzle alignment live
+in the game shell.
+
+### Seam types and call order
+
+| Name | Signature | When to use |
+|---|---|---|
+| `World::tick` | `pub fn tick(&mut self, input: &PlayerInput, cmds: &[SandboxCmd], events: &mut Vec<GameEvent>)` | Run one simulation tick and collect events. |
+| `World::snapshot` | `pub fn snapshot(&self, out: &mut Snapshot)` | Produce the drawable/audible state after a tick. |
+| `Presenter::on_events` | `pub fn on_events(&mut self, events: &[GameEvent], snap: &Snapshot)` | Feed one tick's events to presentation. |
+| `Presenter::update` | `pub fn update(&mut self, dt: f32, _camera: &Camera, snap: &Snapshot)` | Advance effects once per render frame. |
+| `SoundDirector::on_events` | `pub fn on_events(&mut self, events: &[GameEvent], snap: &Snapshot)` | Feed one tick's events to sound. |
+| `SoundDirector::update` | `pub fn update(&mut self, snap: &Snapshot, dt: f32)` | Advance listener/loops/mix per render frame (real dt). |
+| `EnemySystem::tick` | `pub fn tick(&mut self, host: &mut dyn EnemyHost, dt: f32)` | Advance machines inside the sim tick. |
+| `FixedStep` | `pub struct FixedStep` | Convert frame deltas into fixed 60 Hz ticks + interpolation alpha. |
+| `Snapshot` | `pub struct Snapshot` | Contract between sim and presentation/sound. |
+| `GameEvent` | `pub enum GameEvent` | Contract for one-tick events carrying all presentation/sound data. |
+| `EnemyHost` | `pub trait EnemyHost` | World access trait machines use; implement it in your sim. |
+| `PlayerInput` | `pub struct PlayerInput` | Per-tick player intent handed from the shell to `World::tick`. |
+
+### Minimal working example
+
+```rust
+    for tick in 1..=TICKS {
+        // Scripted input: walk straight, turn left for 1 s, turn right for 1 s.
+        let speed = if tick <= 120 { 3.0 } else { 2.5 };
+        let forward = Vec3::new(yaw.sin(), 0.0, -yaw.cos());
+        let desired_xz = forward * (speed * SIM_DT);
+        vy -= 9.81 * SIM_DT;
+        let desired = desired_xz + Vec3::Y * (vy * SIM_DT);
+        controller.move_and_slide(&mut world, &mut player, desired, SIM_DT);
+        if player.grounded && vy < 0.0 {
+            vy = 0.0;
+        }
+        if (61..=120).contains(&tick) {
+            yaw += 0.8 * SIM_DT;
+        } else if tick > 120 {
+            yaw -= 1.6 * SIM_DT;
+        }
+        world.step(SIM_DT);
+```
+Source: crates/kiln_samples/src/mini_game.rs
+
+```rust
+            let frame = RenderFrame {
+                camera,
+                time: tick as f32 * SIM_DT,
+                dt: SIM_DT,
+                env,
+                instances: &instances,
+                lights: &lights,
+                particles: &[],
+                decals: &[],
+                lines: &[],
+                ui: &ui,
+                water: &[],
+            };
+            let (px, stats) = renderer.render_to_rgba8_with_stats(&frame);
+```
+Source: crates/kiln_samples/src/mini_game.rs
+
+### Units and conventions
+
+- Simulation runs at fixed 60 Hz (`kiln_core::SIM_HZ` = 60, `SIM_DT` = 1/60 s); rendering runs free and interpolates
+  previous/current transforms by `FixedStep` alpha. Nothing in sim code reads wall-clock time.
+- Sim ids are below `ENEMY_ID_BASE`; machine ids are at or above it (one id per machine shared by its parts).
+  `EntityView::pos/rot` is the final world pose of that mesh; `prev_*` is one tick earlier (teleport/spawn sets prev = current).
+- Light units: `LightView::intensity` and `Presenter::lights` are kilocandela (yard floodlight ~3.4 kcd, strong
+  flashlight 5 to 12 kcd, muzzle flash 20 to 60 kcd for 1 to 2 frames, grenade 300+ kcd decaying over 0.2 s);
+  `EntityView::emissive` is kilonits (lamp lens 5 to 20) (`docs/WAVE3.md` section 3).
+- Determinism: sim and machines use only `kiln_core::Rng` seeded from the world seed, never wall-clock time, never
+  `HashMap` iteration order. Same seed + same inputs => identical snapshots (there is a test).
+- Time of day and time scale are owned by the sim and read from the snapshot by the shell; default day rate is frozen
+  at 17.5 h unless changed via sandbox commands (`docs/WAVE3.md` section 7).
+
+### Costs
+
+- `nice -n 10 cargo run --release -p kestrel -- --headless-sim --ticks 3600 --bot` measured: `avg_tick_ms` 0.1310,
+  `p99_tick_ms` 0.5962, `worst_tick_ms` 2.5089, `avg_physics_ms` 0.0272, `avg_enemies_ms` 0.0900, bodies 114,
+  awake_final 2, kills 3, damage_taken 54.0, `failures: []` (exit 0).
+- Kestrel bench at 1280x800 High, tex 256 (`--bench --seconds 4`): 240 frames, avg frame 15.11 ms, avg fps 66.18,
+  GPU avg 12.38 ms, p95 14.41 ms, render CPU avg 1.53 ms, sim avg 0.36 ms, 569 draw calls, 1.91 M triangles.
+- `kestrel_sim` tests: 63 passed, 3 ignored, about 11.1 s; `kestrel` tests: 58 passed, about 3.3 s; `kestrel_enemies`
+  tests: 20 passed, about 4.5 s; `kestrel_present`: 23 passed, about 2.6 s; `kestrel_sound`: 14 passed, about 8.9 s.
+- Sim tick budget is 4 ms (`docs/ARCHITECTURE.md` section 6); measured tick average is well below it on this machine.
+
+### Mistakes that fail silently
+
+- `PlayerInput.pressed` must carry real rising edges; sim code relies on it for jumps/fire (`docs/WAVE3.md` section 8,
+  `crates/kestrel/src/input.rs`).
+- Not uploading `Presenter::font_atlas()` with `Renderer::set_ui_font_atlas` once at startup makes HUD text draw blank
+  (`docs/WAVE3.md` section 8, `crates/kestrel_present/src/lib.rs`).
+- Music is silent until `director.music().set_enabled(true)` is called (`docs/WAVE3.md` section 8).
+- Passing scaled sim time to `SoundDirector::update` instead of REAL frame time breaks music/loops during slow motion
+  (`docs/WAVE3.md` section 8).
+- Forgetting to copy `snap.wind` into `Environment::wind` desynchronises foliage, smoke and dust
+  (`docs/WAVE3.md` sections 8 and 11).
+- `SoundDirector::new` is slow (builds the bank); call once at startup, not per frame or respawn
+  (`docs/WAVE3.md` section 8).
+- Using the sim's raw muzzle position for effects in the game shell leaves the muzzle off-screen; the shell rewrites
+  `WeaponFired.muzzle` and player tracers to the on-screen viewmodel barrel tip (`docs/WAVE3.md` section 8).
+- Calling `Presenter::set_prop_catalog` never leaves the Fabricator menu with placeholder labels/wrong row count past
+  10 rows (`docs/WAVE3.md` section 8).
+
+---
+
+## Gaps
+
+What an agent building a different game (a driving game, a top-down game, a new FPS) would find missing or would have
+to copy out of the `kestrel_*` crates because it is not in the engine yet:
+
+1. **No engine game loop / window shell.** The real-time loop, fixed-step accumulator wiring, input accumulation,
+   render interpolation and winit window bootstrap live only in `crates/kestrel/src/game.rs`,
+   `crates/kestrel/src/app.rs`, `crates/kestrel/src/input.rs` and `crates/kestrel/src/interp.rs`; `kiln_lab` has a
+   second copy in `crates/kiln_lab/src/app.rs`. A new game must copy and adapt these (~500 lines) or build its own
+   loop around `kiln_core::FixedStep` and `kiln_render::Renderer`.
+2. **No engine scene/entity/asset manager.** Mapping a `LevelDesc` or arbitrary content to GPU meshes, materials and
+   per-frame `MeshInstance` lists is game code in `crates/kestrel/src/scene.rs` and `crates/kestrel/src/assets.rs`;
+   `kiln_core` has no entity registry or scene graph, and asset path resolution (`KESTREL_ASSETS`) is in
+   `crates/kestrel/src/assets.rs`. A driving game would duplicate this upload/instance bookkeeping.
+3. **No generic save/load or serialization utilities.** Save/load is a hand-written byte format in
+   `crates/kestrel_sim/src/save.rs` tied to `kestrel_sim` state; `kiln_core` types have no versioned serialization
+   helpers. Any other game reimplements snapshot/save plumbing.
+4. **No joints, vehicles or wheel constraints in physics.** `crates/kiln_physics/src/world.rs` and
+   `crates/kiln_physics/src/shape.rs` provide only boxes, spheres, capsules, static OBBs and a heightfield; there are
+   no hinge/distance/ball joints, springs, motorized wheels or raycast-vehicle helpers. A driving game cannot hinge a
+   door or build a wheeled chassis from public APIs.
+5. **No character body controller beyond a kinematic capsule.** `crates/kiln_physics/src/character.rs` gives
+   `move_and_slide`/`can_stand` only; stance, crouch, step logic and FPS movement tuning live in
+   `crates/kestrel_sim/src/player.rs`. A third-person or driving game must write its own motion integration.
+6. **No UI/HUD framework in the engine.** Immediate-mode drawing, the SDF font atlas, HUD layout and menu widgets are
+   in `crates/kestrel_present/src/draw.rs`, `crates/kestrel_present/src/font.rs`, `crates/kestrel_present/src/hud.rs`
+   and `crates/kestrel_present/src/menu.rs`; `kiln_render` only consumes a `UiDrawList`. A new game either depends on
+   the game crate or copies the UI toolkit.
+7. **No generic sound-event director.** Event-to-sound mapping, loop tracking, combat ducking and enclosure estimation
+   live in `crates/kestrel_sound/src/director.rs`, `crates/kestrel_sound/src/map.rs` and
+   `crates/kestrel_sound/src/mix.rs` and are keyed to `GameEvent`/`Snapshot`. `kiln_audio` is only the mixer/synth; a
+   new game must write its own director or copy this one.
+8. **No engine AI agent component.** `kestrel_proto::EnemyHost` and the three machine state machines in
+   `crates/kestrel_enemies/src/lib.rs` (and `src/wasp.rs`, `src/tick.rs`, `src/sentry.rs`) are game-specific;
+   `kiln_ai` provides only utilities. There is no reusable "enemy with health/perception/behaviour/animation" piece or
+   a working behaviour-tree example tied to physics/nav; machine state saving is also absent (`docs/WAVE3.md`).
+9. **No model animation, skinning or rig pipeline.** `crates/kiln_asset/src/glb.rs` ignores glTF animations, skins
+   and morph targets; `crates/kiln_procgen/src/meshkit/part.rs` builds static assemblies only. All weapon/enemy
+   procedural animation is hand-written in `crates/kestrel/src/viewmodel.rs` and `crates/kestrel_enemies/src/tick.rs`;
+   a character or vehicle game has nothing to drive a rig.
+10. **No window/surface abstraction in the renderer.** `crates/kiln_render/src/gpu.rs` creates instances/devices and
+    `crates/kiln_render/src/renderer.rs` renders into a view, but surface creation, swapchain configuration, resize and
+    focus handling are duplicated in `crates/kestrel/src/app.rs` and `crates/kiln_lab/src/app.rs`.
+11. **No engine-level physics/nav/level integration.** Wiring a `LevelDesc` heightfield into `kiln_physics` statics,
+    building `kiln_ai::nav::NavGrid`, refreshing it as props move, and implementing `EnemyHost` all live in
+    `crates/kestrel_sim/src/core.rs`, `crates/kestrel_sim/src/host.rs` and `crates/kestrel_sim/src/testkit.rs`. A
+    different map needs this glue copied; there is no `EngineWorld` helper.
+12. **Procedural content is Kestrel-specific.** `crates/kiln_procgen/src/level/world.rs` hard-codes the proving-ground
+    layout and `crates/kiln_procgen/src/texgen/mod.rs` has 31 fixed material recipes; mesh kit pieces in
+    `crates/kiln_procgen/src/meshkit/kit/` are themed for this game. A driving game gets generic primitives/noise/
+    terrain/scatter but must author its own level builder, props and materials.
+13. **No reusable camera controllers.** `crates/kestrel/src/camera_fx.rs`, `crates/kestrel/src/freecam.rs` and
+    `crates/kiln_lab/src/camera.rs` contain first-person/spring/fly camera code; the engine has no camera component or
+    third-person/top-down/vehicle camera. Every new game copies and rewrites camera behavior.
+14. **No engine input crate and no shared input mapping.** Key/mouse handling is winit-specific and duplicated between
+    `crates/kestrel/src/input.rs` and `crates/kiln_lab/src/input.rs`; a top-down game or gamepad-driven driving game
+    has no engine input abstraction to build on.
+15. **No automatic LOD generation or async asset pipeline.** LODs are prebuilt during level generation in
+    `crates/kiln_procgen/src/level/builder.rs` and selected by `crates/kiln_render/src/lod.rs`; imported models are
+    loaded synchronously in `crates/kiln_asset/src/glb.rs` with no LOD builder or background loading. A driving game
+    with car models must generate LODs offline or extend the importer.

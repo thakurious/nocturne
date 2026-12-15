@@ -1,0 +1,3 @@
+# Guide notes: wave 4 W9 (VoxaGame auto-rigger trial)
+
+None of the six guides under `/data/blueprintbin/library/guides/animate-characters/` (animation-blending-compression, inverse-kinematics, motion-matching, procedural-animation, secondary-motion-springs, vertex-animation-textures) covers automatic rigging or skin weights; motion-matching only mentions "skinning" in passing after FK. I read the six READMEs plus the inverse-kinematics, procedural-animation and animation-blending-compression guides: rate 1/5 for this task (no rigging/weight method at all); 3/5 (inverse-kinematics) and 2/5 (procedural-animation, animation-blending-compression) as general animation background, which was not needed for the trial.

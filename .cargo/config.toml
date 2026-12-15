@@ -1,0 +1,9 @@
+# Keep the machine responsive while several agents build/test at once (8 cores, shared with the desktop).
+[build]
+jobs = 3
+
+[env]
+# cargo test: at most 2 test threads per test binary.
+RUST_TEST_THREADS = "2"
+# Read by our own code (kiln_* crates) to cap worker threads in tools/tests/examples.
+KILN_MAX_THREADS = "3"

@@ -1,0 +1,220 @@
+// clouds.wgsl: volumetric cumulus, Medium/High only (Low/Off stay cirrus-only, see sky.wgsl).
+// OWNER: atmosphere engineer. docs/references/atmosphere-clouds-desert.md 3.3.
+// cs_clouds: one compute dispatch per frame at a fixed half-render-resolution buffer (reduced cost; temporal
+// stability comes from the engine's existing TAA resolve, which runs AFTER this composites into scene_color
+// (frame order step 8 clouds -> step 10 TAA) -- a per-frame IGN jitter on the march start plus TAA's own
+// history accumulation stands in for a dedicated half-res history/EMA buffer (a deliberate scope cut from the
+// brief's own temporal-reprojection scheme; see the final report).
+// fs_clouds_composite: fullscreen triangle, bilinear-upsamples the low-res buffer onto scene_color, masked by
+// full-resolution depth (clouds are always behind terrain) and the viewmodel's compressed depth range.
+#ifdef KERNEL_CLOUDS_COMPUTE
+#include "sky_common.wgsl"
+
+struct CloudUniform {
+    inv_view_proj: mat4x4f,
+    camera_pos_r: vec4f,     // xyz world camera (m), w = r_km
+    sun_dir: vec4f,          // xyz towards the sun, w unused
+    moon_dir: vec4f,
+    sun_cloud_color: vec4f,  // E_sun at cloud altitude (klx), CPU-precomputed via atmosphere::sun_transmittance
+    moon_cloud_color: vec4f,
+    ambient_top: vec4f,
+    ambient_bottom: vec4f,
+    wind_time: vec4f,        // xy wind (m/s), z time (s), w coverage 0..1
+    params: vec4f,           // x steps, y light_steps, z out_w, w out_h
+}
+
+@group(0) @binding(0) var cloud_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(1) var shape_tex: texture_3d<f32>;
+@group(0) @binding(2) var detail_tex: texture_3d<f32>;
+@group(0) @binding(3) var weather_tex: texture_2d<f32>;
+@group(0) @binding(4) var cloud_samp: sampler; // repeat, linear
+@group(0) @binding(5) var<uniform> cu: CloudUniform;
+
+const H0_KM: f32 = 2.5;
+const H1_KM: f32 = 4.2;
+const SHAPE_TILE_KM: f32 = 6.0;
+const DETAIL_TILE_KM: f32 = 0.6;
+const SIGMA_T_PER_M: f32 = 0.07;
+
+fn ign(px: vec2u, frame_seed: f32) -> f32 {
+    let x = f32(px.x) + frame_seed * 5.588238;
+    let y = f32(px.y) + frame_seed * 5.588238;
+    return fract(52.9829189 * fract(0.06711056 * x + 0.00583715 * y));
+}
+
+fn vertical_profile(h: f32) -> f32 {
+    let bottom = clamp((h - 0.0) / 0.12, 0.0, 1.0);
+    let top = clamp((1.0 - h) / 0.45, 0.0, 1.0);
+    return clamp(bottom, 0.0, 1.0) * clamp(top, 0.0, 1.0);
+}
+
+fn weather_coverage(xz_km: vec2f) -> f32 {
+    let uv = xz_km / 40.0 + cu.wind_time.xy * cu.wind_time.z * 0.00002;
+    return textureSampleLevel(weather_tex, cloud_samp, uv, 0.0).r;
+}
+
+// Density model (3.3.3), simplified: coverage-remap, then erode the shape with the detail octaves.
+fn cloud_density(p_km: vec3f, h: f32, cheap: bool) -> f32 {
+    // sqrt-boosted coverage: both the weather field and the shape noise are themselves already sparse
+    // composites (atmo_noise), so remapping against the raw `coverage` scalar directly left almost nothing
+    // above the two thresholds at once (see the final report); softening the threshold keeps `coverage`
+    // meaningful (0 => no clouds, 1 => overcast) while actually producing visible fair-weather puffs at the
+    // scene's default 0.35.
+    let coverage = clamp(sqrt(cu.wind_time.w) * 1.25, 0.0, 1.0);
+    let cov_raw = weather_coverage(p_km.xz);
+    let cov = clamp((cov_raw - (1.0 - coverage)) / max(coverage, 0.05), 0.0, 1.0);
+    let profile = vertical_profile(h);
+    let dim = profile * cov;
+    if (dim <= 0.001) { return 0.0; }
+
+    let wind_skew = cu.wind_time.xy * 0.001 * h; // height-dependent wind shear (3.3.3)
+    let shape_p = p_km / SHAPE_TILE_KM + vec3f(wind_skew.x, 0.0, wind_skew.y);
+    let shape = textureSampleLevel(shape_tex, cloud_samp, shape_p, 0.0);
+    // shape.r is already the baked Perlin-Worley composite (atmo_noise::build_shape_rgba8): a single
+    // coverage/profile remap here is enough (applying a SECOND independent remap on top compounded the
+    // sparsity of both and left almost nothing above zero -- see the final report).
+    let d0 = clamp((shape.r - (1.0 - dim)) / max(dim, 0.1), 0.0, 1.0);
+    if (d0 <= 0.0 || cheap) { return d0; }
+
+    let detail_p = p_km / DETAIL_TILE_KM + vec3f(wind_skew.x, 0.0, wind_skew.y) * 2.0;
+    let detail = textureSampleLevel(detail_tex, cloud_samp, detail_p, 0.0);
+    let detail_fbm = detail.r * 0.625 + detail.g * 0.25 + detail.b * 0.125;
+    let erosion = detail_fbm * (1.0 - h) * 0.18; // erode more toward the base (wispy underside, 3.3.3)
+    let d1 = clamp((d0 - erosion) / max(1.0 - erosion, 0.05), 0.0, 1.0);
+    return d1;
+}
+
+fn hg_phase(g: f32, c: f32) -> f32 {
+    return (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * c, 1e-4), 1.5));
+}
+fn dual_lobe_phase(c: f32) -> f32 {
+    return mix(hg_phase(0.75, c), hg_phase(-0.25, c), 0.35);
+}
+fn powder(od: f32, view_sun: f32) -> f32 {
+    let p = (1.0 - exp(-2.0 * od)) * exp(-od);
+    return mix(1.0, p, clamp(1.0 - view_sun * 0.5 - 0.5, 0.0, 1.0));
+}
+
+// Light march toward the sun/moon: 3 exponentially-growing steps, cheap density only (shape, no detail).
+fn light_transmittance(p_km: vec3f, dir: vec3f) -> f32 {
+    var od = 0.0;
+    let dists_km = array<f32, 3>(0.03, 0.12, 0.35);
+    var prev = 0.0;
+    for (var i = 0; i < 3; i = i + 1) {
+        let t = dists_km[i];
+        let seg = t - prev;
+        prev = t;
+        let pp = p_km + dir * t;
+        let r = length(pp - vec3f(0.0, -R_GROUND_KM, 0.0));
+        let h = clamp((r - R_GROUND_KM - H0_KM) / (H1_KM - H0_KM), 0.0, 1.0);
+        od += cloud_density(pp, h, true) * SIGMA_T_PER_M * 1000.0 * seg;
+    }
+    return exp(-od);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_clouds(@builtin(global_invocation_id) gid: vec3u) {
+    let out_w = u32(cu.params.z);
+    let out_h = u32(cu.params.w);
+    if (gid.x >= out_w || gid.y >= out_h) { return; }
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(cu.params.zw);
+    let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let far_h = cu.inv_view_proj * vec4f(ndc, 1.0, 1.0);
+    let far_pt = far_h.xyz / far_h.w;
+    let cam = cu.camera_pos_r.xyz;
+    let dir = normalize(far_pt - cam);
+    if (dir.y <= 0.001) {
+        textureStore(cloud_out, vec2i(gid.xy), vec4f(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    let r_planet = cu.camera_pos_r.w;
+    let center = vec3f(0.0, -R_GROUND_KM, 0.0);
+    let p_rel = cam * 0.001 - center; // km, planet-local
+    let mu = dir.y;
+    let t0_km = distance_to_boundary(r_planet, mu, R_GROUND_KM + H0_KM);
+    let t1_km = distance_to_boundary(r_planet, mu, R_GROUND_KM + H1_KM);
+    let near_km = min(t0_km, t1_km);
+    let far_km = max(t0_km, t1_km);
+    if (far_km - near_km < 0.001) {
+        textureStore(cloud_out, vec2i(gid.xy), vec4f(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    let steps = u32(cu.params.x);
+    let seg_km = (far_km - near_km) / f32(steps);
+    let jitter = ign(gid.xy, cu.wind_time.z * 7.0);
+    var t_km = near_km + jitter * seg_km;
+
+    var throughput = 1.0;
+    var l = vec3f(0.0);
+    let cos_vs = dot(dir, cu.sun_dir.xyz);
+    let phase = dual_lobe_phase(cos_vs);
+
+    for (var i = 0u; i < steps; i = i + 1u) {
+        if (throughput < 0.01) { break; }
+        let p_km = cam * 0.001 + dir * t_km - center;
+        let r = length(p_km);
+        let h = clamp((r - R_GROUND_KM - H0_KM) / (H1_KM - H0_KM), 0.0, 1.0);
+        let density = cloud_density(p_km, h, false);
+        t_km += seg_km;
+        if (density <= 0.0) { continue; }
+        let sigma_t = density * SIGMA_T_PER_M * 1000.0; // per km
+        let od = sigma_t * seg_km;
+        let ext = exp(-od);
+        let t_sun = light_transmittance(p_km, cu.sun_dir.xyz);
+        let t_moon = light_transmittance(p_km, cu.moon_dir.xyz);
+        let pow_d = powder(sigma_t * 0.3, cos_vs);
+        let sun_term = cu.sun_cloud_color.xyz * t_sun * phase * pow_d;
+        let moon_term = cu.moon_cloud_color.xyz * t_moon * hg_phase(0.6, dot(dir, cu.moon_dir.xyz)) * 0.5;
+        let ambient = mix(cu.ambient_bottom.xyz, cu.ambient_top.xyz, h) * 0.6;
+        // Source term S must carry a sigma_s (~= sigma_t, cloud albedo ~= 1) factor, same as the atmosphere
+        // LUT's `phase` variable does (sky_luts.wgsl folds ray_s/mie_s into it) -- `sun_term`/`moon_term`/
+        // `ambient` above are pure phase-function-weighted radiances (sr^-1, not yet a per-length source), so
+        // dividing by sigma_t in the analytic integral without this factor silently crushed bright, dense
+        // cloud cores toward black (see the final report: it turned clouds sooty instead of white).
+        let s = (sun_term + moon_term + ambient) * sigma_t;
+        // Analytic per-step integral (3.3.5): brightness independent of step count.
+        let s_int = select(s * seg_km, (s - s * ext) / max(sigma_t, 1e-6), sigma_t > 1e-6);
+        l += throughput * s_int;
+        throughput *= ext;
+    }
+    textureStore(cloud_out, vec2i(gid.xy), vec4f(max(l, vec3f(0.0)), clamp(throughput, 0.0, 1.0)));
+}
+
+#endif // KERNEL_CLOUDS_COMPUTE
+
+#ifdef KERNEL_CLOUDS_COMPOSITE
+#include "common.wgsl"
+
+// Fullscreen composite: bilinear-upsample the reduced-resolution cloud buffer onto scene_color, masked by
+// full-resolution depth (clouds sit behind all terrain) and the viewmodel's compressed depth range [0.9, 1]).
+// Group 3 (private): depth, the low-res cloud buffer, its own linear-clamp sampler.
+@group(3) @binding(0) var composite_depth: texture_depth_2d;
+@group(3) @binding(1) var composite_cloud: texture_2d<f32>;
+@group(3) @binding(2) var composite_samp: sampler;
+
+struct VsOut {
+    @builtin(position) pos: vec4f,
+}
+
+@vertex
+fn vs_clouds_composite(@builtin(vertex_index) i: u32) -> VsOut {
+    var o: VsOut;
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    o.pos = vec4f(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    return o;
+}
+
+@fragment
+fn fs_clouds_composite(in: VsOut) -> @location(0) vec4f {
+    let d = textureLoad(composite_depth, vec2i(in.pos.xy), 0);
+    if (d > 0.0) { discard; } // terrain or any opaque geometry occludes clouds entirely
+    let uv = in.pos.xy * G.render_size.zw;
+    let c = textureSampleLevel(composite_cloud, composite_samp, uv, 0.0);
+    // Pre-exposure (docs/WAVE2.md section 4): this pass WRITES the HDR target.
+    return vec4f(max(c.rgb, vec3f(0.0)) * G.exposure.x, clamp(c.a, 0.0, 1.0));
+}
+
+#endif // KERNEL_CLOUDS_COMPOSITE

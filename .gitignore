@@ -1,0 +1,12 @@
+target/
+captures/
+*.wav
+# added 15 Dec 2026 (version control starts at the beginning of wave 5)
+scratch/
+tools/modelling-tests/venv/
+tools/modelling-tests/downloads/
+tools/modelling-tests/out/
+__pycache__/
+*.pyc
+node_modules/
+*.tar

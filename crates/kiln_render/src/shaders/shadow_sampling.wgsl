@@ -1,0 +1,252 @@
+// shadow_sampling.wgsl: key-light (sun / moon) visibility. OWNER: lighting. Resources: passes/shadows.rs.
+// Requires lighting_bindings.wgsl and cloud_shadow.wgsl.
+//
+// Layers: near cascades 0..count-1 (stable, sphere-fitted) and one whole-level "world" layer that catches
+// everything beyond them. Depth is reverse-Z orthographic; the comparison sampler is GreaterEqual, so a lookup
+// returns 1 where (reference >= stored), i.e. the receiver is at least as close to the light as the nearest caster.
+//
+// Filtering: the optimised bilinear-tap PCF kernels described by Castano ("Shadow Mapping Summary"): a 5x5 texel
+// footprint from 9 comparison taps on near cascades, 3x3 from 4 taps on far layers.
+#include "cloud_shadow.wgsl"
+
+// World -> (uv, reverse-Z depth) in a layer's map. `slot` indexes shadow.view_proj (4 = world layer).
+fn shadow_coords(slot: u32, p: vec3f) -> vec3f {
+    let c = shadow.view_proj[slot] * vec4f(p, 1.0);
+    return vec3f(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5, c.z);
+}
+
+fn shadow_tap(uv: vec2f, tex_layer: u32, ref_depth: f32) -> f32 {
+    return textureSampleCompareLevel(shadow_map, shadow_samp, uv, tex_layer, ref_depth);
+}
+
+// 3x3 footprint, 4 taps.
+fn pcf3(uv: vec2f, tex_layer: u32, ref_depth: f32) -> f32 {
+    let inv = shadow.params.y;
+    let t = uv / inv;
+    var base = floor(t + 0.5);
+    let s = t.x + 0.5 - base.x;
+    let q = t.y + 0.5 - base.y;
+    base = (base - 0.5) * inv;
+    let uw = vec2f(3.0 - 2.0 * s, 1.0 + 2.0 * s);
+    let vw = vec2f(3.0 - 2.0 * q, 1.0 + 2.0 * q);
+    let u = vec2f((2.0 - s) / uw.x - 1.0, s / uw.y + 1.0) * inv;
+    let v = vec2f((2.0 - q) / vw.x - 1.0, q / vw.y + 1.0) * inv;
+    var sum = uw.x * vw.x * shadow_tap(base + vec2f(u.x, v.x), tex_layer, ref_depth);
+    sum += uw.y * vw.x * shadow_tap(base + vec2f(u.y, v.x), tex_layer, ref_depth);
+    sum += uw.x * vw.y * shadow_tap(base + vec2f(u.x, v.y), tex_layer, ref_depth);
+    sum += uw.y * vw.y * shadow_tap(base + vec2f(u.y, v.y), tex_layer, ref_depth);
+    return sum / 16.0;
+}
+
+// 5x5 footprint, 9 taps.
+fn pcf5(uv: vec2f, tex_layer: u32, ref_depth: f32) -> f32 {
+    let inv = shadow.params.y;
+    let t = uv / inv;
+    var base = floor(t + 0.5);
+    let s = t.x + 0.5 - base.x;
+    let q = t.y + 0.5 - base.y;
+    base = (base - 0.5) * inv;
+    let uw = vec3f(4.0 - 3.0 * s, 7.0, 1.0 + 3.0 * s);
+    let vw = vec3f(4.0 - 3.0 * q, 7.0, 1.0 + 3.0 * q);
+    let u = vec3f((3.0 - 2.0 * s) / uw.x - 2.0, (3.0 + s) / uw.y, s / uw.z + 2.0) * inv;
+    let v = vec3f((3.0 - 2.0 * q) / vw.x - 2.0, (3.0 + q) / vw.y, q / vw.z + 2.0) * inv;
+    var sum = 0.0;
+    for (var j = 0; j < 3; j = j + 1) {
+        for (var i = 0; i < 3; i = i + 1) {
+            sum += uw[i] * vw[j] * shadow_tap(base + vec2f(u[i], v[j]), tex_layer, ref_depth);
+        }
+    }
+    return sum / 144.0;
+}
+
+// Receiver-side bias. At golden hour the ground sees the sun at a grazing angle, where a constant depth bias either
+// leaves acne or detaches shadows from their casters. Instead the lookup point is pushed off the surface along its
+// geometric normal by an amount tied to this layer's texel size (more as the surface turns away from the light), plus
+// a small depth nudge toward the light in world units.
+fn shadow_bias_point(p: vec3f, ng: vec3f, ndl: f32, texel: f32) -> vec3f {
+    let grazing = 1.0 - clamp(ndl, 0.0, 1.0);
+    return p + ng * texel * (1.2 + 2.6 * grazing);
+}
+
+fn sample_layer(slot: u32, tex_layer: u32, p: vec3f, ng: vec3f, ndl: f32, texel: f32, depth_scale: f32, wide: bool) -> f32 {
+    let c = shadow_coords(slot, shadow_bias_point(p, ng, ndl, texel));
+    let ref_depth = c.z + (texel * 1.0 + 0.012) * depth_scale;
+    if (wide) {
+        return pcf5(c.xy, tex_layer, ref_depth);
+    }
+    return pcf3(c.xy, tex_layer, ref_depth);
+}
+
+// Distance (in uv) from the nearest edge of the layer; negative when outside. `c` from shadow_coords.
+fn layer_edge_distance(c: vec3f) -> f32 {
+    let e = min(c.xy, vec2f(1.0) - c.xy);
+    let d = min(e.x, e.y);
+    return select(-1.0, d, c.z > 0.0 && c.z < 1.0);
+}
+
+// Key-light visibility in [0,1] (1 = fully lit) for a surface point.
+//   world_pos    : world-space position
+//   world_normal : geometric (unperturbed) world normal, unit
+//   view_depth   : distance along the camera forward axis in metres
+fn sun_shadow(world_pos: vec3f, world_normal: vec3f, view_depth: f32) -> f32 {
+    let clouds = cloud_shadow(world_pos);
+    let count = u32(shadow.params.x);
+    if (count == 0u) {
+        return clouds;
+    }
+    let ndl = dot(world_normal, G.sun_dir.xyz);
+    // Surfaces facing away from the light are dark by the BRDF already; skip the lookups.
+    if (ndl <= -0.05) {
+        return 0.0;
+    }
+    // Margin so the widest kernel never reads across a layer edge.
+    let margin = 3.5 * shadow.params.y;
+    let band = 0.06;
+
+    // Pick the first (sharpest) cascade whose map contains the point.
+    var vis = 1.0;
+    var found = false;
+    for (var i = 0u; i < count; i = i + 1u) {
+        let texel = shadow.texel[i];
+        let c = shadow_coords(i, shadow_bias_point(world_pos, world_normal, ndl, texel));
+        let edge = layer_edge_distance(c) - margin;
+        if (edge <= 0.0) {
+            continue;
+        }
+        vis = sample_layer(i, i, world_pos, world_normal, ndl, texel, shadow.depth_scale[i], i < 2u);
+        // Cross-fade into the next layer near this one's border so the resolution change is not a visible line.
+        if (edge < band) {
+            var next = 1.0;
+            if (i + 1u < count) {
+                next = sample_layer(i + 1u, i + 1u, world_pos, world_normal, ndl, shadow.texel[i + 1u], shadow.depth_scale[i + 1u], false);
+            } else if (shadow.params.w > 0.5) {
+                next = sample_layer(4u, count, world_pos, world_normal, ndl, shadow.world.x, shadow.world.y, false);
+            }
+            vis = mix(next, vis, smoothstep(0.0, band, edge));
+        }
+        found = true;
+        break;
+    }
+    if (!found && shadow.params.w > 0.5) {
+        // Beyond the near cascades: the whole-level layer.
+        let c = shadow_coords(4u, shadow_bias_point(world_pos, world_normal, ndl, shadow.world.x));
+        if (layer_edge_distance(c) - margin > 0.0) {
+            vis = sample_layer(4u, count, world_pos, world_normal, ndl, shadow.world.x, shadow.world.y, false);
+        }
+    }
+    return vis * clouds;
+}
+
+// Debug: colour of the shadow layer that serves a point (cascade 0 red, 1 green, 2 blue, 3 yellow, world layer magenta, none white).
+fn shadow_layer_tint(world_pos: vec3f, world_normal: vec3f) -> vec3f {
+    let count = u32(shadow.params.x);
+    let margin = 3.5 * shadow.params.y;
+    let ndl = dot(world_normal, G.sun_dir.xyz);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let c = shadow_coords(i, shadow_bias_point(world_pos, world_normal, ndl, shadow.texel[i]));
+        if (layer_edge_distance(c) - margin > 0.0) {
+            if (i == 0u) { return vec3f(1.0, 0.35, 0.35); }
+            if (i == 1u) { return vec3f(0.35, 1.0, 0.35); }
+            if (i == 2u) { return vec3f(0.4, 0.5, 1.0); }
+            return vec3f(1.0, 1.0, 0.3);
+        }
+    }
+    if (count > 0u && shadow.params.w > 0.5) { return vec3f(1.0, 0.35, 1.0); }
+    return vec3f(1.0);
+}
+
+// Visibility of a shadow-casting lamp (spot light) at a surface point. `slot` = GpuLight.spot_params.y.
+//   ng: geometric normal, ldir: unit vector from the surface to the lamp.
+fn spot_shadow(slot: u32, world_pos: vec3f, ng: vec3f, ldir: vec3f) -> f32 {
+    let sp = shadow.spot_params[slot];
+    if (sp.x < 0.0) {
+        return 1.0;
+    }
+    // Distance-proportional normal offset: a lamp's texels grow with distance from it.
+    let c0 = shadow.spot_view_proj[slot] * vec4f(world_pos, 1.0);
+    let dist = max(c0.w, 0.05);
+    let texel = sp.z * dist;
+    let grazing = 1.0 - clamp(dot(ng, ldir), 0.0, 1.0);
+    let c = shadow.spot_view_proj[slot] * vec4f(world_pos + ng * texel * (1.0 + 2.2 * grazing), 1.0);
+    if (c.w <= 0.0) {
+        return 1.0;
+    }
+    let ndc = c.xyz / c.w;
+    let uv01 = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let margin = 2.0 * shadow.params.y / sp.y;
+    if (any(uv01 < vec2f(margin)) || any(uv01 > vec2f(1.0 - margin)) || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    // World-space depth bias converted through the perspective depth slope k / z^2.
+    let ref_depth = ndc.z + (texel * 1.2 + 0.01) * sp.w / (c.w * c.w);
+    return pcf3(uv01 * sp.y, u32(sp.x), ref_depth);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Contact shadows: a short screen-space ray towards the key light against the prepass depth. It catches what the
+// shadow maps are too coarse for (the dark line where a crate, a rock or a wheel meets the ground, small overhangs,
+// bolts and ribs) so objects sit on the ground instead of floating above it.
+// Quality (G.quality.y): 0 off, 1 = 6 steps, 2 = 8 steps, 3 = 12 steps. The caller has set LIGHT_FRAG.
+// Not for viewmodel pixels (their depth is compressed) and not for anything that is not in the depth buffer.
+fn contact_noise(p: vec2f) -> f32 {
+    // Interleaved gradient noise, shifted every frame so TAA averages the dither away.
+    let f = f32(G.params.x % 64u);
+    let q = p + vec2f(5.588238, 5.588238) * f;
+    return fract(52.9829189 * fract(0.06711056 * q.x + 0.00583715 * q.y));
+}
+
+fn contact_shadow(world_pos: vec3f, world_normal: vec3f, view_depth: f32) -> f32 {
+    let q = G.quality.y;
+    let far = 48.0;
+    if (q == 0u || view_depth > far) {
+        return 1.0;
+    }
+    let l = G.sun_dir.xyz;
+    let ndl = dot(world_normal, l);
+    if (ndl <= 0.02) {
+        return 1.0;
+    }
+    var steps = 6u;
+    if (q == 2u) { steps = 8u; }
+    if (q >= 3u) { steps = 12u; }
+    // World-space reach: grows with distance so the ray always covers a useful number of pixels.
+    let reach = clamp(view_depth * 0.035, 0.06, 0.75);
+    // Start just off the surface (more at grazing light, where the surface itself would otherwise occlude).
+    let lift = (0.004 + 0.0025 * view_depth) * (1.0 + 2.0 * (1.0 - ndl));
+    let p0 = world_pos + world_normal * lift;
+    let c0 = G.view_proj * vec4f(p0, 1.0);
+    let c1 = G.view_proj * vec4f(p0 + l * reach, 1.0);
+    if (c1.w <= G.camera_pos.w) {
+        return 1.0; // the ray leaves through the near plane
+    }
+    let near = G.camera_pos.w;
+    let jitter = contact_noise(LIGHT_FRAG.xy);
+    let dims = G.render_size.xy;
+    var occ = 0.0;
+    for (var i = 0u; i < steps; i = i + 1u) {
+        let t = (f32(i) + jitter) / f32(steps);
+        let c = mix(c0, c1, t);
+        let ndc = c.xyz / c.w;
+        let uv = ndc.xy * vec2f(0.5, -0.5) + 0.5;
+        if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0))) {
+            break;
+        }
+        let scene_d = textureLoad(prepass_depth, vec2i(uv * dims), 0);
+        // Reverse-Z infinite projection: view depth = near / d.
+        let ray_z = c.w;
+        let scene_z = near / max(scene_d, 1e-7);
+        let behind = ray_z - scene_z;
+        // Occluded when the ray is behind the visible surface, but not so far behind that the surface is clearly a
+        // different, nearer object with unknown thickness (the weapon, a post in front of a far wall).
+        let thickness = 0.05 + reach * 0.6 + 0.01 * ray_z;
+        let tolerance = 0.002 + 0.0012 * ray_z;
+        if (behind > tolerance && behind < thickness) {
+            // Hits near the start are the firmest; hits at the far end fade out to hide the ray's finite length.
+            occ = 1.0 - smoothstep(0.55, 1.0, t);
+            break;
+        }
+    }
+    // Fade with distance and at grazing light, where the result is noise rather than information.
+    let fade = (1.0 - smoothstep(far * 0.6, far, view_depth)) * smoothstep(0.02, 0.2, ndl);
+    return 1.0 - occ * fade;
+}

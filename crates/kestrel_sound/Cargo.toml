@@ -1,0 +1,11 @@
+[package]
+name = "kestrel_sound"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kiln_core = { workspace = true }
+kiln_audio = { workspace = true }
+kestrel_proto = { workspace = true }
+glam = { workspace = true }

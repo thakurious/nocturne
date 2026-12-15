@@ -1,0 +1,13 @@
+[package]
+name = "kiln_audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kiln_core = { workspace = true }
+glam = { workspace = true }
+cpal = { workspace = true }
+
+[dev-dependencies]
+png = { workspace = true }
