@@ -1,7 +1,7 @@
 //! Runs the non-GPU samples' logic and checks their results. The GPU samples (render_scene, mini_game) are run by
 //! hand under the GPU lock: `flock R/target/gpu.lock nice -n 10 cargo run --release -p nocturne_samples --example <name>`.
 
-use nocturne_samples::{audio_offline, gen_level, load_model, nav_path, physics_drop};
+use nocturne_samples::{audio_offline, gen_level, load_model, nav_path, physics_drop, terrain_stream};
 
 #[test]
 fn physics_drop_lands_twenty_boxes_on_the_floor() {
@@ -72,6 +72,25 @@ fn gen_level_is_deterministic_with_expected_counts() {
     assert!(r.first.triangles > 0 && r.first.triangles < 3_200_000);
     let json = r.to_json();
     assert!(json.contains("\"identical\":true"));
+}
+
+#[test]
+fn terrain_stream_builds_and_streams_tiles_across_a_floating_origin_snap() {
+    let r = terrain_stream::run().expect("terrain_stream run");
+    assert_eq!(r.seed, 2026);
+    assert!(r.water_bodies >= 3, "expected sea, lake and oasis water bodies, got {}", r.water_bodies);
+    assert!(r.height_max_m - r.height_min_m > 50.0, "terrain height span {} too flat", r.height_max_m - r.height_min_m);
+    assert!(r.tile_meshes > 0, "no tiles streamed");
+    assert!(r.triangles > 0 && r.vertices > 0);
+    assert!(r.lods_seen >= 3, "expected several LOD rings along the path, saw {}", r.lods_seen);
+    assert!(r.active_tiles > 0, "no active tiles after streaming");
+    assert!(r.total_generated >= r.tile_meshes as u64);
+    assert!(r.origin_shifts >= 1, "path should cross the 512 m origin threshold");
+    assert!(r.all_meshes_consistent, "a streamed tile mesh was not consistent");
+    let json = r.to_json();
+    assert!(json.starts_with('{') && json.ends_with('}'), "JSON line looks malformed: {json}");
+    assert!(json.contains("\"sample\":\"terrain_stream\""));
+    assert!(json.contains("\"all_meshes_consistent\":true"));
 }
 
 #[test]

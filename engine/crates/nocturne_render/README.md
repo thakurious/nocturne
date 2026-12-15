@@ -20,6 +20,11 @@ impl Renderer {
   pub fn upload_mesh(&mut self, mesh: &MeshData) -> MeshId;
   pub fn upload_mesh_lods(&mut self, lods: &[&MeshData]) -> MeshId;                              // LOD0 first, max 4
   pub fn update_mesh(&mut self, id: MeshId, mesh: &MeshData) -> Result<(), String>;              // in-place slot reuse; Err if larger than upload
+  // DynamicMeshPool: zero-leak per-bucket mesh slot reuse for streaming (see section 1b)
+  pub fn new(bucket_count: usize) -> DynamicMeshPool;
+  pub fn acquire_or_update(&mut self, r: &mut Renderer, bucket: usize, existing: Option<(MeshId, usize)>, mesh: &MeshData) -> Result<MeshId, String>;
+  pub fn release(&mut self, bucket: usize, id: MeshId);
+  pub fn stats(&self) -> DynamicMeshPoolStats;                                                   // allocated, reused, released, free_slots
   pub fn create_material(&mut self, desc: &MaterialDesc) -> MaterialId;
   pub fn render(&mut self, frame: &RenderFrame, target: &wgpu::TextureView) -> FrameStats;
   pub fn render_to_rgba8(&mut self, frame: &RenderFrame) -> Vec<u8>;                             // sRGB bytes, output size
@@ -34,6 +39,15 @@ existing mesh's LOD 0 vertex/index slot via `queue.write_buffer` (bounded by the
 bounds and rejects an oversized mesh with `Err` without touching neighbouring slots or changing `mesh_count()`. `Renderer::new` panics (with a file:line
 shader message) if a shader fails to compile; wgpu validation errors panic via the uncaptured-error handler (set `NOCTURNE_WGPU_LENIENT=1`
 to log instead; `Gpu::errors()` counts them).
+
+### 1b. `DynamicMeshPool` (streaming mesh slots)
+
+`DynamicMeshPool::new(bucket_count)` holds one free-list per caller-chosen bucket index (for example one per terrain LOD level).
+`acquire_or_update(renderer, bucket, existing, mesh)` reuses `existing` in place when it belongs to `bucket`; otherwise it returns the
+old slot to its own bucket's free-list and pops a slot from `bucket` (updating it in place with `renderer.update_mesh`), or calls
+`renderer.upload_mesh` only when that free-list is empty. `release(bucket, id)` returns an evicted/unloaded slot; `stats()` reports
+`DynamicMeshPoolStats { allocated, reused, released, free_slots }`. The pool is generic over bucket meaning and keeps zero leaked
+GPU slots during streaming. The lab terrain scene (`tools/lab/src/terrainscene.rs`) drives it directly.
 
 Frame types (all in `types.rs`): `Camera`, `MeshInstance {mesh, material, transform, prev_transform, tint, emissive, flags}`,
 `InstanceFlags::{CAST_SHADOW, VIEWMODEL, NO_CULL_FRUSTUM, WIND, UNLIT}`, `Light {pos, radius, color, intensity, kind: Point|Spot{dir,inner,outer}, casts_shadow}`,
@@ -237,7 +251,7 @@ Modules (`engine/crates/nocturne_render/src/`):
 - `lib.rs`: public re-exports (including `wgpu`); `gpu.rs` device/instance bootstrap; `renderer.rs` `Renderer` and `FrameStats`.
 - `types.rs`: frame description types (`RenderFrame`, `Camera`, `MeshInstance`, `InstanceFlags`, `Light`, `ParticleSprite`, `Decal`, `DebugLine`, `UiDrawList`, `Environment`, `MaterialDesc`, `WaterBody`).
 - `settings.rs`: `RenderSettings`, `QualityPreset`, `DebugView`, `PostSettings`, `MaterialSettings`, `ShadowSettings`, `Tonemapper`, `Upscaler`.
-- `resources.rs`: mesh pool, material table, texture arrays, BC7/BC5 path, imported hero materials, `ImportedMaterialDesc`.
+- `resources.rs`: mesh pool, `DynamicMeshPool` streaming slot reuse, material table, texture arrays, BC7/BC5 path, imported hero materials, `ImportedMaterialDesc`.
 - `passes/`: shadows, prepass, gtao, clusters, sky, forward, water (in progress, `docs/WAVE4.md`), clouds, taa, decals, particles, post, ui.
 - `shaders/`: WGSL shader sources loaded through the `#include` preprocessor in `shader.rs`.
 - `culling.rs` (frustum/LOD batching), `lod.rs`, `timing.rs` (pass timers), `targets.rs`, `globals.rs`, `layouts.rs`, `math.rs`.
@@ -252,6 +266,12 @@ Modules (`engine/crates/nocturne_render/src/`):
 | `create_instance` | `pub fn create_instance() -> wgpu::Instance` | Create the Vulkan instance before a window surface. |
 | `Renderer::new` | `pub fn new(gpu: &Gpu, output_format: wgpu::TextureFormat, width: u32, height: u32, settings: RenderSettings) -> Self` | Create the renderer for an output format and size. |
 | `Renderer::upload_mesh` | `pub fn upload_mesh(&mut self, mesh: &MeshData) -> MeshId` | Upload a CPU mesh; `upload_mesh_lods` accepts up to 4 LODs. |
+| `DynamicMeshPool` | `pub struct DynamicMeshPool` | Per-bucket GPU mesh slot pool for streaming content: acquire/reuse/release without leaking slots. |
+| `DynamicMeshPool::new` | `pub fn new(bucket_count: usize) -> Self` | Create a pool with independent free-lists (e.g. one per LOD). |
+| `DynamicMeshPool::acquire_or_update` | `pub fn acquire_or_update(&mut self, renderer: &mut Renderer, bucket: usize, existing: Option<(MeshId, usize)>, mesh: &MeshData) -> Result<MeshId, String>` | Reuse a same-bucket slot in place, recycle/swap a slot from the bucket free-list, or upload once when empty. |
+| `DynamicMeshPool::release` | `pub fn release(&mut self, bucket: usize, id: MeshId)` | Return an evicted/unloaded slot to its bucket's free-list. |
+| `DynamicMeshPool::stats` | `pub fn stats(&self) -> DynamicMeshPoolStats` | Counters: allocated, reused, released, free_slots. |
+| `DynamicMeshPoolStats` | `pub struct DynamicMeshPoolStats { pub allocated: u64, pub reused: u64, pub released: u64, pub free_slots: usize }` | Snapshot of `DynamicMeshPool` counters. |
 | `Renderer::create_material` | `pub fn create_material(&mut self, desc: &MaterialDesc) -> MaterialId` | Create a material from albedo/normal/ORM textures and factors. |
 | `Renderer::render_to_rgba8_with_stats` | `pub fn render_to_rgba8_with_stats(&mut self, frame: &RenderFrame) -> (Vec<u8>, FrameStats)` | Headless render + readback to sRGB RGBA8 plus stats (captures, tests). |
 | `Renderer::render` | `pub fn render(&mut self, frame: &RenderFrame, target: &wgpu::TextureView) -> FrameStats` | Windowed/presented render into a caller-provided target view. |
@@ -263,6 +283,6 @@ Modules (`engine/crates/nocturne_render/src/`):
 ### Tests (measured by W4)
 
 - `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render`
-  — 86 unit tests + 5 GPU integration tests passed, 1 ignored; about 5.5 s wall time under the lock (the GPU file takes 2.5 s).
+  — 91 unit tests + 7 foliage + 5 headless + 31 water integration tests passed, 1 doc-test ignored; about 20 s wall time under the lock.
 - Sample `render_scene` measured 4 instances / 9 draw calls / 6000 triangles / 0.555 ms CPU / 3.706 ms GPU at 640x400 High on the Intel integrated GPU.
 - Limitations are listed in section 10 above; water/fluid passes are in progress (`docs/WAVE4.md`).

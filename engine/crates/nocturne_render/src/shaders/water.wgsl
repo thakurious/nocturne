@@ -537,7 +537,12 @@ fn fs_main(in: FsIn) -> FsOut {
         let h4 = textureSampleLevel(foam_history, band_samp, uv_h + vec2f(0.0, -o), 0.0).r;
         hist = 0.2 * (h0 + h1 + h2 + h3 + h4);
     }
-    let crest = clamp(hist * pattern * crest_gate, 0.0, 1.0);
+    // Fade crest foam with view distance and break up the 61 m history tile with a low-frequency mask so the
+    // distant ocean never shows a repeating grid of bright dots while close breaking crests stay vivid.
+    let view_dist = length(G.camera_pos.xyz - in.world);
+    let crest_fade = 1.0 - smoothstep(140.0, 420.0, view_dist);
+    let breakup = 0.55 + 0.45 * foam_cell(in.rest_xz * 0.13 + vec2f(17.3, 41.7), 61.0);
+    let crest = clamp(hist * pattern * crest_gate * crest_fade * breakup, 0.0, 1.0);
 
     var shore = 0.0;
     if (water_depth > 0.0 && water_depth < 0.35 && d_raw > 0.0) {

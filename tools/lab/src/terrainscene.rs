@@ -12,11 +12,11 @@ use crate::modes::bench::{Recorder, WARMUP_FRAMES};
 use crate::testscene::textures;
 use glam::{Mat4, Vec2, Vec3};
 use nocturne_core::time::FixedStep;
-use nocturne_core::MeshData;
+use nocturne_core::{TextureData, TextureKind};
+use nocturne_procgen::noise::{pfbm2xy, pworley2xy};
 use nocturne_render::*;
 use nocturne_terrain::{
-    OriginShifter, StreamConfig, StreamStats, TerrainConfig, TerrainStreamer, TileCoord, WorldPos, WorldTerrain,
-    LAKE_CENTER, LAKE_RADIUS, LAKE_SURFACE_Y, MAX_LOD, OASIS_CENTER, OASIS_POND_RADIUS, OASIS_SURFACE_Y, SEA_LEVEL,
+    OriginShifter, StreamConfig, StreamStats, TerrainConfig, TerrainStreamer, TileCoord, WorldPos, WorldTerrain, MAX_LOD,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -126,7 +126,13 @@ pub fn list_views() -> Result<(), String> {
 /// Streaming budget used by both captures (pre-warmed) and the live bench (2 uploads per frame).
 /// Always keep `..Default::default()` so fields added by terrain hardening keep their defaults.
 pub fn stream_config() -> StreamConfig {
-    StreamConfig { max_uploads_per_frame: 2, max_cached_tiles: 384, ..Default::default() }
+    StreamConfig {
+        lod_distances: [220.0, 480.0, 950.0, 1750.0, 3800.0],
+        unload_distance: 4200.0,
+        max_uploads_per_frame: 2,
+        max_cached_tiles: 1700,
+        ..Default::default()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -137,14 +143,14 @@ pub struct ActiveTile {
 }
 
 /// Fixed-capacity GPU tile pool: one free-list per LOD, in-place mesh updates, camera-relative transforms.
+/// Slot bookkeeping is the engine's generic `nocturne_render::DynamicMeshPool`; this struct adds terrain
+/// streaming, origin shifting and instance rebuilding on top of it.
 pub struct GpuTerrainPool {
     pub terrain: Arc<WorldTerrain>,
     pub streamer: TerrainStreamer,
     pub shifter: OriginShifter,
     pub active: HashMap<TileCoord, ActiveTile>,
-    free_slots: [Vec<MeshId>; 5],
-    pub total_uploads: u64,
-    pub total_reuses: u64,
+    mesh_pool: DynamicMeshPool,
     pub total_evictions: u64,
     pub origin_shifts: u64,
     prev_origin: WorldPos,
@@ -160,12 +166,14 @@ impl GpuTerrainPool {
             prev_origin: shifter.origin(),
             shifter,
             active: HashMap::new(),
-            free_slots: std::array::from_fn(|_| Vec::new()),
-            total_uploads: 0,
-            total_reuses: 0,
+            mesh_pool: DynamicMeshPool::new((MAX_LOD as usize) + 1),
             total_evictions: 0,
             origin_shifts: 0,
         }
+    }
+
+    pub fn mesh_stats(&self) -> DynamicMeshPoolStats {
+        self.mesh_pool.stats()
     }
 
     /// Advance the streamer one step and apply unloads/ready tiles to the GPU pool.
@@ -173,57 +181,23 @@ impl GpuTerrainPool {
         let step = self.streamer.update(focus);
         for coord in &step.unloaded {
             if let Some(old) = self.active.remove(coord) {
-                self.free_slots[(old.lod as usize).min(4)].push(old.mesh);
+                self.mesh_pool.release((old.lod as usize).min(MAX_LOD as usize), old.mesh);
                 self.total_evictions += 1;
             }
         }
         for tile in &step.ready_tiles {
             let lod = tile.lod.min(MAX_LOD);
-            match self.active.get(&tile.coord).copied() {
-                Some(old) if old.lod == lod => {
-                    // Same tile and LOD refreshed: overwrite its fixed slot without allocating anything.
-                    if renderer.update_mesh(old.mesh, &tile.mesh).is_ok() {
-                        self.total_reuses += 1;
-                    } else {
-                        let mesh = self.upload_new(renderer, &tile.mesh);
-                        self.free_slots[(old.lod as usize).min(4)].push(old.mesh);
-                        self.active.insert(tile.coord, ActiveTile { mesh, lod, origin: tile.origin });
-                        continue;
-                    }
-                    self.active.insert(tile.coord, ActiveTile { mesh: old.mesh, lod, origin: tile.origin });
-                }
-                Some(old) => {
-                    // LOD swap: return the old slot to its LOD free-list, take one for the new LOD.
-                    self.free_slots[(old.lod as usize).min(4)].push(old.mesh);
-                    let mesh = self.acquire(renderer, lod, &tile.mesh);
+            let existing = self.active.get(&tile.coord).map(|old| (old.mesh, old.lod.min(MAX_LOD) as usize));
+            match self.mesh_pool.acquire_or_update(renderer, lod as usize, existing, &tile.mesh) {
+                Ok(mesh) => {
                     self.active.insert(tile.coord, ActiveTile { mesh, lod, origin: tile.origin });
                 }
-                None => {
-                    let mesh = self.acquire(renderer, lod, &tile.mesh);
-                    self.active.insert(tile.coord, ActiveTile { mesh, lod, origin: tile.origin });
+                Err(e) => {
+                    eprintln!("[terrain] mesh pool update failed for tile {:?} LOD {lod}: {e}", tile.coord);
                 }
             }
         }
         step.stats
-    }
-
-    fn upload_new(&mut self, renderer: &mut Renderer, mesh: &MeshData) -> MeshId {
-        self.total_uploads += 1;
-        renderer.upload_mesh(mesh)
-    }
-
-    fn acquire(&mut self, renderer: &mut Renderer, lod: u8, mesh: &MeshData) -> MeshId {
-        let idx = (lod as usize).min(4);
-        if let Some(id) = self.free_slots[idx].pop() {
-            if renderer.update_mesh(id, mesh).is_ok() {
-                self.total_reuses += 1;
-                return id;
-            }
-            // Same-LOD tiles have identical vertex/index counts; keep the slot for a later tile and fall back.
-            eprintln!("[terrain] slot reuse failed for LOD {lod}; allocating a replacement slot");
-            self.free_slots[idx].push(id);
-        }
-        self.upload_new(renderer, mesh)
     }
 
     pub fn active_len(&self) -> usize {
@@ -231,7 +205,8 @@ impl GpuTerrainPool {
     }
 
     /// Update the floating render origin and rebuild one camera-relative instance per active tile.
-    pub fn rebuild_instances(&mut self, focus: WorldPos, material: MaterialId, instances: &mut Vec<MeshInstance>) {
+    /// Returns true when the origin snapped this frame (caller must reset history for TAA and shadows).
+    pub fn rebuild_instances(&mut self, focus: WorldPos, material: MaterialId, instances: &mut Vec<MeshInstance>) -> bool {
         let shifted = self.shifter.update(WorldPos::new(focus.x, 0.0, focus.z));
         if shifted {
             self.origin_shifts += 1;
@@ -249,19 +224,97 @@ impl GpuTerrainPool {
             let prev_transform = if shifted { transform } else { Mat4::from_translation(t.origin.relative_to(prev_origin)) };
             let mut inst = MeshInstance::new(t.mesh, material, transform);
             inst.prev_transform = prev_transform;
-            // Near tiles cast shadows; horizon tiles skip the shadow pass to keep it cheap.
-            inst.flags = if t.lod <= 2 { InstanceFlags::CAST_SHADOW } else { InstanceFlags::NONE };
+            // Every terrain tile casts shadows so LOD rings never show an artificial shadow boundary.
+            inst.flags = InstanceFlags::CAST_SHADOW;
             instances.push(inst);
         }
         self.prev_origin = origin;
+        shifted
     }
 }
+
+/// Tileable 512 x 512 triplanar rock/soil PBR material for the terrain.
+///
+/// Built only from periodic noise (`pfbm2xy` / `pworley2xy`), so every octave wraps exactly across the tile seam:
+/// neutral high-key micro-grain albedo (linear 0.82..1.00) keeps the vertex biome colours true, the multi-frequency
+/// normal gives crisp grazing-light relief, and ORM carries subtle micro-AO and varied roughness with zero metal.
+fn terrain_pbr_texture(size: u32) -> textures::PbrSet {
+    let n = size.max(4) as usize;
+    let nf = n as f32;
+    let mut heights = vec![0.0f32; n * n];
+    let mut pebble = vec![0.0f32; n * n];
+    for y in 0..n {
+        for x in 0..n {
+            let (u, v) = ((x as f32 + 0.5) / nf, (y as f32 + 0.5) / nf);
+            // Tileable periodic fBm in lattice units: x in [0, period). Coarse soil roll, medium gravel and fine grit.
+            let broad = pfbm2xy(u * 6.0, v * 6.0, 6, 6, 0x7E44_41A1, 4, 0.55);
+            let mid = pfbm2xy(u * 24.0, v * 24.0, 24, 24, 0x51D3_9C27, 3, 0.5);
+            let fine = pfbm2xy(u * 96.0, v * 96.0, 96, 96, 0x2B8F_0D13, 2, 0.5);
+            let (f1a, f2a, _) = pworley2xy(u * 32.0, v * 32.0, 32, 32, 0x91C6_5E77);
+            let (f1b, _, _) = pworley2xy(u * 64.0, v * 64.0, 64, 64, 0x4AF2_18B9);
+            // Ridged Worley edges read as small embedded stones; F1 spots add fine grit.
+            let stone = (1.0 - (f2a - f1a).clamp(0.0, 1.0)).powi(2);
+            let grit = 1.0 - f1b.clamp(0.0, 1.0);
+            let base = 0.5 + 0.5 * (broad * 0.42 + mid * 0.24 + fine * 0.16);
+            heights[y * n + x] = (base * 0.66 + stone * 0.24 + grit * 0.10).clamp(0.0, 1.0);
+            pebble[y * n + x] = (stone * 0.65 + grit * 0.35).clamp(0.0, 1.0);
+        }
+    }
+    let at = |x: i32, y: i32| heights[(y.rem_euclid(n as i32) as usize) * n + x.rem_euclid(n as i32) as usize];
+    let peb = |x: i32, y: i32| pebble[(y.rem_euclid(n as i32) as usize) * n + x.rem_euclid(n as i32) as usize];
+    let enc = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let to_srgb = |c: f32| {
+        let c = c.clamp(0.0, 1.0);
+        enc(if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 })
+    };
+    let mut albedo = TextureData::new(n as u32, n as u32, TextureKind::Srgb);
+    let mut normal = TextureData::new(n as u32, n as u32, TextureKind::Linear);
+    let mut orm = TextureData::new(n as u32, n as u32, TextureKind::Linear);
+    const NORMAL_STRENGTH: f32 = 1.8;
+    for y in 0..n as i32 {
+        for x in 0..n as i32 {
+            let hc = at(x, y);
+            let p = peb(x, y);
+            let dx = 0.5 * (at(x + 1, y) - at(x - 1, y));
+            let dy_up = 0.5 * (at(x, y - 1) - at(x, y + 1));
+            // Strengthen the texel gradient into crisp tangent-space relief under grazing sun.
+            let slope = dx * NORMAL_STRENGTH * 10.0;
+            let slope_up = dy_up * NORMAL_STRENGTH * 10.0;
+            let nv = Vec3::new(-slope, -slope_up, 1.0).normalize();
+            let grain = (0.55 * hc + 0.45 * p).clamp(0.0, 1.0);
+            let g = 0.82 + 0.18 * grain;
+            albedo.put(x as u32, y as u32, [to_srgb(g * 0.995), to_srgb(g), to_srgb(g * 0.985), 255]);
+            normal.put(x as u32, y as u32, [enc(nv.x * 0.5 + 0.5), enc(nv.y * 0.5 + 0.5), enc(nv.z * 0.5 + 0.5), 255]);
+            let ao = 0.80 + 0.20 * (0.45 + 0.55 * hc).clamp(0.0, 1.0);
+            let rough = (0.78 + 0.16 * (p * 0.6 + (1.0 - hc) * 0.4)).clamp(0.78, 0.94);
+            orm.put(x as u32, y as u32, [enc(ao), enc(rough), 0, enc(hc)]);
+        }
+    }
+    textures::PbrSet { albedo, normal, orm }
+}
+
+/// World-space water plane cached at scene start from `WorldTerrain::water_bodies()`.
+#[derive(Clone, Copy, Debug)]
+struct WaterWorld {
+    level: f32,
+    center_x: f64,
+    center_z: f64,
+    half_extent: Vec2,
+    depth: f32,
+    ocean: bool,
+    wave_scale: f32,
+}
+
+/// Largest bounded (lake/oasis/river) water bodies drawn per frame. The water pass draws its full camera-centred
+/// grid for every body, so the scene keeps the major basins and drops the thousands of tiny river micro-patches.
+const MAX_BOUNDED_WATER_BODIES: usize = 4;
 
 pub struct TerrainScene {
     pub pool: GpuTerrainPool,
     pub material: MaterialId,
     instances: Vec<MeshInstance>,
     water: Vec<WaterBody>,
+    water_world: Vec<WaterWorld>,
     ui: UiDrawList,
     pub time_of_day: f32,
     render_origin: WorldPos,
@@ -274,9 +327,56 @@ impl TerrainScene {
     pub fn new(renderer: &mut Renderer, time_of_day: f32) -> Self {
         let terrain = Arc::new(WorldTerrain::new(TerrainConfig::default()));
         let initial_focus = WorldPos::new(0.0, 0.0, 850.0);
+        let map_half_extent = terrain.config().map_half_extent as f32;
+        let sea_level = terrain.config().sea_level;
+        // Resolve water descriptors once: `WorldTerrain::water_bodies()` also lists steep river micro-patches, so
+        // cache the sea and the largest bounded basins instead of rebuilding thousands of planes every frame.
+        let mut sea_world: Option<WaterWorld> = None;
+        let mut bounded: Vec<(f32, WaterWorld)> = Vec::new();
+        for body in terrain.water_bodies() {
+            let is_sea = body.surface_y <= sea_level + 0.01
+                && body.center_world.z > 0.0
+                && body.half_extent[0] >= map_half_extent * 0.5;
+            if is_sea {
+                // Start the sea plane at the south coast's north edge and extend it far south, never north under
+                // the map edge: beyond the finite 5 km terrain edge an open plane would show ocean across the
+                // northern horizon instead of only along the south coast.
+                let sea_north = body.center_world.z - body.half_extent[1] as f64;
+                sea_world = Some(WaterWorld {
+                    level: body.surface_y,
+                    center_x: body.center_world.x,
+                    center_z: sea_north + 16000.0,
+                    half_extent: Vec2::new(20000.0, 16000.0),
+                    depth: body.depth.max(0.5),
+                    ocean: true,
+                    wave_scale: 1.0,
+                });
+            } else {
+                let area = body.half_extent[0] * body.half_extent[1];
+                bounded.push((
+                    area,
+                    WaterWorld {
+                        level: body.surface_y,
+                        center_x: body.center_world.x,
+                        center_z: body.center_world.z,
+                        half_extent: Vec2::new(body.half_extent[0].max(0.5), body.half_extent[1].max(0.5)),
+                        depth: body.depth.max(0.5),
+                        ocean: false,
+                        wave_scale: 0.06,
+                    },
+                ));
+            }
+        }
+        bounded.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut water_world = Vec::with_capacity(1 + MAX_BOUNDED_WATER_BODIES);
+        if let Some(sea) = sea_world {
+            water_world.push(sea);
+        }
+        water_world.extend(bounded.into_iter().take(MAX_BOUNDED_WATER_BODIES).map(|(_, w)| w));
         let pool = GpuTerrainPool::new(terrain, stream_config(), initial_focus);
-        // Neutral-bright luminance-only grain rock/soil texture: vertex biome colours carry the look.
-        let rock = textures::make_set(256, textures::Pattern::Noise { scale: 8 }, [0.98, 0.98, 0.98], [1.0, 1.0, 1.0], 0.88, 0.0, 7.0, 31);
+        // Tileable 512 px rock/soil micro-relief: vertex biome colours carry the biome look, the normal and ORM
+        // give crisp grazing-light detail without the blurry cloth-like look of a low-frequency noise texture.
+        let rock = terrain_pbr_texture(512);
         let mut desc = MaterialDesc::standard(&rock.albedo, &rock.normal, &rock.orm);
         desc.uv_scale = 0.25; // 4 m texture repeat: 256 m origin snaps are exact integer UV multiples
         desc.triplanar = true;
@@ -289,6 +389,7 @@ impl TerrainScene {
             material,
             instances: Vec::new(),
             water: Vec::new(),
+            water_world,
             ui: UiDrawList::default(),
             time_of_day,
             render_origin: WorldPos::ORIGIN,
@@ -331,7 +432,8 @@ impl TerrainScene {
     /// Synchronously pull every desired tile for `focus` into the GPU pool (capture only; the bench streams live).
     pub fn prewarm(&mut self, renderer: &mut Renderer, focus: WorldPos, max_wait: Duration) -> StreamStats {
         let deadline = Instant::now() + max_wait;
-        loop {
+        const MAX_STEPS: usize = 1200;
+        for _ in 0..MAX_STEPS {
             let stats = self.pool.step(renderer, focus);
             if stats.pending_jobs == 0 && stats.ready_backlog == 0 {
                 return stats;
@@ -345,6 +447,7 @@ impl TerrainScene {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
+        self.pool.streamer.stats()
     }
 
     /// Stream around the camera, update the floating origin, water planes and instances, then build the frame.
@@ -354,7 +457,12 @@ impl TerrainScene {
         let _stats = self.pool.step(renderer, focus);
         self.last_stream_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.focus = focus;
-        self.pool.rebuild_instances(focus, self.material, &mut self.instances);
+        let shifted = self.pool.rebuild_instances(focus, self.material, &mut self.instances);
+        if shifted {
+            // Origin snap teleports every relative transform: reset TAA history and shadow layers (including
+            // WORLD_SLOT) so neither smears or keeps stale casters across the cut.
+            renderer.reset_history();
+        }
         self.render_origin = self.pool.shifter.origin();
         self.build_water();
         let rel_pos = WorldPos::from_vec3(camera_world.pos).relative_to(self.render_origin);
@@ -377,26 +485,21 @@ impl TerrainScene {
     fn build_water(&mut self) {
         self.water.clear();
         let origin = self.render_origin;
-        // Ocean plane along the south coast, positioned relative to the render origin.
-        let mut ocean = WaterBody::ocean(SEA_LEVEL);
-        let oc = WorldPos::new(0.0, SEA_LEVEL as f64, 2300.0).relative_to(origin);
-        ocean.center = Vec2::new(oc.x, oc.z);
-        ocean.half_extent = Vec2::new(6000.0, 6000.0);
-        self.water.push(ocean);
-        // Mountain lake: read the actual surface height/depth from the biome sample at its centre.
-        let lake_sample = self.pool.terrain.sample_biome(LAKE_CENTER.0, LAKE_CENTER.1);
-        let lake_y = lake_sample.water_surface_y.unwrap_or(LAKE_SURFACE_Y);
-        let lc = WorldPos::new(LAKE_CENTER.0, lake_y as f64, LAKE_CENTER.1).relative_to(origin);
-        let mut lake = WaterBody::pond(lake_y, Vec2::new(lc.x, lc.z), Vec2::splat(LAKE_RADIUS as f32), lake_sample.water_depth.max(0.5));
-        lake.wave_scale = 0.06;
-        self.water.push(lake);
-        // Desert oasis pond.
-        let oasis_sample = self.pool.terrain.sample_biome(OASIS_CENTER.0, OASIS_CENTER.1);
-        let oasis_y = oasis_sample.water_surface_y.unwrap_or(OASIS_SURFACE_Y);
-        let oc = WorldPos::new(OASIS_CENTER.0, oasis_y as f64, OASIS_CENTER.1).relative_to(origin);
-        let mut oasis = WaterBody::pond(oasis_y, Vec2::new(oc.x, oc.z), Vec2::splat(OASIS_POND_RADIUS as f32), oasis_sample.water_depth.max(0.5));
-        oasis.wave_scale = 0.05;
-        self.water.push(oasis);
+        for w in &self.water_world {
+            let rel = WorldPos::new(w.center_x, 0.0, w.center_z).relative_to(origin);
+            let center = Vec2::new(rel.x, rel.z);
+            if w.ocean {
+                let mut ocean = WaterBody::ocean(w.level);
+                ocean.center = center;
+                ocean.half_extent = w.half_extent;
+                ocean.depth = w.depth;
+                self.water.push(ocean);
+            } else {
+                let mut pond = WaterBody::pond(w.level, center, w.half_extent, w.depth);
+                pond.wave_scale = w.wave_scale;
+                self.water.push(pond);
+            }
+        }
     }
 }
 
@@ -496,8 +599,9 @@ pub fn run_capture(cli: &Cli, view_names: &[String], out: &std::path::Path, warm
     for name in view_names {
         let cam = scene.select_view(name).ok_or_else(|| format!("unknown view '{name}' (see --list-views)"))?;
         let focus = WorldPos::from_vec3(cam.pos);
-        let stats = scene.prewarm(&mut renderer, focus, Duration::from_secs(3));
-        println!("  terrain {name}: {} active tiles, {} uploaded, {} reused, {} evicted", stats.active_tiles, scene.pool.total_uploads, scene.pool.total_reuses, scene.pool.total_evictions);
+        let stats = scene.prewarm(&mut renderer, focus, Duration::from_secs(6));
+        let mesh_stats = scene.pool.mesh_stats();
+        println!("  terrain {name}: {} active tiles, {} uploaded, {} reused, {} evicted", stats.active_tiles, mesh_stats.allocated, mesh_stats.reused, scene.pool.total_evictions);
         for _ in 0..warmup {
             step.advance(0.0);
             scene.tick();
@@ -608,11 +712,12 @@ pub fn run_bench(cli: &Cli, seconds: f32) -> Result<(), String> {
     }
     let errs = gpu.errors();
     let active_avg = if active_n > 0 { active_sum / active_n as f64 } else { 0.0 };
+    let mesh_stats = scene.pool.mesh_stats();
     let extra = format!(
         "\"terrain_streaming\": {{\"active_tiles_avg\": {:.1}, \"tiles_uploaded\": {}, \"tiles_reused\": {}, \"tiles_evicted\": {}, \"origin_shifts\": {}, \"mesh_pool_count\": {}, \"peak_upload_ms\": {:.3}}}",
         active_avg,
-        scene.pool.total_uploads,
-        scene.pool.total_reuses,
+        mesh_stats.allocated,
+        mesh_stats.reused,
         scene.pool.total_evictions,
         scene.pool.origin_shifts,
         renderer.mesh_count(),

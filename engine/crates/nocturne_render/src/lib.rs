@@ -31,7 +31,7 @@ pub use gi::{mean_albedo, GiSource};
 pub use nocturne_trace;
 pub use gpu::{create_device, create_device_with, create_instance, Gpu};
 pub use renderer::{FrameStats, Renderer};
-pub use resources::ImportedMaterialDesc;
+pub use resources::{DynamicMeshPool, DynamicMeshPoolStats, ImportedMaterialDesc};
 pub use settings::{DebugView, Level, MaterialSettings, PostSettings, QualityPreset, RenderSettings, ShadowSettings, Tonemapper, Upscaler};
 pub use timing::{pass_names, PassStat};
 pub use types::*;

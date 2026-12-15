@@ -11,6 +11,7 @@ pub mod nav_path;
 pub mod physics_drop;
 pub mod props_review; // W4-W6
 pub mod render_scene;
+pub mod terrain_stream;
 
 /// Escape a string for a JSON double-quoted value.
 pub fn json_escape(s: &str) -> String {

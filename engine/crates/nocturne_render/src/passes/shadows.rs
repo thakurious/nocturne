@@ -89,6 +89,20 @@ fn light_key(l: &crate::types::Light) -> [i32; 3] {
     [(l.pos.x * 8.0).round() as i32, (l.pos.y * 8.0).round() as i32, (l.pos.z * 8.0).round() as i32]
 }
 
+/// True when `Renderer::reset_history()` was called before this frame: the globals builder copies the
+/// current camera matrix into the previous one on a cut, while the camera itself moved since we last
+/// prepared. A static camera also has previous == current, so it must not invalidate shadows every frame.
+fn history_was_reset(prev_view_proj_nj: &Mat4, view_proj_nj: &Mat4, last_seen: Option<Mat4>) -> bool {
+    last_seen.is_some_and(|last| last != *view_proj_nj) && prev_view_proj_nj == view_proj_nj
+}
+
+/// Decide whether the world shadow layer is due: periodic refresh, first draw, a caster bounding-box jump,
+/// or an explicit history/camera-cut reset (which clears `valid` before this check).
+fn world_layer_due(valid: bool, last_frame: u32, frame_no: u32, layer_center: Vec3, layer_radius: f32, center: Vec3, radius: f32) -> bool {
+    let jumped = (center - layer_center).length() > 0.035 * radius.max(1.0) || (radius - layer_radius).abs() > 1e-2;
+    !valid || jumped || frame_no.wrapping_sub(last_frame) >= WORLD_REFRESH_FRAMES
+}
+
 #[derive(Clone, Copy)]
 struct Layer {
     view_proj: Mat4,
@@ -176,6 +190,8 @@ pub struct ShadowPass {
     pub spot_assign: Vec<(usize, u32)>,
     spot_scratch: Vec<(f32, usize)>,
     spot_cursor: u32,
+    /// Last unjittered camera view-projection seen in `prepare`, used to detect `reset_history()` camera cuts.
+    last_view_proj_nj: Option<Mat4>,
 }
 
 const LAYER_STRIDE: u64 = 256;
@@ -309,6 +325,7 @@ impl ShadowPass {
             spot_assign: Vec::new(),
             spot_scratch: Vec::new(),
             spot_cursor: 0,
+            last_view_proj_nj: None,
         }
     }
 
@@ -389,6 +406,18 @@ impl ShadowPass {
             b.clear();
         }
         self.layers_drawn = 0;
+        // A camera cut / teleport sets `reset_history` (previous matrix := current), so every layer, including the
+        // world layer, must be redrawn immediately instead of keeping stale square shadows from the old view.
+        let cut = history_was_reset(&ctx.globals.prev_view_proj_nj, &ctx.globals.view_proj_nj, self.last_view_proj_nj);
+        self.last_view_proj_nj = Some(ctx.globals.view_proj_nj);
+        if cut {
+            for l in &mut self.layers {
+                l.valid = false;
+            }
+            for s in &mut self.spots {
+                s.drawn = false;
+            }
+        }
         if count == 0 {
             ctx.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&Self::off_uniform()));
             for l in &mut self.layers {
@@ -464,21 +493,20 @@ impl ShadowPass {
 
         // ---- world layer: one map over every shadow caster in the scene
         if key_on {
-            let l = &self.layers[WORLD_SLOT];
-            let due = !l.valid || frame_no.wrapping_sub(l.last_frame) >= WORLD_REFRESH_FRAMES;
-            if due {
-                let mut b = nocturne_core::Aabb::EMPTY;
-                for inst in ctx.frame.instances {
-                    if inst.flags.contains(InstanceFlags::CAST_SHADOW) && !inst.flags.contains(InstanceFlags::VIEWMODEL) {
-                        b.grow(inst.transform.w_axis.truncate());
-                    }
+            let mut b = nocturne_core::Aabb::EMPTY;
+            for inst in ctx.frame.instances {
+                if inst.flags.contains(InstanceFlags::CAST_SHADOW) && !inst.flags.contains(InstanceFlags::VIEWMODEL) {
+                    b.grow(inst.transform.w_axis.truncate());
                 }
-                if b.is_valid() {
-                    // Instance origins plus a margin for the meshes' own extents; keep the size stable across
-                    // refreshes by rounding, so the world layer does not shimmer when a prop moves.
-                    let radius = ((b.half_extents().length() + 40.0) / 16.0).ceil() * 16.0;
-                    let snap = |v: f32| (v / 16.0).round() * 16.0;
-                    let center = Vec3::new(snap(b.center().x), snap(b.center().y), snap(b.center().z));
+            }
+            if b.is_valid() {
+                // Instance origins plus a margin for the meshes' own extents; keep the size stable across
+                // refreshes by rounding, so the world layer does not shimmer when a prop moves.
+                let radius = ((b.half_extents().length() + 40.0) / 16.0).ceil() * 16.0;
+                let snap = |v: f32| (v / 16.0).round() * 16.0;
+                let center = Vec3::new(snap(b.center().x), snap(b.center().y), snap(b.center().z));
+                let l = &self.layers[WORLD_SLOT];
+                if world_layer_due(l.valid, l.last_frame, frame_no, l.center, l.radius, center, radius) {
                     let (vp, snapped, texel, depth_scale) = fit_layer(dir, center, radius, size);
                     self.layers[WORLD_SLOT] = Layer { view_proj: vp, center: snapped, radius, texel, depth_scale, valid: true, last_frame: frame_no };
                     ctx.cull.cull_sort_batch(ctx.frame.instances, ctx.pool, &caster_view(Frustum::from_view_proj(&vp), 0.35), &mut self.cascade_batches[count]);
@@ -649,6 +677,39 @@ mod tests {
         assert!(near_light > far_light, "reverse-Z: closer to the light must have larger depth");
         // A caster far toward the light is still inside the depth range.
         assert!(vp.project_point3(c + to_light * (CASTER_REACH - 1.0)).z < 1.0);
+    }
+
+    #[test]
+    fn world_layer_invalidates_on_reset_history_and_caster_jump() {
+        // reset_history copies the current matrix into the previous one; a static camera must not look like a cut.
+        let cur = Mat4::from_translation(Vec3::new(100.0, 20.0, -50.0));
+        let other = Mat4::from_translation(Vec3::new(0.0, 20.0, -50.0));
+        assert!(history_was_reset(&cur, &cur, Some(other)), "camera cut with reset_history must invalidate");
+        assert!(!history_was_reset(&other, &cur, Some(other)), "normal camera motion is not a reset");
+        assert!(!history_was_reset(&cur, &cur, Some(cur)), "static camera with matching history is not a reset");
+        assert!(!history_was_reset(&cur, &cur, None), "first frame has nothing to invalidate");
+
+        // The world layer is due on a caster bounding-box jump, a radius change, or after a reset cleared valid.
+        let center = Vec3::new(64.0, 0.0, -128.0);
+        let radius = 320.0f32;
+        assert!(!world_layer_due(true, 100, 110, center, radius, center, radius), "stable layer stays cached");
+        assert!(world_layer_due(true, 100, 130, center, radius, center, radius), "periodic refresh");
+        let jumped = center + Vec3::new(0.04 * radius, 0.0, 0.0);
+        assert!(world_layer_due(true, 100, 101, center, radius, jumped, radius), "caster centre jump invalidates WORLD_SLOT");
+        assert!(world_layer_due(true, 100, 101, center, radius, center, radius + 1.0), "caster radius jump invalidates WORLD_SLOT");
+        // A reset_history cut marks every layer invalid, including WORLD_SLOT.
+        let mut layers = [Layer::default(); MAX_CASCADES + 1];
+        for l in &mut layers {
+            l.valid = true;
+            l.last_frame = 100;
+        }
+        if history_was_reset(&cur, &cur, Some(other)) {
+            for l in &mut layers {
+                l.valid = false;
+            }
+        }
+        let w = &layers[WORLD_SLOT];
+        assert!(world_layer_due(w.valid, w.last_frame, 101, w.center, w.radius, w.center, w.radius), "reset must refresh world shadows");
     }
 
     #[test]

@@ -115,6 +115,10 @@ pass is in progress, `docs/WAVE4.md`).
 | `RenderSettings::preset` | `pub fn preset(p: QualityPreset) -> Self` | Start from `Low`, `Medium`, `High` or `Ultra` defaults. |
 | `Camera` | `pub struct Camera` | View pose and lens; `Camera::look_at(eye, target, fov_y)` and `Camera::new(pos, rot, fov_y)`. |
 | `MaterialDesc::standard` | `pub fn standard(albedo: &'a nocturne_core::TextureData, normal: &'a nocturne_core::TextureData, orm: &'a nocturne_core::TextureData) -> Self` | Standard opaque PBR material descriptor from three textures. |
+| `DynamicMeshPool` | `pub struct DynamicMeshPool` | Per-bucket mesh slot pool for streaming tiles/chunks: reuse in place, recycle, release, no leaked GPU slots. |
+| `DynamicMeshPool::acquire_or_update` | `pub fn acquire_or_update(&mut self, renderer: &mut Renderer, bucket: usize, existing: Option<(MeshId, usize)>, mesh: &MeshData) -> Result<MeshId, String>` | Update a same-bucket slot in place, take a free slot from the bucket, or upload a new mesh once. |
+| `DynamicMeshPool::release` | `pub fn release(&mut self, bucket: usize, id: MeshId)` | Return an evicted slot to its bucket's free-list. |
+| `DynamicMeshPool::stats` | `pub fn stats(&self) -> DynamicMeshPoolStats` | Read allocated, reused and released counters and currently free slots. |
 
 ### Minimal working example
 
@@ -199,7 +203,7 @@ Source: engine/samples/src/render_scene.rs
   (`engine/crates/nocturne_render/README.md` last section, `docs/guide-notes/wave3-effects-hud.md`).
 - Measured by `render_scene` (640x400 High, headless): 4 instances, 9 draw calls, 6000 triangles, 0.555 ms CPU,
   3.706 ms GPU on the Intel integrated adapter (`engine/samples/src/render_scene.rs` output).
-- `nocturne_render` tests: 86 unit + 5 GPU integration tests pass, 1 ignored, about 5.5 s under the GPU lock (measured).
+- `nocturne_render` tests: 91 unit + 7 foliage + 5 headless + 31 water integration tests pass, 1 doc-test ignored, about 20 s under the GPU lock (measured).
 
 ### Mistakes that fail silently
 
@@ -519,6 +523,123 @@ Source: engine/samples/src/gen_level.rs
 - Treating `PropDef::shape` as render-mesh bounds: shapes must match the mesh within tolerance (checked by
   `engine/crates/nocturne_procgen/tests/level.rs`).
 - Forgetting `PropKind::ALL`/`prop_defs` correspondence breaks prop spawning by `u16` index in the sim.
+
+---
+
+## nocturne_terrain
+
+### What it does
+
+Streaming 5 x 5 km multi-biome terrain for any 3D game world: camera-relative `f64` world coordinates
+(`WorldPos` + floating render `OriginShifter`), a deterministic seeded `WorldTerrain` height/biome evaluator with
+baked macro erosion and cavity AO, top-down `BiomeKind` weights and `TerrainWaterBody` descriptors, LOD `0..=4`
+tile meshes (`TileMeshData`) with adaptive crack-free skirts, and a budgeted background `TerrainStreamer` with
+generation tokens, zero-hole interim acceptance, hysteresis and LRU eviction. CPU only; the renderer uploads the
+returned `MeshData` through `Renderer::upload_mesh` / `DynamicMeshPool`.
+
+### What it does not do
+
+No GPU upload, rendering or material creation (that is `nocturne_render`); no physics colliders beyond optional
+per-tile heightfields; no runtime sculpting/editing of a live `WorldTerrain`; no world entity or scatter placement
+(`nocturne_procgen` handles scatter/level content). `TerrainStreamer` caches tile metadata and returns generated
+meshes to the caller; mesh slot lifetime belongs to `nocturne_render::DynamicMeshPool`.
+
+### Types and functions
+
+| Name | Signature | When to use |
+|---|---|---|
+| `WorldTerrain` | `pub struct WorldTerrain` | Immutable deterministic terrain evaluator (`new(TerrainConfig)`), shared across workers via `Arc`. |
+| `WorldTerrain::sample_height` | `pub fn sample_height(&self, x: f64, z: f64) -> f32` | Ground height in metres at a world XZ point (same seed gives bit-identical results). |
+| `WorldTerrain::sample_biome` | `pub fn sample_biome(&self, x: f64, z: f64) -> BiomeSample` | Biome weights, surface kind, water depth/surface, moisture, snow and road blend at a point. |
+| `WorldTerrain::water_bodies` | `pub fn water_bodies(&self) -> Vec<TerrainWaterBody>` | Authoritative sea/lake/oasis/river water plane descriptors for placing matching `WaterBody` quads. |
+| `WorldTerrain::build_tile_mesh` | `pub fn build_tile_mesh(&self, coord: TileCoord, lod: u8) -> TileMeshData` | Build one tile mesh synchronously at a LOD level (`build_tile_mesh` is the free function form). |
+| `TerrainConfig` | `pub struct TerrainConfig` | Seed, tile size, map half extent, sea level and `enable_erosion`; use `..Default::default()`. |
+| `TerrainStreamer` | `pub struct TerrainStreamer` | Worker-pool streamer: `new(Arc<WorldTerrain>, StreamConfig)` and `update(focus) -> StreamStep`. |
+| `StreamConfig` | `pub struct StreamConfig` | LOD ring distances, unload radius, upload budget, cache cap, worker count and hysteresis; use `..Default::default()`. |
+| `StreamStats` | `pub struct StreamStats` | Active/pending/backlog tiles and total generated/evicted/stale counters. |
+| `StreamStep` | `pub struct StreamStep` | `ready_tiles`, `unloaded` tile coords and `stats` returned from one `update`. |
+| `TileMeshData` | `pub struct TileMeshData` | Renderer-ready tile-local mesh, coord, LOD, origin, local AABB and optional physics heightfield. |
+| `TileCoord` | `pub struct TileCoord` | Integer tile index (`tx`, `tz`) with `world_origin`/`world_center`. |
+| `WorldPos` | `pub struct WorldPos` | Absolute `f64` world position; `relative_to(origin)` gives camera-relative `f32` `Vec3`. |
+| `OriginShifter` | `pub struct OriginShifter` | Snaps the floating render origin when the camera leaves its radius; callers reset history on a snap. |
+| `TerrainWaterBody` | `pub struct TerrainWaterBody` | Water plane descriptor: world centre, XZ half extents, surface height and depth. |
+| `BiomeSample` | `pub struct BiomeSample` | Dominant biome, surface kind, 8 weights, road/dirt/water/moisture/snow fields. |
+| `MAX_LOD` | `pub const MAX_LOD: u8 = 4` | Coarsest LOD index (32 m tiles at LOD 4). |
+| `build_tile_mesh` | `pub fn build_tile_mesh(terrain: &WorldTerrain, coord: TileCoord, lod: u8) -> TileMeshData` | Free-function tile mesh builder (same as `WorldTerrain::build_tile_mesh`). |
+
+### Minimal working example
+
+```rust
+    // Small custom streamer budget so the sample converges quickly and deterministically.
+    let config = StreamConfig {
+        lod_distances: [90.0, 150.0, 230.0, 320.0, 440.0],
+        unload_distance: 512.0,
+        max_uploads_per_frame: 8,
+        max_cached_tiles: 96,
+        worker_threads: 2,
+        hysteresis_m: 16.0,
+    };
+    let start = WorldPos::new(PATH[0].0, 0.0, PATH[0].1);
+    let mut shifter = OriginShifter::from_camera(start, 256.0, 512.0);
+    let mut streamer = TerrainStreamer::new(terrain.clone(), config);
+    let mut origin_shifts = 0u32;
+    let (mut tile_meshes, mut vertices, mut triangles) = (0usize, 0usize, 0usize);
+    let mut lods_seen = 0u32;
+    let mut all_meshes_consistent = true;
+    let mut final_stats = StreamStats::default();
+    let deadline = Instant::now() + Duration::from_secs(15);
+
+    for &(x, z) in PATH {
+        let focus = WorldPos::new(x, 0.0, z);
+        if shifter.update(focus) {
+            origin_shifts += 1;
+        }
+        loop {
+            let step = streamer.update(focus);
+            for tile in &step.ready_tiles {
+                tile_meshes += 1;
+                vertices += tile.mesh.vertex_count();
+                triangles += tile.mesh.triangle_count();
+                all_meshes_consistent &= tile.mesh.is_consistent();
+                lods_seen |= 1u32 << tile.lod.min(MAX_LOD);
+            }
+```
+Source: engine/samples/src/terrain_stream.rs
+
+### Units and conventions
+
+- Metres, +Y up, -Z north, right-handed; `x < 0` west, `x > 0` east, `z < 0` north, `z > 0` south. Default map spans
+  `[-2560, 2560]` on both axes in 40 x 40 tiles of 128 m (`TerrainConfig::default()`).
+- Tile meshes are tile-local: positions are `x, z in [0, tile_size]`, `y` is world height. Translate instances by
+  `tile.origin.relative_to(render_origin)` each frame and set `InstanceFlags::CAST_SHADOW` on every active tile so
+  LOD rings never show an artificial shadow boundary.
+- `OriginShifter::from_camera(camera, snap_step, threshold)` snaps XZ to multiples of `snap_step` when the camera
+  drifts beyond `threshold`; reset renderer/TAA history (`Renderer::reset_history()`) on a snap frame.
+- `StreamConfig` defaults use 3 workers (`NOCTURNE_MAX_THREADS` caps it); use `..Default::default()` so new
+  hardening fields keep their defaults. Waiting for `stats.pending_jobs == 0 && stats.ready_backlog == 0` after an
+  `update` means the desired ring has converged (captures); live frames stream with the per-frame upload budget.
+- Terrain material: vertex colour rgb carries biome tint/road/snow weights, alpha is baked cavity AO; water comes
+  from `WorldTerrain::water_bodies()` so lake/oasis/river planes never hang outside their basins.
+
+### Costs
+
+- `WorldTerrain::new` with default erosion: about 70 ms initialization (`engine/crates/nocturne_terrain/README.md`);
+  LOD 0 tile build about 2.0 ms on one core, LOD 4 is 32 triangles per tile.
+- `terrain_stream` sample (`nice -n 10 cargo run --release -p nocturne_samples --example terrain_stream`): measured
+  178 tile meshes, 112,384 triangles, 5 LOD levels, 1 origin snap, all meshes consistent.
+- `nocturne_terrain` tests: 27 passed in `nice -n 10 cargo test --release -p nocturne_terrain`.
+
+### Mistakes that fail silently
+
+- Uploading tile meshes with raw `WorldPos` f64 cast to f32 at large coordinates loses precision; keep world
+  positions in `WorldPos` and render `relative_to(origin)` (`engine/crates/nocturne_terrain/src/coords.rs`).
+- Forgetting to reset history on an `OriginShifter` snap or capture view switch leaves stale TAA velocity and stale
+  `WORLD_SLOT` shadow maps (`engine/crates/nocturne_render/src/passes/shadows.rs`).
+- Hardcoding water centre/radius constants instead of reading `WorldTerrain::water_bodies()` lets pond water planes
+  hang outside carved basins when the layout changes (`engine/crates/nocturne_terrain/src/field.rs`).
+- Treating `StreamConfig::max_uploads_per_frame` as the total tile budget instead of per-frame cap: streaming needs
+  `unload_distance > lod_distances[4]` and a cache cap large enough for the desired ring, or tiles churn every frame
+  (`engine/crates/nocturne_terrain/src/stream.rs`).
 
 ---
 

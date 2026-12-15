@@ -7,6 +7,7 @@
 //! Vertex layout (40 bytes): position f32x3 | normal snorm16x4 (w unused) | tangent snorm16x4 (w = bitangent sign) |
 //! uv f32x2 | colour unorm8x4 (rgb tint / terrain weights, a = AO or wind weight).
 
+use crate::renderer::Renderer;
 use crate::types::{MaterialDesc, MaterialId, MaterialKind, MeshId};
 use glam::Vec3;
 use nocturne_core::{Aabb, MeshData, TextureData};
@@ -232,34 +233,149 @@ impl MeshPool {
     }
 }
 
+/// Counters for a [`DynamicMeshPool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DynamicMeshPoolStats {
+    /// Slots created with `Renderer::upload_mesh`.
+    pub allocated: u64,
+    /// Successful in-place updates of an existing slot (`Renderer::update_mesh`).
+    pub reused: u64,
+    /// Slots returned to a free-list by `release` or a bucket/capacity fallback.
+    pub released: u64,
+    /// Slots currently waiting in every bucket's free-list.
+    pub free_slots: usize,
+}
+
+/// Zero-leak per-bucket GPU mesh slot pool for streaming content (terrain LODs, impostors, chunks).
+///
+/// Each bucket keeps its own free-list (for example one per LOD level): a replacement for the same bucket is
+/// written in place, a tile that changes bucket returns its old slot to the old bucket's list, and a new slot
+/// is allocated only when the bucket has none free. Generic over the caller's index: the pool does not know
+/// what a bucket means.
+pub struct DynamicMeshPool {
+    free_slots: Vec<Vec<MeshId>>,
+    allocated: u64,
+    reused: u64,
+    released: u64,
+}
+
+trait MeshSlotStore {
+    fn update_slot(&mut self, id: MeshId, mesh: &MeshData) -> Result<(), String>;
+    fn upload_slot(&mut self, mesh: &MeshData) -> MeshId;
+}
+
+impl MeshSlotStore for Renderer {
+    fn update_slot(&mut self, id: MeshId, mesh: &MeshData) -> Result<(), String> {
+        self.update_mesh(id, mesh)
+    }
+    fn upload_slot(&mut self, mesh: &MeshData) -> MeshId {
+        self.upload_mesh(mesh)
+    }
+}
+
+impl DynamicMeshPool {
+    /// Create a pool with `bucket_count` independent free-lists (at least one).
+    pub fn new(bucket_count: usize) -> Self {
+        Self { free_slots: vec![Vec::new(); bucket_count.max(1)], allocated: 0, reused: 0, released: 0 }
+    }
+
+    fn bucket_index(&self, bucket: usize) -> usize {
+        bucket.min(self.free_slots.len().saturating_sub(1))
+    }
+
+    fn return_slot(&mut self, bucket: usize, id: MeshId) {
+        let b = self.bucket_index(bucket);
+        self.free_slots[b].push(id);
+        self.released += 1;
+    }
+
+    /// Update `existing` in place when it belongs to `bucket`, otherwise recycle its slot and take one from
+    /// `bucket`'s free-list (updating it in place), or upload a new mesh when the free-list is empty.
+    pub fn acquire_or_update(&mut self, renderer: &mut Renderer, bucket: usize, existing: Option<(MeshId, usize)>, mesh: &MeshData) -> Result<MeshId, String> {
+        self.acquire_or_update_with(renderer, bucket, existing, mesh)
+    }
+
+    fn acquire_or_update_with<S: MeshSlotStore>(&mut self, store: &mut S, bucket: usize, existing: Option<(MeshId, usize)>, mesh: &MeshData) -> Result<MeshId, String> {
+        let b = self.bucket_index(bucket);
+        if let Some((id, old_bucket)) = existing {
+            if old_bucket == bucket {
+                match store.update_slot(id, mesh) {
+                    Ok(()) => {
+                        self.reused += 1;
+                        return Ok(id);
+                    }
+                    Err(_) => {
+                        // The new mesh outgrew the slot: keep the slot in its free-list for a smaller mesh.
+                        self.return_slot(old_bucket, id);
+                    }
+                }
+            } else {
+                // Bucket/LOD change: hand the old slot back to its own free-list before taking a new one.
+                self.return_slot(old_bucket, id);
+            }
+        }
+        while let Some(id) = self.free_slots[b].pop() {
+            match store.update_slot(id, mesh) {
+                Ok(()) => {
+                    self.reused += 1;
+                    return Ok(id);
+                }
+                Err(_) => {
+                    // Keep the slot reusable for a later, smaller mesh than this bucket.
+                    self.free_slots[b].push(id);
+                    break;
+                }
+            }
+        }
+        self.allocated += 1;
+        Ok(store.upload_slot(mesh))
+    }
+
+    /// Return a slot to `bucket`'s free-list (evicted tile, unloaded page).
+    pub fn release(&mut self, bucket: usize, id: MeshId) {
+        self.return_slot(bucket, id);
+    }
+
+    /// Pool counters: allocated, reused and released slot totals plus currently free slots.
+    pub fn stats(&self) -> DynamicMeshPoolStats {
+        DynamicMeshPoolStats {
+            allocated: self.allocated,
+            reused: self.reused,
+            released: self.released,
+            free_slots: self.free_slots.iter().map(Vec::len).sum(),
+        }
+    }
+}
+
 /// Convert a CPU `MeshData` into GPU vertices and cleaned triangle indices, with cached bounds and sphere.
 fn pack_mesh(mesh: &MeshData) -> (Vec<Vertex>, Vec<u32>, Aabb, Vec3, f32) {
-    let mut m = mesh.clone();
-    m.fill_missing();
-    let n = m.positions.len();
+    let n = mesh.positions.len();
     // Defensive: drop triangles that reference missing vertices rather than crash the GPU.
-    let mut indices: Vec<u32> = Vec::with_capacity(m.indices.len());
-    for tri in m.indices.chunks_exact(3) {
+    let mut indices: Vec<u32> = Vec::with_capacity(mesh.indices.len());
+    for tri in mesh.indices.chunks_exact(3) {
         if tri.iter().all(|&i| (i as usize) < n) {
             indices.extend_from_slice(tri);
         }
     }
-    if indices.len() != m.indices.len() {
-        eprintln!("[nocturne_render] upload_mesh: dropped {} out-of-range indices", m.indices.len() - indices.len());
+    if indices.len() != mesh.indices.len() {
+        eprintln!("[nocturne_render] upload_mesh: dropped {} out-of-range indices", mesh.indices.len() - indices.len());
     }
+    // Borrow the attribute arrays directly (missing entries use the same defaults as `MeshData::fill_missing`)
+    // instead of cloning the whole mesh on every streaming upload.
     let mut verts = Vec::with_capacity(n);
     let mut bounds = Aabb::EMPTY;
     for i in 0..n {
-        let p = m.positions[i];
+        let p = mesh.positions[i];
         bounds.grow(Vec3::from_array(p));
-        let nr = m.normals[i];
-        let t = m.tangents[i];
-        let c = m.colors[i];
+        let nr = mesh.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+        let t = mesh.tangents.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]);
+        let uv = mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+        let c = mesh.colors.get(i).copied().unwrap_or([1.0, 1.0, 1.0, 1.0]);
         verts.push(Vertex {
             pos: p,
             normal: [snorm16(nr[0]), snorm16(nr[1]), snorm16(nr[2]), 0],
             tangent: [snorm16(t[0]), snorm16(t[1]), snorm16(t[2]), if t[3] < 0.0 { -32767 } else { 32767 }],
-            uv: m.uvs[i],
+            uv,
             color: [unorm8(c[0]), unorm8(c[1]), unorm8(c[2]), unorm8(c[3])],
         });
     }
@@ -267,7 +383,7 @@ fn pack_mesh(mesh: &MeshData) -> (Vec<Vertex>, Vec<u32>, Aabb, Vec3, f32) {
         bounds = Aabb::new(Vec3::ZERO, Vec3::ZERO);
     }
     let center = bounds.center();
-    let radius = m.positions.iter().map(|p| (Vec3::from_array(*p) - center).length()).fold(0.0f32, f32::max);
+    let radius = mesh.positions.iter().map(|p| (Vec3::from_array(*p) - center).length()).fold(0.0f32, f32::max);
     (verts, indices, bounds, center, radius)
 }
 
@@ -1261,6 +1377,99 @@ mod tests {
         let r = resample_square(&t, 8);
         assert_eq!(r.len(), 8 * 8 * 4);
         assert_eq!(&r[0..4], &[10, 20, 30, 40]);
+    }
+
+    struct FakeStore {
+        next_id: u32,
+        uploads: u32,
+        updates: Vec<MeshId>,
+        fail_updates: bool,
+        sizes: Vec<[f32; 3]>,
+    }
+
+    impl FakeStore {
+        fn new() -> Self {
+            Self { next_id: 0, uploads: 0, updates: Vec::new(), fail_updates: false, sizes: Vec::new() }
+        }
+    }
+
+    impl MeshSlotStore for FakeStore {
+        fn update_slot(&mut self, id: MeshId, mesh: &MeshData) -> Result<(), String> {
+            if self.fail_updates {
+                return Err("slot too small".into());
+            }
+            self.updates.push(id);
+            self.sizes[id.0 as usize] = mesh.positions.first().copied().unwrap_or([0.0; 3]);
+            Ok(())
+        }
+        fn upload_slot(&mut self, mesh: &MeshData) -> MeshId {
+            let id = MeshId(self.next_id);
+            self.next_id += 1;
+            self.uploads += 1;
+            self.sizes.push(mesh.positions.first().copied().unwrap_or([0.0; 3]));
+            id
+        }
+    }
+
+    fn sample_mesh(x: f32) -> MeshData {
+        let mut m = MeshData::default();
+        m.positions = vec![[x, 0.0, 0.0], [x + 1.0, 0.0, 0.0], [x, 1.0, 0.0]];
+        m.indices = vec![0, 1, 2];
+        m.fill_missing();
+        m
+    }
+
+    #[test]
+    fn dynamic_mesh_pool_reuses_recycles_and_releases_slots() {
+        let mut pool = DynamicMeshPool::new(2);
+        let mut store = FakeStore::new();
+        let m0 = sample_mesh(0.0);
+        let m1 = sample_mesh(1.0);
+
+        // Empty bucket: one upload per new slot.
+        let a = pool.acquire_or_update_with(&mut store, 0, None, &m0).expect("upload a");
+        assert_eq!(a, MeshId(0));
+        let b = pool.acquire_or_update_with(&mut store, 1, None, &m0).expect("upload b");
+        assert_eq!(b, MeshId(1));
+        assert_eq!(pool.stats(), DynamicMeshPoolStats { allocated: 2, reused: 0, released: 0, free_slots: 0 });
+
+        // Same bucket: in-place update, no new mesh id or allocation.
+        let a2 = pool.acquire_or_update_with(&mut store, 0, Some((a, 0)), &m1).expect("update a");
+        assert_eq!(a2, a);
+        assert_eq!(store.sizes[0], [1.0, 0.0, 0.0]);
+        assert_eq!(store.uploads, 2);
+        assert_eq!(pool.stats(), DynamicMeshPoolStats { allocated: 2, reused: 1, released: 0, free_slots: 0 });
+
+        // Bucket change: old slot goes to bucket 0's free-list, new bucket has none so one upload happens.
+        let c = pool.acquire_or_update_with(&mut store, 1, Some((a, 0)), &m1).expect("bucket swap");
+        assert_eq!(c, MeshId(2));
+        assert_eq!(pool.stats(), DynamicMeshPoolStats { allocated: 3, reused: 1, released: 1, free_slots: 1 });
+
+        // Next bucket-0 request pops the recycled slot and updates it in place (no allocation).
+        let d = pool.acquire_or_update_with(&mut store, 0, None, &m0).expect("reuse a");
+        assert_eq!(d, a);
+        assert_eq!(store.uploads, 3);
+        assert_eq!(pool.stats(), DynamicMeshPoolStats { allocated: 3, reused: 2, released: 1, free_slots: 0 });
+
+        // Explicit release makes a slot available again.
+        pool.release(1, b);
+        assert_eq!(pool.stats().free_slots, 1);
+        assert_eq!(pool.stats().released, 2);
+        let e = pool.acquire_or_update_with(&mut store, 1, None, &m1).expect("reuse b");
+        assert_eq!(e, b);
+        assert_eq!(store.uploads, 3);
+        assert_eq!(pool.stats(), DynamicMeshPoolStats { allocated: 3, reused: 3, released: 2, free_slots: 0 });
+
+        // Oversized update failure returns the old slot to the free-list and uploads a replacement.
+        store.fail_updates = true;
+        let f = pool.acquire_or_update_with(&mut store, 1, Some((b, 1)), &m1).expect("fallback upload");
+        assert_ne!(f, b);
+        assert_eq!(store.uploads, 4);
+        assert_eq!(pool.stats(), DynamicMeshPoolStats { allocated: 4, reused: 3, released: 3, free_slots: 1 });
+        // Zero bucket count still works (clamps to a single bucket) and out-of-range buckets are clamped.
+        let mut one = DynamicMeshPool::new(0);
+        let _ = one.acquire_or_update_with(&mut store, 7, None, &m0).expect("clamped bucket");
+        assert_eq!(one.stats().allocated, 1);
     }
 
     #[test]
