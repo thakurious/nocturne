@@ -78,7 +78,7 @@ impl FxScene {
     pub fn frame<'a>(&'a self, camera: Camera, time: f32, dt: f32, particles: &'a [ParticleSprite], decals: &'a [Decal], extra_lights: &'a [Light], ui: &'a UiDrawList) -> RenderFrame<'a> {
         let mut env = Environment::at_time(self.time_of_day);
         env.wind = glam::Vec2::new(3.0, 1.0);
-        RenderFrame { camera, time, dt, env, instances: &self.instances, lights: if extra_lights.is_empty() { &self.lights } else { extra_lights }, particles, decals, lines: &[], ui, water: &[] }
+        RenderFrame { camera, time, dt, env, instances: &self.instances, lights: if extra_lights.is_empty() { &self.lights } else { extra_lights }, particles, decals, lines: &[], ui, water: &[], grass: None }
     }
 
     /// Fixed camera views, one per scenario (metres, radians via `Camera::look_at`). Distances are chosen so the

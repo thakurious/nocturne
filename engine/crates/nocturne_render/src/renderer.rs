@@ -12,7 +12,7 @@ use crate::culling::{CullContext, CullView, DrawBatch};
 use crate::globals::{GlobalsGpu, GlobalsInput, HistoryMatrices};
 use crate::gpu::Gpu;
 use crate::layouts::BindLayouts;
-use crate::passes::{self, clouds::CloudsPass, clusters::ClusterPass, decals::DecalsPass, forward::ForwardPass, gtao::GtaoPass, particles::ParticlesPass, post::PostPass, prepass::PrepassPass, shadows::ShadowPass, sky::SkyPass, taa::TaaPass, ui::UiPass, water::WaterPass, Counters, PassCtx, PrepareCtx};
+use crate::passes::{self, clouds::CloudsPass, clusters::ClusterPass, decals::DecalsPass, forward::ForwardPass, grass::GrassPass, gtao::GtaoPass, particles::ParticlesPass, post::PostPass, prepass::PrepassPass, shadows::ShadowPass, sky::SkyPass, taa::TaaPass, ui::UiPass, water::WaterPass, Counters, PassCtx, PrepareCtx};
 use crate::resources::{MaterialTable, MeshPool};
 use crate::settings::{DebugView, RenderSettings};
 use crate::targets::{render_size_for, Targets};
@@ -77,6 +77,7 @@ pub struct Renderer {
     clusters: ClusterPass, // [5]
     sky: SkyPass,          // [6] LUTs, [8] sky + fog
     forward: ForwardPass,  // [7]
+    grass: GrassPass,      // [7a] wave 5: GPU toroidal Bézier grass after opaque, before water/sky
     water: WaterPass,      // [7b] wave 4: after the opaque scene, before sky + fog
     gi: crate::gi::GiVolume, // probe bounce light (updated on the CPU each frame, read by ambient.wgsl)
     clouds: CloudsPass,    // [8]
@@ -130,6 +131,7 @@ impl Renderer {
         let clusters = ClusterPass::new(&device, &queue);
         let sky = SkyPass::new(&device, &queue, &layouts);
         let forward = ForwardPass::new(&device, &layouts);
+        let grass = GrassPass::new(&device, &layouts);
         let water = WaterPass::new(&device, &queue, &layouts);
         let gi = crate::gi::GiVolume::new(&device);
         let mut clouds = CloudsPass::new(&device, &queue, &layouts);
@@ -166,6 +168,7 @@ impl Renderer {
             clusters,
             sky,
             forward,
+            grass,
             water,
             gi,
             clouds,
@@ -409,7 +412,7 @@ impl Renderer {
         let total = self.timer.last_gpu_total?;
         let mut pixel = 0.0;
         for (n, ms) in &self.timer.last_gpu {
-            let scales = matches!(*n, pass_names::PREPASS | pass_names::GTAO | pass_names::FORWARD | pass_names::SKY | pass_names::CLOUDS | pass_names::TRANSPARENT)
+            let scales = matches!(*n, pass_names::PREPASS | pass_names::GTAO | pass_names::FORWARD | "grass" | pass_names::SKY | pass_names::CLOUDS | pass_names::TRANSPARENT)
                 || (*n == pass_names::TAA && s.upscaler == crate::settings::Upscaler::Spatial);
             if scales {
                 pixel += *ms;
@@ -537,6 +540,10 @@ impl Renderer {
         self.gtao.prepare(&self.device, render_size, settings.gtao_quality); // AO resources must exist before the lighting bind group
         let lighting_bg = self.make_lighting_bg(&self.targets.depth.view);
         let water_lighting_bg = if frame.water.is_empty() { None } else { Some(self.make_lighting_bg(&self.targets.depth_copy.view)) };
+        let grass_active = settings.debug_view == DebugView::Lit
+            && frame.grass.and_then(|g| g.patch.as_ref()).is_some()
+            && frame.grass.is_some_and(|g| g.radius_m.is_finite() && g.radius_m > 0.0);
+        let grass_lighting_bg = if grass_active { Some(self.make_lighting_bg(&self.targets.depth_copy.view)) } else { None };
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let debug_scene = settings.debug_view == DebugView::Lit;
         let mut resolved = 0usize;
@@ -582,6 +589,12 @@ impl Renderer {
             let s = self.timer.begin(&mut enc, pass_names::FORWARD);
             self.forward.record(&mut ctx, &mut enc);
             self.timer.end(&mut enc, s);
+            // [7a] GPU toroidal Bézier grass (wave 5): after opaque forward, writes HDR + depth + velocity.
+            if let Some(gbg) = grass_lighting_bg.as_ref() {
+                let s = self.timer.begin(&mut enc, "grass");
+                self.grass.record(&mut ctx, &mut enc, gbg);
+                self.timer.end(&mut enc, s);
+            }
             // [7b] water (wave 4). Copies the opaque colour + depth, then draws the surface with depth write, so
             // everything after it (fog, clouds, TAA, particles) treats water as ordinary geometry.
             if let (true, Some(wbg)) = (debug_scene, water_lighting_bg.as_ref()) {
@@ -694,9 +707,10 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::QualityPreset;
-    use glam::Vec3;
-    use nocturne_core::MeshData;
+    use crate::settings::{Level, QualityPreset, Tonemapper};
+    use glam::{Mat4, Quat, Vec3};
+    use nocturne_core::{MeshData, TextureData, TextureKind};
+    use std::sync::Arc;
 
     fn tri_mesh(offset: f32, scale: f32, n: usize) -> MeshData {
         let mut m = MeshData::default();
@@ -712,8 +726,22 @@ mod tests {
         m
     }
 
+    fn ground_quad() -> MeshData {
+        let mut m = MeshData::default();
+        for (p, uv) in [([-0.5, -0.5, 0.0], [0.0, 1.0]), ([0.5, -0.5, 0.0], [1.0, 1.0]), ([0.5, 0.5, 0.0], [1.0, 0.0]), ([-0.5, 0.5, 0.0], [0.0, 0.0])] {
+            m.positions.push(p);
+            m.normals.push([0.0, 0.0, 1.0]);
+            m.tangents.push([1.0, 0.0, 0.0, 1.0]);
+            m.uvs.push(uv);
+            m.colors.push([1.0; 4]);
+        }
+        m.indices = vec![0, 1, 2, 0, 2, 3];
+        m
+    }
+
     #[test]
     fn update_mesh_reuses_slot_and_rejects_oversized() {
+        let _guard = crate::passes::grass::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let gpu = match crate::create_device(None) {
             Ok(g) => g,
             Err(e) => {
@@ -761,6 +789,134 @@ mod tests {
         assert!((still.bounds.min.x - 1.0).abs() < 1e-5);
         assert_eq!(r.mesh_count(), count);
         assert!(r.update_mesh(MeshId(999), &tri_mesh(0.0, 1.0, 3)).is_err(), "invalid MeshId rejected");
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    #[test]
+    fn gpu_grass_renders_toroidal_field_and_center_motion_does_not_reallocate() {
+        let _guard = crate::passes::grass::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = match crate::create_device(None) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("SKIP (no GPU): {e}");
+                return;
+            }
+        };
+        let mut settings = RenderSettings::preset(QualityPreset::High);
+        settings.taa = false;
+        settings.auto_exposure = false;
+        settings.bloom = false;
+        settings.sharpen = 0.0;
+        settings.post.grain = 0.0;
+        settings.post.vignette = 0.0;
+        settings.post.bloom_strength = 0.0;
+        settings.post.contrast = 1.0;
+        settings.post.saturation = 1.0;
+        settings.post.tonemapper = Tonemapper::Neutral;
+        settings.contact_shadows = Level::Off;
+        settings.gtao_quality = Level::Off;
+        let mut r = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, 384, 256, settings);
+
+        let a = TextureData::solid(8, 8, TextureKind::Srgb, [86, 62, 40, 255]);
+        let n = TextureData::solid(8, 8, TextureKind::Linear, [128, 128, 255, 255]);
+        let o = TextureData::solid(8, 8, TextureKind::Linear, [255, 230, 0, 128]);
+        let ground_mat = r.create_material(&MaterialDesc::standard(&a, &n, &o));
+        let ground_mesh = r.upload_mesh(&ground_quad());
+        let ground_xf = Mat4::from_scale_rotation_translation(Vec3::new(200.0, 1.0, 200.0), Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2), Vec3::ZERO);
+        let instances = [MeshInstance::new(ground_mesh, ground_mat, ground_xf)];
+
+        // 128 x 128 patch covering 96 m centred on the origin, with a zero-density road stripe down the middle.
+        let size = 128u32;
+        let origin = [-48.0f32, -48.0];
+        let span = 96.0f32;
+        let mut patch = GrassPatchData::new(size, origin, span);
+        for y in 0..size {
+            for x in 0..size {
+                let wx = origin[0] + (x as f32 + 0.5) / size as f32 * span;
+                let road = wx.abs() < 2.5;
+                let i = (y * size + x) as usize;
+                patch.height_density[i] = [0.0, if road { 0.0 } else { 0.92 }, 0.55, 0.06];
+                patch.color_wind[i] = if road { [0, 0, 0, 0] } else { [38, 118, 28, 200] };
+                patch.tip_color[i] = if road { [0, 0, 0, 0] } else { [132, 206, 74, 255] };
+            }
+        }
+        patch.revision = 1;
+        let mut field = GrassField { radius_m: 40.0, grid_n: 128, center_xz: [0.0, 0.0], patch: Some(Arc::new(patch)) };
+
+        let mut env = Environment::at_time(12.0);
+        env.cloud_coverage = 0.0;
+        env.sun_illuminance = Vec3::splat(3.0);
+        env.wind = Vec2::new(2.0, 0.6);
+        let camera = Camera::look_at(Vec3::new(0.0, 1.8, 10.0), Vec3::new(0.0, 0.35, 0.0), 0.9);
+        let ui = UiDrawList::default();
+        let render_grass = |r: &mut Renderer, field: &GrassField| -> (Vec<u8>, FrameStats) {
+            let mut px = Vec::new();
+            let mut stats = FrameStats::default();
+            for i in 0..2 {
+                let frame = RenderFrame {
+                    camera,
+                    time: i as f32 / 60.0,
+                    dt: 1.0 / 60.0,
+                    env,
+                    instances: &instances,
+                    lights: &[],
+                    particles: &[],
+                    decals: &[],
+                    lines: &[],
+                    ui: &ui,
+                    water: &[],
+                    grass: Some(field),
+                };
+                let (p, s) = r.render_to_rgba8_with_stats(&frame);
+                px = p;
+                stats = s;
+            }
+            (px, stats)
+        };
+        let green_pixels = |px: &[u8]| -> u32 {
+            px.chunks_exact(4).filter(|p| p[1] > 25 && p[1] as i32 > p[0] as i32 + 8 && p[1] as i32 > p[2] as i32 + 8).count() as u32
+        };
+        let non_black = |px: &[u8]| -> u32 { px.chunks_exact(4).filter(|p| p[0] > 8 || p[1] > 8 || p[2] > 8).count() as u32 };
+
+        let (px, stats) = render_grass(&mut r, &field);
+        let green = green_pixels(&px);
+        let lit = non_black(&px);
+        let has_grass_timing = stats.passes.iter().any(|p| p.name == "grass");
+        eprintln!(
+            "GPU grass: {} blades drawn over {} draws, anchor rebuilds {}, patch uploads {}, green px {green}, non-black px {lit}, grass pass timed {has_grass_timing}",
+            128 * 128,
+            r.grass.draws,
+            r.grass.anchor_rebuilds,
+            r.grass.patch_uploads
+        );
+        assert_eq!(gpu.errors(), 0);
+        assert_eq!(r.grass.anchor_rebuilds, 1, "one persistent anchor buffer for the whole run");
+        assert_eq!(r.grass.patch_uploads, 1, "one patch texture upload for revision 1");
+        assert!(has_grass_timing, "grass pass must report a timing scope named 'grass'");
+        assert!(lit > 20_000, "image is too black: {lit} non-black pixels");
+        assert!(green > 1_000, "no visible green grass: {green} green pixels");
+
+        // Move the toroidal centre by 10 m: anchors and patch textures must not be rebuilt or re-uploaded.
+        let rebuilds = r.grass.anchor_rebuilds;
+        let uploads = r.grass.patch_uploads;
+        let draws = r.grass.draws;
+        field.center_xz = [10.0, 2.0];
+        let (px2, stats2) = render_grass(&mut r, &field);
+        eprintln!(
+            "GPU grass moved 10 m: anchor rebuilds {} -> {}, patch uploads {} -> {}, draws {} -> {}, green px {}",
+            rebuilds,
+            r.grass.anchor_rebuilds,
+            uploads,
+            r.grass.patch_uploads,
+            draws,
+            r.grass.draws,
+            green_pixels(&px2)
+        );
+        assert_eq!(r.grass.anchor_rebuilds, rebuilds, "camera motion must not rebuild the anchor buffer");
+        assert_eq!(r.grass.patch_uploads, uploads, "camera motion must not re-upload the patch textures");
+        assert_eq!(r.grass.draws, draws + 2, "both moved frames drew grass");
+        assert!(stats2.passes.iter().any(|p| p.name == "grass"));
+        assert!(green_pixels(&px2) > 800, "moved grass field should stay visibly green");
         assert_eq!(gpu.errors(), 0);
     }
 }

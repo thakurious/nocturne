@@ -6,6 +6,7 @@ pub mod clouds;
 pub mod clusters;
 pub mod decals;
 pub mod forward;
+pub mod grass;
 pub mod gtao;
 pub mod particles;
 pub mod post;

@@ -117,6 +117,7 @@ fn render(r: &mut Renderer, camera: Camera, env: Environment, time: f32, instanc
             lines: &[],
             ui: &ui,
             water: &[],
+            grass: None,
         };
         px = r.render_to_rgba8(&f);
     }

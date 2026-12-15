@@ -286,3 +286,56 @@ Modules (`engine/crates/nocturne_render/src/`):
   — 91 unit tests + 7 foliage + 5 headless + 31 water integration tests passed, 1 doc-test ignored; about 20 s wall time under the lock.
 - Sample `render_scene` measured 4 instances / 9 draw calls / 6000 triangles / 0.555 ms CPU / 3.706 ms GPU at 640x400 High on the Intel integrated GPU.
 - Limitations are listed in section 10 above; water/fluid passes are in progress (`docs/WAVE4.md`).
+
+## W5-8: anti-flicker mip alpha coverage + GPU toroidal Bézier grass
+
+### Cut-out mip alpha-coverage preservation (`resources.rs`)
+
+- `pub fn preserve_alpha_coverage(mip: &mut [u8], target_coverage: f32, cutoff: f32)` — scales one mip level's
+  alpha channel by a scalar in `[0.5, 4.0]` chosen with ten binary-search iterations so the fraction of texels
+  with `alpha / 255 >= cutoff` matches `target_coverage` as closely as possible. RGB is untouched.
+- `pub fn build_mips_cutout(base: Vec<u8>, size: u32, kind: MipKind, alpha_cutoff: f32) -> Vec<Vec<u8>>` — builds
+  the full mip chain with `build_mips` and applies `preserve_alpha_coverage` to levels `1..` using mip 0's
+  passing fraction as the target. Opaque textures still use `build_mips` unchanged.
+- `MaterialTable::create_imported` (via `ImportedMaterialDesc::alpha_cutoff: Some(cutoff)`) and the tiling cut-out
+  path encode albedo mips with `build_mips_cutout`, for both BC7 and uncompressed RGBA8 uploads. Distant crowns keep
+  their base coverage instead of thinning/strobing with mip transitions.
+
+### GPU toroidal Bézier grass (`passes/grass.rs`, `shaders/grass.wgsl`)
+
+- `GrassPatchData { map_size, origin_xz, span_m, height_density, color_wind, tip_color, revision }` (in `types.rs`):
+  a camera-centred square 2D data map covering `[origin_xz .. origin_xz + span_m]`. `height_density` is
+  `[ground_y, density 0..1, blade_height_m, blade_width_m]` per texel (`Rgba32Float`); `color_wind` is
+  `[base_r, base_g, base_b, wind_bend_u8]` and `tip_color` is `[tip_r, tip_g, tip_b, 255]`, both LINEAR unorm8
+  (matching vertex colour, not sRGB) uploaded as `Rgba8Unorm`. The CPU bumps `revision` when texels change; the
+  GPU re-uploads the three small textures only when `revision` (or the map identity/size) changes.
+- `GrassField { radius_m, grid_n, center_xz, patch: Option<Arc<GrassPatchData>> }` (default `radius_m = 55.0`,
+  `grid_n = 224` -> 50,176 blades, `grid_n` clamped to `32..=320`). Pass it as
+  `RenderFrame::grass: Option<&GrassField>` (`None` by default; `RenderFrame::new(camera, env)` / `Default` exist).
+- One persistent static anchor buffer (`grid_n * grid_n` jittered `[ax, az, rand_h, rand_yaw]` instances) is
+  rebuilt only when `grid_n` or `radius_m` changes. Moving `center_xz` (camera motion) writes only the small
+  uniform when values change: zero vertex uploads, zero texture uploads, zero buffer reallocation.
+- Shader: per-blade floor-based toroidal wrap `rel = anchor - center + S/2; wrapped = center + (rel - floor(rel/S)*S) - S/2`
+  with `S = 2 * radius_m`; bilinear patch sampling collapses out-of-map / density `< 0.04` blades to degenerate
+  zero-area clip-out vertices; smooth outer fade `1 - smoothstep(0.68 * radius, 0.96 * radius, dist)`; 5-vertex,
+  3-triangle curved tapered ribbon (`9` indices, instanced `draw_indexed(0..9, 0, 0..blade_count)`); camera-facing
+  twist; quadratic Bézier bend with clump variation and dual-wave wind gusts evaluated at current and previous
+  time (`G.time.x`, `G.time.x - G.time.y`) for exact TAA velocity. Lighting matches `forward.wgsl` units: sun
+  `G.sun_illum` with `sun_shadow` PCF, warm translucent backlight, `G.ambient_cube` sky ambient,
+  `albedo/PI`, root AO `mix(0.45, 1.0, h_frac)`, pre-exposed by `G.exposure.x`. (Aerial perspective/fog is applied
+  by the existing `sky_fog` composite over the depth this pass writes.)
+- Renderer integration: `GrassPass` is drawn as pass `"grass"` after forward and before water/sky, with LOAD on
+  `hdr[0]`, `velocity` (Rg16Float, exact motion vectors) and reverse-Z `depth` (compare `Greater`, depth write on);
+  it refreshes `depth_copy` and uses a group-1 lighting bind group that samples `depth_copy` so live depth is
+  never bound as both attachment and sampled texture. Pass timing is reported under `"grass"` in `FrameStats`.
+
+### Tests (W5-8)
+
+- Unit: `resources::tests::cutout_mips_preserve_alpha_coverage_where_naive_mips_drift_down` (64x64 synthetic
+  leaf mask ~42% coverage at cutoff 0.43; cutout mips stay within ±0.05 while naive mips drift to 0 at mip 4),
+  `passes::grass::tests::toroidal_wrap_matches_blueprint_bin_fixture` (S=40, centre (-2,3), anchor (19,-19) ->
+  (-21,21); +20/-20 -> -20; -21 -> +19), `passes::grass::tests::anchor_grid_is_deterministic_and_inside_the_torus`.
+- GPU headless: `renderer::tests::gpu_grass_renders_toroidal_field_and_center_motion_does_not_reallocate`
+  (384x256, flat ground + 128 x 128 grass patch, radius 40, zero-density road stripe; 2 frames, checks green
+  pixels, `"grass"` pass timing, and that moving `center_xz` by 10 m keeps anchor rebuilds = 1 and patch
+  uploads = 1 with 0 GPU errors).

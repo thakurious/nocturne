@@ -6,6 +6,7 @@
 
 use glam::{Mat4, Quat, Vec2, Vec3};
 use std::ops::BitOr;
+use std::sync::Arc;
 
 /// Handle to a mesh uploaded with `Renderer::upload_mesh`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -395,6 +396,72 @@ impl WaterBody {
     }
 }
 
+/// Camera-centred 2D land-cover / grass data map. Covers `[origin_xz .. origin_xz + span_m]` on the XZ plane,
+/// sampled bilinearly by the toroidal grass pass at each world-locked blade anchor. All colour channels are
+/// LINEAR unorm8 values (matching scene vertex colours, not sRGB-encoded), so the renderer can sample them
+/// directly in linear-light shading.
+///
+/// The CPU generator owns this struct and bumps `revision` when any texel changes; the GPU re-uploads the
+/// three small textures only when `revision` (or the map identity/size) changes.
+#[derive(Clone, Debug, Default)]
+pub struct GrassPatchData {
+    /// Edge length in texels; must be a power of two (128 or 256 recommended).
+    pub map_size: u32,
+    /// World/render-space XZ coordinate of the SW corner of the data map, metres.
+    pub origin_xz: [f32; 2],
+    /// Metres covered by the data map (`origin .. origin + span_m`); should be larger than `2 * radius_m`
+    /// so the toroidal grass window always samples inside the map with a margin.
+    pub span_m: f32,
+    /// Per texel, row-major `map_size * map_size`: `[ground_y, density 0..1, blade_height_m, blade_width_m]`.
+    pub height_density: Vec<[f32; 4]>,
+    /// Per texel: `[base_r, base_g, base_b, wind_bend_unorm8]` (linear base colour, wind bend 0..255 = 0..1).
+    pub color_wind: Vec<[u8; 4]>,
+    /// Per texel: `[tip_r, tip_g, tip_b, 255]` (linear tip colour; alpha reserved).
+    pub tip_color: Vec<[u8; 4]>,
+    /// Bumped whenever the map contents change; the GPU re-uploads only when this changes.
+    pub revision: u64,
+}
+
+impl GrassPatchData {
+    /// Allocate an empty patch of `map_size` x `map_size` texels (zero height/density, black colours).
+    pub fn new(map_size: u32, origin_xz: [f32; 2], span_m: f32) -> Self {
+        let n = map_size.saturating_mul(map_size) as usize;
+        Self {
+            map_size,
+            origin_xz,
+            span_m,
+            height_density: vec![[0.0; 4]; n],
+            color_wind: vec![[0; 4]; n],
+            tip_color: vec![[0, 0, 0, 255]; n],
+            revision: 0,
+        }
+    }
+}
+
+/// Toroidal, world-locked GPU Bézier grass field. `passes/grass.rs` keeps `grid_n * grid_n` persistent jittered
+/// anchors; the vertex shader wraps each anchor around `center_xz` with a toroidal period `S = 2 * radius_m`
+/// (floor-based modulo, so anchors stay world-locked until the wrap boundary, then jump one period behind the
+/// smooth outer fade). Moving `center_xz` only updates uniforms: no vertex uploads, no buffer reallocation.
+#[derive(Clone, Debug)]
+pub struct GrassField {
+    /// Radius of the drawn grass window in metres; toroidal square side `S = 2 * radius_m`.
+    pub radius_m: f32,
+    /// Anchors per axis: `grid_n * grid_n` blades (default 224 -> 50,176 blades); clamped to `32..=320` by the pass.
+    pub grid_n: u32,
+    /// Render-space XZ centre of the toroidal window (normally the camera XZ).
+    pub center_xz: [f32; 2],
+    /// Land-cover data map sampled by the shader; `None` draws nothing.
+    pub patch: Option<Arc<GrassPatchData>>,
+}
+
+impl Default for GrassField {
+    fn default() -> Self {
+        Self { radius_m: 55.0, grid_n: 224, center_xz: [0.0, 0.0], patch: None }
+    }
+}
+
+static EMPTY_UI: UiDrawList = UiDrawList { vertices: Vec::new(), indices: Vec::new(), commands: Vec::new() };
+
 /// Everything the renderer needs for one frame. Borrowed; the renderer copies what it needs.
 pub struct RenderFrame<'a> {
     pub camera: Camera,
@@ -410,6 +477,34 @@ pub struct RenderFrame<'a> {
     pub ui: &'a UiDrawList,
     /// Bodies of water to draw this frame (empty = the water pass costs nothing).
     pub water: &'a [WaterBody],
+    /// Optional GPU toroidal Bézier grass field (`None` = the grass pass costs nothing).
+    pub grass: Option<&'a GrassField>,
+}
+
+impl<'a> RenderFrame<'a> {
+    /// Frame with every optional list empty and no grass; set the fields you need.
+    pub fn new(camera: Camera, env: Environment) -> Self {
+        Self { camera, env, ..Default::default() }
+    }
+}
+
+impl<'a> Default for RenderFrame<'a> {
+    fn default() -> Self {
+        Self {
+            camera: Camera { pos: Vec3::ZERO, rot: Quat::IDENTITY, fov_y: 1.0, near: 0.05 },
+            time: 0.0,
+            dt: 1.0 / 60.0,
+            env: Environment::default(),
+            instances: &[],
+            lights: &[],
+            particles: &[],
+            decals: &[],
+            lines: &[],
+            ui: &EMPTY_UI,
+            water: &[],
+            grass: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

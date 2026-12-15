@@ -85,6 +85,7 @@ pub fn run(path: &str) -> Result<RenderSceneResult, String> {
             lines: &[],
             ui: &ui,
             water: &[],
+            grass: None,
         };
         let (px, stats) = renderer.render_to_rgba8_with_stats(&frame);
         pixels = px;

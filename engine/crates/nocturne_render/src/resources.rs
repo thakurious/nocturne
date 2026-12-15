@@ -530,6 +530,72 @@ pub fn build_mips(base: Vec<u8>, size: u32, kind: MipKind) -> Vec<Vec<u8>> {
     levels
 }
 
+/// Fraction of texels whose alpha passes `cutoff` (`alpha / 255 >= cutoff`).
+fn passing_coverage(mip: &[u8], cutoff: f32) -> f32 {
+    let n = mip.len() / 4;
+    if n == 0 {
+        return 0.0;
+    }
+    let cutoff = cutoff.clamp(0.0, 1.0);
+    let passing = mip.chunks_exact(4).filter(|p| p[3] as f32 / 255.0 >= cutoff).count();
+    passing as f32 / n as f32
+}
+
+/// Scale the alpha channel of one mip level so its alpha-test coverage stays close to `target_coverage`.
+///
+/// Box-downsampling a cut-out mask averages opaque and transparent texels, pushing thin leaves below the
+/// alpha cutoff at distance and making crowns thin out and strobe between mips. Ten binary-search steps
+/// pick one scalar in `[0.5, 4.0]` (hardware alpha-to-coverage style boost) that best restores the base
+/// level's passing fraction at `cutoff`. RGB is untouched.
+pub fn preserve_alpha_coverage(mip: &mut [u8], target_coverage: f32, cutoff: f32) {
+    let n = mip.len() / 4;
+    if n == 0 {
+        return;
+    }
+    let target = target_coverage.clamp(0.0, 1.0);
+    let cutoff = cutoff.clamp(0.0, 1.0);
+    let coverage_at = |scale: f32| -> f32 {
+        let passing = mip
+            .chunks_exact(4)
+            .filter(|p| ((p[3] as f32 * scale).round().clamp(0.0, 255.0)) / 255.0 >= cutoff)
+            .count();
+        passing as f32 / n as f32
+    };
+    let (mut lo, mut hi) = (0.5f32, 4.0f32);
+    let mut best_scale = 1.0f32;
+    let mut best_err = f32::INFINITY;
+    for _ in 0..10 {
+        let mid = 0.5 * (lo + hi);
+        let cov = coverage_at(mid);
+        let err = (cov - target).abs();
+        if err < best_err {
+            best_err = err;
+            best_scale = mid;
+        }
+        if cov < target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    for p in mip.chunks_exact_mut(4) {
+        let a = (p[3] as f32 * best_scale).round().clamp(0.0, 255.0);
+        p[3] = a as u8;
+    }
+}
+
+/// Mip chain for alpha-tested (cut-out) textures: every generated mip keeps the base level's fraction of
+/// texels above `alpha_cutoff`, using [`preserve_alpha_coverage`]. Level 0 is returned untouched.
+/// Opaque textures keep using [`build_mips`].
+pub fn build_mips_cutout(base: Vec<u8>, size: u32, kind: MipKind, alpha_cutoff: f32) -> Vec<Vec<u8>> {
+    let target = passing_coverage(&base, alpha_cutoff);
+    let mut levels = build_mips(base, size, kind);
+    for mip in levels.iter_mut().skip(1) {
+        preserve_alpha_coverage(mip, target, alpha_cutoff);
+    }
+    levels
+}
+
 /// Texture formats of the three material arrays. Compressed: BC7 sRGB albedo, BC5 normal (x, y; z is rebuilt in
 /// the shader), BC7 linear ORM + height. Plain (adapter without BC support): RGBA8 for all three; the shader
 /// still rebuilds the normal's z from x, y so both layouts share one shader.
@@ -1038,14 +1104,15 @@ impl MaterialTable {
     }
 
     /// Albedo mip chain that keeps the alpha channel: the shared BC7 albedo encoder ignores alpha
-    /// (`MapKind::Albedo` weights alpha 0), which would destroy cut-out masks. Mip generation still uses
-    /// linear-light sRGB averaging; BC7 mode 6 encodes all four channels. Only cut-out materials take this path,
-    /// so opaque albedo encoding stays bit-identical.
-    fn encode_albedo_chain_alpha(&self, base: &[u8], size: u32, st: &mut crate::bcn::CacheStats, st_time: std::time::Instant) -> Vec<Vec<u8>> {
+    /// (`MapKind::Albedo` weights alpha 0), which would destroy cut-out masks. Mips preserve the base
+    /// level's alpha-test coverage (`build_mips_cutout`) so distant leaves do not thin out; BC7 mode 6
+    /// encodes all four channels. Both compressed and plain paths use the same coverage-preserved chain.
+    /// Only cut-out materials take this path, so opaque albedo encoding stays bit-identical.
+    fn encode_albedo_chain_alpha(&self, base: &[u8], size: u32, cutoff: f32, st: &mut crate::bcn::CacheStats, st_time: std::time::Instant) -> Vec<Vec<u8>> {
+        let mips = build_mips_cutout(base.to_vec(), size, MipKind::Srgb, cutoff);
         if !self.compressed {
-            return crate::bcn::mip_chain(base, size, crate::bcn::MapKind::Albedo);
+            return mips;
         }
-        let mips = crate::bcn::mip_chain(base, size, crate::bcn::MapKind::Albedo);
         let mut levels = Vec::with_capacity(mips.len());
         for (i, m) in mips.iter().enumerate() {
             let s = ((size >> i).max(1)) as usize;
@@ -1103,7 +1170,8 @@ impl MaterialTable {
         ] {
             let base = resample_square(data, size);
             let chain = if kind == crate::bcn::MapKind::Albedo && desc.alpha_cutoff.is_some() {
-                self.encode_albedo_chain_alpha(&base, size, &mut st, std::time::Instant::now())
+                let cutoff = desc.alpha_cutoff.unwrap_or(0.5);
+                self.encode_albedo_chain_alpha(&base, size, cutoff, &mut st, std::time::Instant::now())
             } else {
                 self.encode_chain(&base, size, kind, &mut st)
             };
@@ -1231,7 +1299,8 @@ impl MaterialTable {
                 None => solid(size, fallback),
             };
             let chain = if kind == crate::bcn::MapKind::Albedo && d.alpha_cutoff.is_some() {
-                self.encode_albedo_chain_alpha(&base, size, &mut st, std::time::Instant::now())
+                let cutoff = d.alpha_cutoff.unwrap_or(0.5);
+                self.encode_albedo_chain_alpha(&base, size, cutoff, &mut st, std::time::Instant::now())
             } else {
                 self.encode_chain(&base, size, kind, &mut st)
             };
@@ -1342,6 +1411,59 @@ mod tests {
         for lvl in &m {
             assert!(lvl.iter().all(|&v| (v as i32 - 200).abs() <= 1));
         }
+    }
+
+    #[test]
+    fn cutout_mips_preserve_alpha_coverage_where_naive_mips_drift_down() {
+        // Synthetic 64x64 leaf-alpha mask: fractal value-noise thresholded to ~42% coverage, with passing
+        // texels just above the 0.43 cutoff so box filtering pulls edges below the cutoff on naive mips.
+        fn hash2(x: i32, y: i32, c: u32) -> f32 {
+            let mut h = (x as u32).wrapping_mul(0x8da6_3343) ^ (y as u32).wrapping_mul(0x8516_3841) ^ c.wrapping_mul(0xcb1a_b31f) ^ 0x9e37_79b9;
+            h ^= h >> 15;
+            h = h.wrapping_mul(0x2c1b_3c6d);
+            h ^= h >> 12;
+            h = h.wrapping_mul(0x297a_2d39);
+            h ^= h >> 15;
+            (h & 0xffffff) as f32 / 16_777_216.0
+        }
+        fn value_noise(x: i32, y: i32, period: i32, c: u32) -> f32 {
+            let (fx, fy) = (x as f32 / 64.0 * period as f32, y as f32 / 64.0 * period as f32);
+            let (x0, y0) = (fx.floor() as i32, fy.floor() as i32);
+            let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+            let (sx, sy) = (tx * tx * (3.0 - 2.0 * tx), ty * ty * (3.0 - 2.0 * ty));
+            let at = |dx: i32, dy: i32| hash2((x0 + dx).rem_euclid(period), (y0 + dy).rem_euclid(period), c);
+            let a = at(0, 0) * (1.0 - sx) + at(1, 0) * sx;
+            let b = at(0, 1) * (1.0 - sx) + at(1, 1) * sx;
+            a * (1.0 - sy) + b * sy
+        }
+        let mut vals = Vec::with_capacity(64 * 64);
+        for y in 0..64i32 {
+            for x in 0..64i32 {
+                vals.push(0.55 * value_noise(x, y, 4, 1) + 0.30 * value_noise(x, y, 8, 2) + 0.15 * value_noise(x, y, 16, 3));
+            }
+        }
+        let mut sorted = vals.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let threshold = sorted[(vals.len() as f32 * 0.58) as usize];
+        let mut base = vec![0u8; 64 * 64 * 4];
+        for (i, &v) in vals.iter().enumerate() {
+            let passing = v >= threshold;
+            base[i * 4..i * 4 + 4].copy_from_slice(&[90, if passing { 160 } else { 60 }, 40, if passing { 120 } else { 0 }]);
+        }
+        let coverage = |mip: &[u8]| -> f32 { mip.chunks_exact(4).filter(|p| p[3] as f32 / 255.0 >= 0.43).count() as f32 / (mip.len() / 4) as f32 };
+        let cutout = build_mips_cutout(base.clone(), 64, MipKind::Srgb, 0.43);
+        let naive = build_mips(base, 64, MipKind::Srgb);
+        let target = coverage(&cutout[0]);
+        assert!((0.36..=0.45).contains(&target), "synthetic base coverage {target} should be ~42%");
+        let mut reported = Vec::new();
+        for level in 1..=4 {
+            let c = coverage(&cutout[level]);
+            let n = coverage(&naive[level]);
+            reported.push(format!("mip{level}: cutout {c:.3} / naive {n:.3}"));
+            assert!((c - target).abs() <= 0.05, "mip {level} coverage {c:.3} drifted from base {target:.3} (naive {n:.3})");
+        }
+        assert!(coverage(&naive[4]) < target - 0.10, "naive mips should drift down: naive mip4 {:.3} vs base {target:.3}", coverage(&naive[4]));
+        eprintln!("mip alpha coverage (target {target:.3}): {}", reported.join(", "));
     }
 
     #[test]

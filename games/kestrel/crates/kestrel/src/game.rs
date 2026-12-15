@@ -514,6 +514,7 @@ impl Game {
             lines: &[],
             ui: &self.ui,
             water: &self.water, // W4-W11
+            grass: None,
         }
     }
 

@@ -264,6 +264,7 @@ impl TestScene {
             lines: &[],
             ui: &self.ui,
             water: &[],
+            grass: None,
         }
     }
 

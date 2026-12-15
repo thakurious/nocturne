@@ -483,6 +483,7 @@ impl TerrainScene {
             lines: &[],
             ui: &self.ui,
             water: &self.water,
+            grass: None,
         }
     }
 

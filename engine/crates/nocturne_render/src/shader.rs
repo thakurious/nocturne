@@ -42,6 +42,7 @@ pub const FILES: &[(&str, &str)] = &[
     ("bloom.wgsl", include_str!("shaders/bloom.wgsl")),
     ("meter.wgsl", include_str!("shaders/meter.wgsl")),
     ("upscale.wgsl", include_str!("shaders/upscale.wgsl")),
+    ("grass.wgsl", include_str!("shaders/grass.wgsl")),
 ];
 
 /// An entry shader plus the defines it is compiled with. The unit test compiles every variant with naga (no GPU).
@@ -96,6 +97,7 @@ pub const VARIANTS: &[Variant] = &[
     Variant { entry: "sky_luts.wgsl", defines: KERNEL_AERIAL },
     Variant { entry: "clouds.wgsl", defines: KERNEL_CLOUDS_COMPUTE },
     Variant { entry: "clouds.wgsl", defines: KERNEL_CLOUDS_COMPOSITE },
+    Variant { entry: "grass.wgsl", defines: NO_DEFINES },
 ];
 
 /// Expanded WGSL with a map from output line (0-based) to (file, 1-based line).

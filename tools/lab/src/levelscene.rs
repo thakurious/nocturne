@@ -421,6 +421,7 @@ impl LevelScene {
             lines: &[],
             ui: &self.ui,
             water: &[],
+            grass: None,
         }
     }
 
