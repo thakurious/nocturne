@@ -17,16 +17,47 @@ import re
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DOC_FILES = ["AGENTS.md", "docs/ENGINE_GUIDE.md"] + sorted(glob.glob(os.path.join(ROOT, "crates", "*", "README.md")))
-DOC_FILES = [os.path.relpath(p, ROOT) if os.path.isabs(p) else p for p in DOC_FILES]
 
-CRATES = sorted(os.path.basename(os.path.dirname(p)) for p in glob.glob(os.path.join(ROOT, "crates", "*", "Cargo.toml")))
+
+def discover_crates():
+    """Return {crate_name: rel_dir} for every workspace member crate."""
+    patterns = [
+        os.path.join(ROOT, "engine", "crates", "*", "Cargo.toml"),
+        os.path.join(ROOT, "engine", "samples", "Cargo.toml"),
+        os.path.join(ROOT, "games", "*", "crates", "*", "Cargo.toml"),
+        os.path.join(ROOT, "tools", "lab", "Cargo.toml"),
+        os.path.join(ROOT, "tools", "cli", "Cargo.toml"),
+    ]
+    found = {}
+    name_re = re.compile(r'^\s*name\s*=\s*"([^"]+)"', re.M)
+    for pat in patterns:
+        for toml_path in sorted(glob.glob(pat)):
+            try:
+                txt = open(toml_path, "r", encoding="utf-8", errors="replace").read()
+            except OSError:
+                continue
+            m = name_re.search(txt)
+            if m:
+                rel_dir = os.path.relpath(os.path.dirname(toml_path), ROOT)
+                found[m.group(1)] = rel_dir
+    return found
+
+
+CRATE_DIRS = discover_crates()
+CRATES = sorted(CRATE_DIRS.keys())
+DIR_TO_CRATE = {d: c for c, d in CRATE_DIRS.items()}
+
+DOC_FILES = ["AGENTS.md", "docs/ENGINE_GUIDE.md"] + sorted(
+    os.path.join(d, "README.md")
+    for d in CRATE_DIRS.values()
+    if os.path.exists(os.path.join(ROOT, d, "README.md"))
+)
 
 ITEM_RE = re.compile(r"\bpub\s+(?:fn|struct|enum|trait|const|type)\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 
 
 def crate_sources(crate):
-    src = os.path.join(ROOT, "crates", crate, "src")
+    src = os.path.join(ROOT, CRATE_DIRS[crate], "src")
     files = []
     for dirpath, _dirnames, filenames in os.walk(src):
         for fn in sorted(filenames):
@@ -74,9 +105,8 @@ def clean_table_name(span):
 
 def check_tables(rel, lines, failures, cache, counts):
     readme_crate = None
-    parts = rel.split(os.sep)
-    if len(parts) == 3 and parts[0] == "crates" and parts[2] == "README.md":
-        readme_crate = parts[1]
+    if os.path.basename(rel) == "README.md":
+        readme_crate = DIR_TO_CRATE.get(os.path.dirname(rel))
 
     headings = []
     in_fence = False
@@ -126,7 +156,7 @@ def check_tables(rel, lines, failures, cache, counts):
                             if not name or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
                                 failures.append(f"{rel}:{row + 1}: cannot parse item name `{span}`")
                             elif name not in items:
-                                failures.append(f"{rel}:{row + 1}: `{span}` -> no pub fn/struct/enum/trait/const/type `{name}` in crates/{crate}/src/")
+                                failures.append(f"{rel}:{row + 1}: `{span}` -> no pub fn/struct/enum/trait/const/type `{name}` in {CRATE_DIRS[crate]}/src/")
                         row += 1
                     i = row
                     continue
@@ -141,7 +171,7 @@ def check_tables(rel, lines, failures, cache, counts):
 def check_paths(rel, lines, failures, counts):
     for lineno, line in enumerate(lines, 1):
         for span in re.findall(r"`([^`\n]+)`", line):
-            if not span.startswith(("crates/", "docs/", "assets/")):
+            if not span.startswith(("crates/", "engine/", "games/", "tools/", "docs/", "assets/")):
                 continue
             counts["paths"] += 1
             target = os.path.join(ROOT, span)

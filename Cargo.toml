@@ -1,23 +1,23 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/nocturne_core",
-    "crates/nocturne_physics",
-    "crates/nocturne_audio",
-    "crates/nocturne_procgen",
-    "crates/nocturne_ai",
-    "crates/nocturne_render",
-    "crates/kestrel",
-    "crates/nocturne_lab",
-    "crates/nocturne_asset",
-    "crates/kestrel_proto",
-    "crates/kestrel_enemies",
-    "crates/kestrel_sim",
-    "crates/kestrel_present",
-    "crates/kestrel_sound",
-    "crates/nocturne_fluid",
-    "crates/nocturne_samples",
-    "crates/nocturne_trace",
+    "engine/crates/nocturne_core",
+    "engine/crates/nocturne_physics",
+    "engine/crates/nocturne_audio",
+    "engine/crates/nocturne_procgen",
+    "engine/crates/nocturne_ai",
+    "engine/crates/nocturne_render",
+    "games/kestrel/crates/kestrel",
+    "tools/lab",
+    "engine/crates/nocturne_asset",
+    "games/kestrel/crates/kestrel_proto",
+    "games/kestrel/crates/kestrel_enemies",
+    "games/kestrel/crates/kestrel_sim",
+    "games/kestrel/crates/kestrel_present",
+    "games/kestrel/crates/kestrel_sound",
+    "engine/crates/nocturne_fluid",
+    "engine/samples",
+    "engine/crates/nocturne_trace",
 ]
 
 [workspace.package]
@@ -39,20 +39,20 @@ winit = "0.30"
 cpal = "0.18"
 pollster = "1"
 png = "0.18"
-nocturne_core = { path = "crates/nocturne_core" }
-nocturne_physics = { path = "crates/nocturne_physics" }
-nocturne_audio = { path = "crates/nocturne_audio" }
-nocturne_procgen = { path = "crates/nocturne_procgen" }
-nocturne_ai = { path = "crates/nocturne_ai" }
-nocturne_render = { path = "crates/nocturne_render" }
-nocturne_asset = { path = "crates/nocturne_asset" }
-kestrel_proto = { path = "crates/kestrel_proto" }
-kestrel_enemies = { path = "crates/kestrel_enemies" }
-kestrel_sim = { path = "crates/kestrel_sim" }
-kestrel_present = { path = "crates/kestrel_present" }
-kestrel_sound = { path = "crates/kestrel_sound" }
-nocturne_fluid = { path = "crates/nocturne_fluid" }
-nocturne_trace = { path = "crates/nocturne_trace" }
+nocturne_core = { path = "engine/crates/nocturne_core" }
+nocturne_physics = { path = "engine/crates/nocturne_physics" }
+nocturne_audio = { path = "engine/crates/nocturne_audio" }
+nocturne_procgen = { path = "engine/crates/nocturne_procgen" }
+nocturne_ai = { path = "engine/crates/nocturne_ai" }
+nocturne_render = { path = "engine/crates/nocturne_render" }
+nocturne_asset = { path = "engine/crates/nocturne_asset" }
+kestrel_proto = { path = "games/kestrel/crates/kestrel_proto" }
+kestrel_enemies = { path = "games/kestrel/crates/kestrel_enemies" }
+kestrel_sim = { path = "games/kestrel/crates/kestrel_sim" }
+kestrel_present = { path = "games/kestrel/crates/kestrel_present" }
+kestrel_sound = { path = "games/kestrel/crates/kestrel_sound" }
+nocturne_fluid = { path = "engine/crates/nocturne_fluid" }
+nocturne_trace = { path = "engine/crates/nocturne_trace" }
 
 # One profile for everything: always build/test/run with --release.
 [profile.release]

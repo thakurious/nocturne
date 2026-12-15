@@ -3,7 +3,7 @@
 Nocturne is a from-scratch Rust game engine; Kestrel Range is the first game built on it. The engine crates are
 `nocturne_*` and the game crates are `kestrel*`. Start with `docs/ENGINE_GUIDE.md` for how to build a game and
 `docs/ARCHITECTURE.md` for the engine contract. Each crate has a `README.md` with its modules, entry points, test
-commands and limits. Runnable proofs live in `crates/nocturne_samples/` (`examples/` and `tests/samples.rs`), and
+commands and limits. Runnable proofs live in `engine/samples/` (`examples/` and `tests/samples.rs`), and
 `tools/check_docs.py` checks this documentation against the source. Water, fluid and the rifle's newer moving-part
 animation are in progress (`docs/WAVE4.md`) and are not documented as stable yet.
 
@@ -71,11 +71,11 @@ All commands are run from the workspace root `R`. Prefix with `nice -n 10`; add 
 
 | Task | Document section | Sample to copy from |
 |---|---|---|
-| Draw something | `docs/ENGINE_GUIDE.md`, nocturne_render chapter; `crates/nocturne_render/README.md` | `render_scene` (`crates/nocturne_samples/examples/render_scene.rs`) |
-| Add a rigid body | `docs/ENGINE_GUIDE.md`, nocturne_physics chapter; `crates/nocturne_physics/README.md` | `physics_drop` (`crates/nocturne_samples/examples/physics_drop.rs`) |
-| Play a sound | `docs/ENGINE_GUIDE.md`, nocturne_audio chapter; `crates/nocturne_audio/README.md` | `audio_offline` (`crates/nocturne_samples/examples/audio_offline.rs`) |
-| Add an enemy behaviour | `docs/ENGINE_GUIDE.md`, nocturne_ai chapter; `crates/nocturne_ai/README.md` and `crates/kestrel_enemies/README.md` | `nav_path` (`crates/nocturne_samples/examples/nav_path.rs`) |
-| Import a model | `docs/ENGINE_GUIDE.md`, nocturne_asset chapter; `crates/nocturne_asset/README.md` | `load_model` (`crates/nocturne_samples/examples/load_model.rs`) |
-| Generate a level | `docs/ENGINE_GUIDE.md`, nocturne_procgen chapter; `crates/nocturne_procgen/README.md` | `gen_level` (`crates/nocturne_samples/examples/gen_level.rs`) |
-| Add a weapon to the game | `docs/ENGINE_GUIDE.md`, "How Kestrel puts them together"; `crates/kestrel/README.md` | `mini_game` (`crates/nocturne_samples/examples/mini_game.rs`) |
-| Understand the whole game loop | `docs/WAVE3.md` section 3; `kestrel_proto` and `kestrel_sim` READMEs | `mini_game` (`crates/nocturne_samples/examples/mini_game.rs`) |
+| Draw something | `docs/ENGINE_GUIDE.md`, nocturne_render chapter; `engine/crates/nocturne_render/README.md` | `render_scene` (`engine/samples/examples/render_scene.rs`) |
+| Add a rigid body | `docs/ENGINE_GUIDE.md`, nocturne_physics chapter; `engine/crates/nocturne_physics/README.md` | `physics_drop` (`engine/samples/examples/physics_drop.rs`) |
+| Play a sound | `docs/ENGINE_GUIDE.md`, nocturne_audio chapter; `engine/crates/nocturne_audio/README.md` | `audio_offline` (`engine/samples/examples/audio_offline.rs`) |
+| Add an enemy behaviour | `docs/ENGINE_GUIDE.md`, nocturne_ai chapter; `engine/crates/nocturne_ai/README.md` and `games/kestrel/crates/kestrel_enemies/README.md` | `nav_path` (`engine/samples/examples/nav_path.rs`) |
+| Import a model | `docs/ENGINE_GUIDE.md`, nocturne_asset chapter; `engine/crates/nocturne_asset/README.md` | `load_model` (`engine/samples/examples/load_model.rs`) |
+| Generate a level | `docs/ENGINE_GUIDE.md`, nocturne_procgen chapter; `engine/crates/nocturne_procgen/README.md` | `gen_level` (`engine/samples/examples/gen_level.rs`) |
+| Add a weapon to the game | `docs/ENGINE_GUIDE.md`, "How Kestrel puts them together"; `games/kestrel/crates/kestrel/README.md` | `mini_game` (`engine/samples/examples/mini_game.rs`) |
+| Understand the whole game loop | `docs/WAVE3.md` section 3; `kestrel_proto` and `kestrel_sim` READMEs | `mini_game` (`engine/samples/examples/mini_game.rs`) |

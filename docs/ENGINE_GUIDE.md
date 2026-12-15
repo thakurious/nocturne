@@ -2,7 +2,7 @@
 
 Workspace root: `R = /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
 Nocturne is the `nocturne_*` engine crates; Kestrel Range (`kestrel*`) is the first game built on it. Every API name below
-exists in the source; every executable example is copied from `crates/nocturne_samples/`, where it compiles and runs.
+exists in the source; every executable example is copied from `engine/samples/`, where it compiles and runs.
 Run every cargo command from `R`, always with `--release` and `nice -n 10`; wrap GPU commands in the GPU lock
 (see `AGENTS.md`). Engine-wide conventions are right-handed, +Y up, -Z forward, metres, seconds, kilograms, radians,
 column vectors (`glam`), fixed 60 Hz simulation, deterministic `nocturne_core::Rng`. Water, fluid and the rifle's newer
@@ -50,7 +50,7 @@ It defines the types those crates exchange and the units/axes every other crate 
     let params = NavParams { cell_size: 0.5, ..NavParams::default() };
     let nav = NavGrid::build(&hf, &[wall], &params);
 ```
-Source: crates/nocturne_samples/src/nav_path.rs
+Source: engine/samples/src/nav_path.rs
 
 ### Units and conventions
 
@@ -67,19 +67,19 @@ Source: crates/nocturne_samples/src/nav_path.rs
 ### Costs
 
 - `FixedStep` holds time in integer nanoseconds: 60 Hz step, 100 ms delta clamp, at most 6 catch-up ticks per frame
-  (`crates/nocturne_core/src/time.rs`).
-- Profiler history is 240 frames × at most 64 named scopes per thread (`crates/nocturne_core/src/profiler.rs`).
+  (`engine/crates/nocturne_core/src/time.rs`).
+- Profiler history is 240 frames × at most 64 named scopes per thread (`engine/crates/nocturne_core/src/profiler.rs`).
 - Tests: 14 passed in about 0.1 s (`nice -n 10 cargo test --release -p nocturne_core`).
 
 ### Mistakes that fail silently
 
 - Building `MeshData` by hand without filling all attribute arrays: the renderer expects equal-length arrays; call
-  `MeshData::fill_missing()` or `is_consistent()` (`crates/nocturne_core/src/mesh.rs`).
+  `MeshData::fill_missing()` or `is_consistent()` (`engine/crates/nocturne_core/src/mesh.rs`).
 - Using the wrong `TextureKind`: albedo uploaded as `Linear` looks too dark, data maps uploaded as `Srgb` are decoded
-  wrongly (`crates/nocturne_core/src/mesh.rs`).
-- Forgetting that heightfield rows are indexed `[iz * nx + ix]` produces transposed terrain (`crates/nocturne_core/src/geom.rs`).
+  wrongly (`engine/crates/nocturne_core/src/mesh.rs`).
+- Forgetting that heightfield rows are indexed `[iz * nx + ix]` produces transposed terrain (`engine/crates/nocturne_core/src/geom.rs`).
 - Reading wall-clock time or iterating a `HashMap` in deterministic code breaks same-seed reproducibility
-  (`crates/nocturne_core/src/rng.rs`, `docs/ARCHITECTURE.md` section 3).
+  (`engine/crates/nocturne_core/src/rng.rs`, `docs/ARCHITECTURE.md` section 3).
 
 ---
 
@@ -142,7 +142,7 @@ pass is in progress, `docs/WAVE4.md`).
     let orm = TextureData::solid(16, 16, TextureKind::Linear, [255, 170, 20, 128]);
     let material_id = renderer.create_material(&MaterialDesc::standard(&albedo, &normal, &orm));
 ```
-Source: crates/nocturne_samples/src/render_scene.rs
+Source: engine/samples/src/render_scene.rs
 
 ```rust
     let camera = Camera::look_at(Vec3::new(0.0, 2.1, 5.2), Vec3::new(0.0, 0.55, 0.0), 55f32.to_radians());
@@ -172,13 +172,13 @@ Source: crates/nocturne_samples/src/render_scene.rs
         last_stats = stats;
     }
 ```
-Source: crates/nocturne_samples/src/render_scene.rs
+Source: engine/samples/src/render_scene.rs
 
 ### Units and conventions
 
 - Reverse-Z infinite projection: near = 0.05 m, depth 1 = near, depth 0 = infinity/sky, `Depth32Float`, compare
   `Greater`. Scene colour is linear HDR `Rgba16Float`; only the post pass writes the display format and applies sRGB.
-- Light units (docs/WAVE3.md section 3, crates/nocturne_render/README.md section 1): illuminance in kilolux, luminance in
+- Light units (docs/WAVE3.md section 3, engine/crates/nocturne_render/README.md section 1): illuminance in kilolux, luminance in
   kilonits, `Light::intensity` in kilocandela, `EntityView::emissive` in kilonits. `Environment::at_time(hours)` gives
   the analytic day cycle; override fields after building it. Exposure scale is `2^exposure_bias`.
 - Material texture rules: albedo sRGB, normal linear +Y with mips renormalised, ORM linear with r=AO, g=roughness,
@@ -190,32 +190,32 @@ Source: crates/nocturne_samples/src/render_scene.rs
 
 ### Costs
 
-- culling 20,000 instances (16 meshes): about 1 ms cull+sort+upload on this machine (`crates/nocturne_render/README.md`
+- culling 20,000 instances (16 meshes): about 1 ms cull+sort+upload on this machine (`engine/crates/nocturne_render/README.md`
   section 8; GPU test `cull_sort_upload_20k_instances_cpu_time`).
 - Texture compression: 31 materials at 1024 px cold encode 6.7 s on 3 threads, warm cache 0.11 s; VRAM 167.8 MB
   compressed vs 671 MB plain at 1024, 41.9 MB at 512 (`docs/guide-notes/wave2-perf-materials.md` sections 0 and 3).
 - Particles/decals: ~1 ns per soft-layer pixel; one explosion at 8 m 0.3 to 0.8 ms, firefight ~0.2 ms; stress of 40
   simultaneous explosions 1.6 to 2.5 ms, over the 0.7 ms transparent budget
-  (`crates/nocturne_render/README.md` last section, `docs/guide-notes/wave3-effects-hud.md`).
+  (`engine/crates/nocturne_render/README.md` last section, `docs/guide-notes/wave3-effects-hud.md`).
 - Measured by `render_scene` (640x400 High, headless): 4 instances, 9 draw calls, 6000 triangles, 0.555 ms CPU,
-  3.706 ms GPU on the Intel integrated adapter (`crates/nocturne_samples/src/render_scene.rs` output).
+  3.706 ms GPU on the Intel integrated adapter (`engine/samples/src/render_scene.rs` output).
 - `nocturne_render` tests: 86 unit + 5 GPU integration tests pass, 1 ignored, about 5.5 s under the GPU lock (measured).
 
 ### Mistakes that fail silently
 
 - Running two GPU programs at once: Mesa can SIGSEGV or corrupt timings; always use the GPU lock
-  (`crates/nocturne_render/README.md` section 10, `docs/WAVE4.md` section 2).
+  (`engine/crates/nocturne_render/README.md` section 10, `docs/WAVE4.md` section 2).
 - Wrong winding/tangent conventions: faces are culled or normal maps shade inverted; keep CCW and
-  `bitangent = cross(normal, tangent.xyz) * tangent.w` (`crates/nocturne_render/README.md` section 1).
+  `bitangent = cross(normal, tangent.xyz) * tangent.w` (`engine/crates/nocturne_render/README.md` section 1).
 - Albedo must be `TextureKind::Srgb` while normal/ORM must be `Linear`; mixing them silently changes brightness/normals
-  (`crates/nocturne_core/src/mesh.rs`, `crates/nocturne_render/README.md` section 1).
+  (`engine/crates/nocturne_core/src/mesh.rs`, `engine/crates/nocturne_render/README.md` section 1).
 - Not calling `Renderer::reset_history()` after a camera cut leaves TAA/velocity ghosts
-  (`crates/nocturne_render/README.md`, `docs/guide-notes/wave3-shell.md`).
+  (`engine/crates/nocturne_render/README.md`, `docs/guide-notes/wave3-shell.md`).
 - Forgetting `Renderer::set_ui_font_atlas` leaves HUD text as blank glyphs; source docs say it must be called once at
-  startup (`docs/WAVE3.md` section 8, `crates/kestrel_present/src/lib.rs`).
-- GPU timings are 2 to 4 frames latent unless `set_sync_timings(true)` (`crates/nocturne_render/README.md` section 10).
+  startup (`docs/WAVE3.md` section 8, `games/kestrel/crates/kestrel_present/src/lib.rs`).
+- GPU timings are 2 to 4 frames latent unless `set_sync_timings(true)` (`engine/crates/nocturne_render/README.md` section 10).
 - `Renderer::new` panics on shader compile failure and wgpu validation errors panic via the uncaptured-error handler
-  unless `NOCTURNE_WGPU_LENIENT=1` (`crates/nocturne_render/README.md` section 1).
+  unless `NOCTURNE_WGPU_LENIENT=1` (`engine/crates/nocturne_render/README.md` section 1).
 
 ---
 
@@ -293,7 +293,7 @@ pub fn run() -> Result<PhysicsDropResult, String> {
     Ok(PhysicsDropResult { heights, ticks, bodies: stats.bodies as u32, awake: stats.awake as u32 })
 }
 ```
-Source: crates/nocturne_samples/src/physics_drop.rs
+Source: engine/samples/src/physics_drop.rs
 
 ### Units and conventions
 
@@ -306,7 +306,7 @@ Source: crates/nocturne_samples/src/physics_drop.rs
   zero velocity (moved via `body_mut`); `can_sleep` controls island sleeping.
 - Friction/restitution come from `SurfaceKind::physical()` unless overridden; default collision layer is
   `LAYER_DEFAULT` (bit 0), mask `u32::MAX`. `ContactEventConfig` thresholds notable collisions (defaults
-  `min_begin_speed` 0.4, `min_impact_speed` 1.5, `cooldown_s` 0.12, `max_queued` 512) in `crates/nocturne_physics/src/world.rs`.
+  `min_begin_speed` 0.4, `min_impact_speed` 1.5, `cooldown_s` 0.12, `max_queued` 512) in `engine/crates/nocturne_physics/src/world.rs`.
 - Bodies store `prev_pos`/`prev_rot` for render interpolation. `QueryFilter::{all, statics_only, bodies_only, excluding}`.
 
 ### Costs
@@ -320,17 +320,17 @@ Source: crates/nocturne_samples/src/physics_drop.rs
 ### Mistakes that fail silently
 
 - Mutating a body through `body_mut` does not wake it; call `wake(h)` or use `apply_impulse` (documented in
-  `docs/ARCHITECTURE.md` section 5.1 and `crates/nocturne_physics/src/world.rs`).
+  `docs/ARCHITECTURE.md` section 5.1 and `engine/crates/nocturne_physics/src/world.rs`).
 - Treating `half_height` as the full height of a capsule gives a capsule almost twice as tall
-  (`crates/nocturne_physics/src/shape.rs`).
+  (`engine/crates/nocturne_physics/src/shape.rs`).
 - Expecting determinism across a different body creation/removal order: only same-machine, same-binary, same-order
-  runs are bit-identical (`crates/nocturne_physics/src/world.rs` header, `docs/guide-notes/physics.md`).
+  runs are bit-identical (`engine/crates/nocturne_physics/src/world.rs` header, `docs/guide-notes/physics.md`).
 - Relying on bodies to push the kinematic character: `CharacterController` pushes bodies, bodies only block it
-  (`crates/nocturne_physics/src/character.rs` header).
+  (`engine/crates/nocturne_physics/src/character.rs` header).
 - Skipping `ccd: true` on fast small bodies lets them tunnel through static walls/terrain; the default is `false`
-  (`crates/nocturne_physics/src/body.rs`).
+  (`engine/crates/nocturne_physics/src/body.rs`).
 - Using stale `BodyHandle`s after removal: generational handles return `None`, so handle that instead of unwrapping
-  (`crates/nocturne_physics/src/world.rs` `body`).
+  (`engine/crates/nocturne_physics/src/world.rs` `body`).
 
 ---
 
@@ -394,7 +394,7 @@ pub fn run(path: &str) -> Result<AudioOfflineResult, String> {
         return Err(format!("{} non-finite samples in output", r.nan_count));
     }
 ```
-Source: crates/nocturne_samples/src/audio_offline.rs
+Source: engine/samples/src/audio_offline.rs
 
 ### Units and conventions
 
@@ -413,21 +413,21 @@ Source: crates/nocturne_samples/src/audio_offline.rs
   0.377 s on 3 threads, 225 buffers, 226.4 s of audio, 43.5 MB.
 - `audio_offline` sample: renders 96,000 stereo frames (2.0 s at 48 kHz) to a 384,044-byte WAV; measured peak 0.2828,
   RMS 0.1999, clipped 0.
-- Default voice cap 48 (`AudioConfig::max_real_voices`, `crates/nocturne_audio/src/mixer.rs`); `kestrel_sound` tests take
+- Default voice cap 48 (`AudioConfig::max_real_voices`, `engine/crates/nocturne_audio/src/mixer.rs`); `kestrel_sound` tests take
   about 8.9 s because each scenario builds the bank; `nocturne_audio` tests: 32 passed, 1 ignored, about 6.7 s.
 
 ### Mistakes that fail silently
 
 - A mono buffer panned to the centre loses 3 dB per channel (equal-power pan: 0.8 amplitude × 0.5 gain / sqrt(2) =
-  0.2828 peak in the sample), not 0.4; account for it when setting expected levels (`crates/nocturne_samples/src/audio_offline.rs`).
+  0.2828 peak in the sample), not 0.4; account for it when setting expected levels (`engine/samples/src/audio_offline.rs`).
 - Forgetting `set_listener` leaves spatial voices evaluated relative to the origin, so distance/panning are wrong
-  (`crates/nocturne_audio/src/engine.rs`, `crates/nocturne_audio/src/voice.rs`).
+  (`engine/crates/nocturne_audio/src/engine.rs`, `engine/crates/nocturne_audio/src/voice.rs`).
 - Music is silent until `set_enabled(true)` (engine doc comment; `docs/WAVE3.md` section 8).
 - Trying to "fix" propagation delay in whole mixer blocks made distant blasts arrive ~80 ms early; the engine keeps
   fractional delay for the voice (`docs/guide-notes/wave3-sound.md`, "What no guide covered").
 - Using a real device in agent tasks breaks the machine-courtesy rule; use `AudioEngine::offline` (`docs/WAVE4.md`
   section 2).
-- 16-bit `write_wav` clamps samples to [-1, 1]; use `write_wav_f32` if you need unclamped floats (`crates/nocturne_audio/src/wav.rs`).
+- 16-bit `write_wav` clamps samples to [-1, 1]; use `write_wav_f32` if you need unclamped floats (`engine/crates/nocturne_audio/src/wav.rs`).
 
 ---
 
@@ -486,15 +486,15 @@ pub fn run() -> Result<GenLevelResult, String> {
     Ok(GenLevelResult { first, second, identical })
 }
 ```
-Source: crates/nocturne_samples/src/gen_level.rs
+Source: engine/samples/src/gen_level.rs
 
 ### Units and conventions
 
-- Metres, +Y up, -Z north (level site plan in `crates/nocturne_procgen/src/level/mod.rs`). Default level: 513x513
+- Metres, +Y up, -Z north (level site plan in `engine/crates/nocturne_procgen/src/level/mod.rs`). Default level: 513x513
   heightfield samples at 1 m cells (512 m square, origin centred), floor base height `FLOOR_HEIGHT` 6.0.
 - All randomness is seeded (`Rng`, `seed: u64`); `generate_level(fast)` with the same seed gives identical counts and
   `level_hash` (measured in the sample). Material textures: albedo sRGB, normal linear +Y up, ORM linear; row 0 is the
-  top and +V points DOWN the image, also the direction weathering runs (`crates/nocturne_procgen/src/texgen/mod.rs`).
+  top and +V points DOWN the image, also the direction weathering runs (`engine/crates/nocturne_procgen/src/texgen/mod.rs`).
 - `LevelDesc` fields index into `meshes`/`materials`; `prop_defs` has one entry per `PropKind` (12); LOD meshes are
   named `<name>#lod1`, `<name>#lod2`; `PartLibrary` assemblies are named "drone", "walker", "turret", "vm_*",
   "grenade", "plasma_bolt". `LevelDesc::mesh_index`, `material_index`, `prop_def` do name lookups.
@@ -511,13 +511,13 @@ Source: crates/nocturne_samples/src/gen_level.rs
 ### Mistakes that fail silently
 
 - Setting UVs with +V pointing up on vertical surfaces makes weathering/rust streaks run upward; +V is down
-  (`crates/nocturne_procgen/src/texgen/mod.rs` header).
+  (`engine/crates/nocturne_procgen/src/texgen/mod.rs` header).
 - `triplanar: true` projects in world space and slides on moving objects; use UV-mapped materials for dynamic props
-  (`crates/nocturne_render/README.md` section 10).
+  (`engine/crates/nocturne_render/README.md` section 10).
 - Passing a `LevelGenParams::fast()` level to a high-quality capture still costs seconds and uses smaller textures;
-  use full parameters for final content (`crates/nocturne_procgen/src/types.rs`).
+  use full parameters for final content (`engine/crates/nocturne_procgen/src/types.rs`).
 - Treating `PropDef::shape` as render-mesh bounds: shapes must match the mesh within tolerance (checked by
-  `crates/nocturne_procgen/tests/level.rs`).
+  `engine/crates/nocturne_procgen/tests/level.rs`).
 - Forgetting `PropKind::ALL`/`prop_defs` correspondence breaks prop spawning by `u16` index in the sim.
 
 ---
@@ -583,7 +583,7 @@ pub fn run() -> Result<NavPathResult, String> {
     let length_m = path_length_xz(&path);
     let straight_m = (goal - start).length();
 ```
-Source: crates/nocturne_samples/src/nav_path.rs
+Source: engine/samples/src/nav_path.rs
 
 ### Units and conventions
 
@@ -612,11 +612,11 @@ Source: crates/nocturne_samples/src/nav_path.rs
 - An unreachable goal without component labelling floods the 1M-cell grid for 40 to 100 ms; this was measured and
   fixed with components/`PathQueue` (`docs/guide-notes/wave3-simulation.md` line ~199, `docs/guide-notes/ai.md`).
 - Blocking/unblocking obstacles via `stamp_obstacle` without refreshing components can leave `MaybeSplit`/`Stale`
-  labels; trust only the documented guarantees (`crates/nocturne_ai/src/nav/mod.rs`, `docs/guide-notes/ai.md`).
+  labels; trust only the documented guarantees (`engine/crates/nocturne_ai/src/nav/mod.rs`, `docs/guide-notes/ai.md`).
 - Using `nocturne_ai::bt` with a context that borrows per-tick state fails because leaf closures require `'static`;
-  `kestrel_enemies` chose explicit state machines for this reason (`crates/kestrel_enemies/src/lib.rs` header).
+  `kestrel_enemies` chose explicit state machines for this reason (`games/kestrel/crates/kestrel_enemies/src/lib.rs` header).
 - Assuming `find_path` fails hard when start/goal are blocked: it snaps within `snap_radius`; check `nearest_walkable`
-  or `is_walkable` explicitly (`crates/nocturne_ai/src/nav/mod.rs`).
+  or `is_walkable` explicitly (`engine/crates/nocturne_ai/src/nav/mod.rs`).
 - `PathFollower` outputs a target/status and never moves the agent; steering/motion is the caller's job
   (`docs/guide-notes/ai.md`).
 
@@ -680,13 +680,13 @@ pub fn run() -> Result<LoadModelResult, String> {
         })
         .collect();
 ```
-Source: crates/nocturne_samples/src/load_model.rs
+Source: engine/samples/src/load_model.rs
 
 ### Units and conventions
 
 - glTF and the engine are both right-handed, +Y up, counter-clockwise front faces, so positions/winding/node transforms
   are copied unchanged. UVs have top-left origin in both; tangents follow
-  `bitangent = cross(normal, tangent.xyz) * tangent.w` (glTF style, image-UP) (`crates/nocturne_asset/src/glb.rs` header).
+  `bitangent = cross(normal, tangent.xyz) * tangent.w` (glTF style, image-UP) (`engine/crates/nocturne_asset/src/glb.rs` header).
 - Texture conversion: albedo sRGB RGBA8; normal linear +Y; ORM = occlusion in r, roughness g, metallic b, height a
   (flat 0.5 when the source has no height map). glTF metallic-roughness channel order is translated by the importer.
 - Measured model conventions (docs/WAVE3.md section 8): `vx9.glb` faces +X (~1.17 m along barrel axis),
@@ -701,20 +701,20 @@ Source: crates/nocturne_samples/src/load_model.rs
   (loading/validating glb files on this machine).
 - `load_model` sample measured on `assets/weapons/mk4_pistol/mk4_pistol.glb`: 13 parts, 11 materials, 8568 triangles,
   bounds size 0.035 x 0.156 x 0.383 m, 1 warning (`nice -n 10 cargo run --release -p nocturne_samples --example load_model`).
-- `vx9.glb` holds 40,790 triangles; 5 degenerate are dropped -> 40,785 (`crates/nocturne_asset/tests/weapons.rs`).
+- `vx9.glb` holds 40,790 triangles; 5 degenerate are dropped -> 40,785 (`engine/crates/nocturne_asset/tests/weapons.rs`).
 - The bundled weapon files load synchronously; there is no background loader (guide notes `docs/guide-notes/wave3-asset-import.md`).
 
 ### Mistakes that fail silently
 
 - Expecting embedded albedo in the bundled weapon GLBs: `mk4_pistol.glb` has no albedo textures at all (all
   `albedo: false` in the sample output); textures are attached separately with `attach_png_set`/`attach_texture_set`
-  (`crates/nocturne_asset/src/ops.rs`, `docs/WAVE3.md` section 8).
+  (`engine/crates/nocturne_asset/src/ops.rs`, `docs/WAVE3.md` section 8).
 - JPEG images are skipped per texture with the material field left `None`; check `albedo/normal/orm.is_some()` and
-  `model.warnings` rather than assuming textures exist (`crates/nocturne_asset/src/glb.rs`).
-- Ignoring `model.warnings` hides dropped degenerate triangles and out-of-range UVs (`crates/nocturne_asset/src/glb.rs`).
+  `model.warnings` rather than assuming textures exist (`engine/crates/nocturne_asset/src/glb.rs`).
+- Ignoring `model.warnings` hides dropped degenerate triangles and out-of-range UVs (`engine/crates/nocturne_asset/src/glb.rs`).
 - Assuming `doubleSided` is honoured: it is not imported (`docs/WAVE3.md` section 8).
 - Treating `translucent` as complete glass: the renderer has no transmission pass; callers decide how to draw lenses
-  (`crates/nocturne_asset/src/glb.rs` `ImportedMaterial`).
+  (`engine/crates/nocturne_asset/src/glb.rs` `ImportedMaterial`).
 - Loading a relative path without resolving textures relative to the file's directory makes URI images fail
   (`load_glb_file` uses the file's parent; `load_glb` has no base directory).
 
@@ -726,12 +726,12 @@ Source: crates/nocturne_samples/src/load_model.rs
 
 The Kestrel Range game composes every engine crate through one fixed-step, one-way data flow (docs/WAVE3.md section 3):
 
-1. **Input**: the shell (`crates/kestrel/src/input.rs`, `crates/kestrel/src/game.rs`) accumulates keyboard/mouse state
+1. **Input**: the shell (`games/kestrel/crates/kestrel/src/input.rs`, `games/kestrel/crates/kestrel/src/game.rs`) accumulates keyboard/mouse state
    into `PlayerInput` (held/pressed edge buttons, look delta, move axis) and `SandboxCmd` list.
 2. **Simulation tick**: `nocturne_core::FixedStep` issues 60 Hz ticks. Each tick calls
    `kestrel_sim::World::tick(&PlayerInput, &[SandboxCmd], &mut Vec<GameEvent>)`. Inside the tick, `kestrel_sim` owns
    the physics world, player, weapons, props and a `nocturne_ai::nav::NavGrid`, and ticks `kestrel_enemies::EnemySystem`
-   through the `EnemyHost` trait (`crates/kestrel_proto/src/lib.rs`, implemented in `crates/kestrel_sim/src/host.rs`).
+   through the `EnemyHost` trait (`games/kestrel/crates/kestrel_proto/src/lib.rs`, implemented in `games/kestrel/crates/kestrel_sim/src/host.rs`).
 3. **Snapshot**: `World::snapshot(&mut Snapshot)` produces the full drawable/audible state (`PlayerView`,
    `EntityView` list with current and previous poses, `LightView`, `BeamView`, `HudView`, `SimStats`, wind, time).
    Events carry everything needed to present them; presentation and sound never query the sim.
@@ -790,7 +790,7 @@ in the game shell.
         }
         world.step(SIM_DT);
 ```
-Source: crates/nocturne_samples/src/mini_game.rs
+Source: engine/samples/src/mini_game.rs
 
 ```rust
             let frame = RenderFrame {
@@ -808,7 +808,7 @@ Source: crates/nocturne_samples/src/mini_game.rs
             };
             let (px, stats) = renderer.render_to_rgba8_with_stats(&frame);
 ```
-Source: crates/nocturne_samples/src/mini_game.rs
+Source: engine/samples/src/mini_game.rs
 
 ### Units and conventions
 
@@ -838,9 +838,9 @@ Source: crates/nocturne_samples/src/mini_game.rs
 ### Mistakes that fail silently
 
 - `PlayerInput.pressed` must carry real rising edges; sim code relies on it for jumps/fire (`docs/WAVE3.md` section 8,
-  `crates/kestrel/src/input.rs`).
+  `games/kestrel/crates/kestrel/src/input.rs`).
 - Not uploading `Presenter::font_atlas()` with `Renderer::set_ui_font_atlas` once at startup makes HUD text draw blank
-  (`docs/WAVE3.md` section 8, `crates/kestrel_present/src/lib.rs`).
+  (`docs/WAVE3.md` section 8, `games/kestrel/crates/kestrel_present/src/lib.rs`).
 - Music is silent until `director.music().set_enabled(true)` is called (`docs/WAVE3.md` section 8).
 - Passing scaled sim time to `SoundDirector::update` instead of REAL frame time breaks music/loops during slow motion
   (`docs/WAVE3.md` section 8).
@@ -861,58 +861,58 @@ What an agent building a different game (a driving game, a top-down game, a new 
 to copy out of the `kestrel_*` crates because it is not in the engine yet:
 
 1. **No engine game loop / window shell.** The real-time loop, fixed-step accumulator wiring, input accumulation,
-   render interpolation and winit window bootstrap live only in `crates/kestrel/src/game.rs`,
-   `crates/kestrel/src/app.rs`, `crates/kestrel/src/input.rs` and `crates/kestrel/src/interp.rs`; `nocturne_lab` has a
-   second copy in `crates/nocturne_lab/src/app.rs`. A new game must copy and adapt these (~500 lines) or build its own
+   render interpolation and winit window bootstrap live only in `games/kestrel/crates/kestrel/src/game.rs`,
+   `games/kestrel/crates/kestrel/src/app.rs`, `games/kestrel/crates/kestrel/src/input.rs` and `games/kestrel/crates/kestrel/src/interp.rs`; `nocturne_lab` has a
+   second copy in `tools/lab/src/app.rs`. A new game must copy and adapt these (~500 lines) or build its own
    loop around `nocturne_core::FixedStep` and `nocturne_render::Renderer`.
 2. **No engine scene/entity/asset manager.** Mapping a `LevelDesc` or arbitrary content to GPU meshes, materials and
-   per-frame `MeshInstance` lists is game code in `crates/kestrel/src/scene.rs` and `crates/kestrel/src/assets.rs`;
+   per-frame `MeshInstance` lists is game code in `games/kestrel/crates/kestrel/src/scene.rs` and `games/kestrel/crates/kestrel/src/assets.rs`;
    `nocturne_core` has no entity registry or scene graph, and asset path resolution (`KESTREL_ASSETS`) is in
-   `crates/kestrel/src/assets.rs`. A driving game would duplicate this upload/instance bookkeeping.
+   `games/kestrel/crates/kestrel/src/assets.rs`. A driving game would duplicate this upload/instance bookkeeping.
 3. **No generic save/load or serialization utilities.** Save/load is a hand-written byte format in
-   `crates/kestrel_sim/src/save.rs` tied to `kestrel_sim` state; `nocturne_core` types have no versioned serialization
+   `games/kestrel/crates/kestrel_sim/src/save.rs` tied to `kestrel_sim` state; `nocturne_core` types have no versioned serialization
    helpers. Any other game reimplements snapshot/save plumbing.
-4. **No joints, vehicles or wheel constraints in physics.** `crates/nocturne_physics/src/world.rs` and
-   `crates/nocturne_physics/src/shape.rs` provide only boxes, spheres, capsules, static OBBs and a heightfield; there are
+4. **No joints, vehicles or wheel constraints in physics.** `engine/crates/nocturne_physics/src/world.rs` and
+   `engine/crates/nocturne_physics/src/shape.rs` provide only boxes, spheres, capsules, static OBBs and a heightfield; there are
    no hinge/distance/ball joints, springs, motorized wheels or raycast-vehicle helpers. A driving game cannot hinge a
    door or build a wheeled chassis from public APIs.
-5. **No character body controller beyond a kinematic capsule.** `crates/nocturne_physics/src/character.rs` gives
+5. **No character body controller beyond a kinematic capsule.** `engine/crates/nocturne_physics/src/character.rs` gives
    `move_and_slide`/`can_stand` only; stance, crouch, step logic and FPS movement tuning live in
-   `crates/kestrel_sim/src/player.rs`. A third-person or driving game must write its own motion integration.
+   `games/kestrel/crates/kestrel_sim/src/player.rs`. A third-person or driving game must write its own motion integration.
 6. **No UI/HUD framework in the engine.** Immediate-mode drawing, the SDF font atlas, HUD layout and menu widgets are
-   in `crates/kestrel_present/src/draw.rs`, `crates/kestrel_present/src/font.rs`, `crates/kestrel_present/src/hud.rs`
-   and `crates/kestrel_present/src/menu.rs`; `nocturne_render` only consumes a `UiDrawList`. A new game either depends on
+   in `games/kestrel/crates/kestrel_present/src/draw.rs`, `games/kestrel/crates/kestrel_present/src/font.rs`, `games/kestrel/crates/kestrel_present/src/hud.rs`
+   and `games/kestrel/crates/kestrel_present/src/menu.rs`; `nocturne_render` only consumes a `UiDrawList`. A new game either depends on
    the game crate or copies the UI toolkit.
 7. **No generic sound-event director.** Event-to-sound mapping, loop tracking, combat ducking and enclosure estimation
-   live in `crates/kestrel_sound/src/director.rs`, `crates/kestrel_sound/src/map.rs` and
-   `crates/kestrel_sound/src/mix.rs` and are keyed to `GameEvent`/`Snapshot`. `nocturne_audio` is only the mixer/synth; a
+   live in `games/kestrel/crates/kestrel_sound/src/director.rs`, `games/kestrel/crates/kestrel_sound/src/map.rs` and
+   `games/kestrel/crates/kestrel_sound/src/mix.rs` and are keyed to `GameEvent`/`Snapshot`. `nocturne_audio` is only the mixer/synth; a
    new game must write its own director or copy this one.
 8. **No engine AI agent component.** `kestrel_proto::EnemyHost` and the three machine state machines in
-   `crates/kestrel_enemies/src/lib.rs` (and `src/wasp.rs`, `src/tick.rs`, `src/sentry.rs`) are game-specific;
+   `games/kestrel/crates/kestrel_enemies/src/lib.rs` (and `src/wasp.rs`, `src/tick.rs`, `src/sentry.rs`) are game-specific;
    `nocturne_ai` provides only utilities. There is no reusable "enemy with health/perception/behaviour/animation" piece or
    a working behaviour-tree example tied to physics/nav; machine state saving is also absent (`docs/WAVE3.md`).
-9. **No model animation, skinning or rig pipeline.** `crates/nocturne_asset/src/glb.rs` ignores glTF animations, skins
-   and morph targets; `crates/nocturne_procgen/src/meshkit/part.rs` builds static assemblies only. All weapon/enemy
-   procedural animation is hand-written in `crates/kestrel/src/viewmodel.rs` and `crates/kestrel_enemies/src/tick.rs`;
+9. **No model animation, skinning or rig pipeline.** `engine/crates/nocturne_asset/src/glb.rs` ignores glTF animations, skins
+   and morph targets; `engine/crates/nocturne_procgen/src/meshkit/part.rs` builds static assemblies only. All weapon/enemy
+   procedural animation is hand-written in `games/kestrel/crates/kestrel/src/viewmodel.rs` and `games/kestrel/crates/kestrel_enemies/src/tick.rs`;
    a character or vehicle game has nothing to drive a rig.
-10. **No window/surface abstraction in the renderer.** `crates/nocturne_render/src/gpu.rs` creates instances/devices and
-    `crates/nocturne_render/src/renderer.rs` renders into a view, but surface creation, swapchain configuration, resize and
-    focus handling are duplicated in `crates/kestrel/src/app.rs` and `crates/nocturne_lab/src/app.rs`.
+10. **No window/surface abstraction in the renderer.** `engine/crates/nocturne_render/src/gpu.rs` creates instances/devices and
+    `engine/crates/nocturne_render/src/renderer.rs` renders into a view, but surface creation, swapchain configuration, resize and
+    focus handling are duplicated in `games/kestrel/crates/kestrel/src/app.rs` and `tools/lab/src/app.rs`.
 11. **No engine-level physics/nav/level integration.** Wiring a `LevelDesc` heightfield into `nocturne_physics` statics,
     building `nocturne_ai::nav::NavGrid`, refreshing it as props move, and implementing `EnemyHost` all live in
-    `crates/kestrel_sim/src/core.rs`, `crates/kestrel_sim/src/host.rs` and `crates/kestrel_sim/src/testkit.rs`. A
+    `games/kestrel/crates/kestrel_sim/src/core.rs`, `games/kestrel/crates/kestrel_sim/src/host.rs` and `games/kestrel/crates/kestrel_sim/src/testkit.rs`. A
     different map needs this glue copied; there is no `EngineWorld` helper.
-12. **Procedural content is Kestrel-specific.** `crates/nocturne_procgen/src/level/world.rs` hard-codes the proving-ground
-    layout and `crates/nocturne_procgen/src/texgen/mod.rs` has 31 fixed material recipes; mesh kit pieces in
-    `crates/nocturne_procgen/src/meshkit/kit/` are themed for this game. A driving game gets generic primitives/noise/
+12. **Procedural content is Kestrel-specific.** `engine/crates/nocturne_procgen/src/level/world.rs` hard-codes the proving-ground
+    layout and `engine/crates/nocturne_procgen/src/texgen/mod.rs` has 31 fixed material recipes; mesh kit pieces in
+    `engine/crates/nocturne_procgen/src/meshkit/kit/` are themed for this game. A driving game gets generic primitives/noise/
     terrain/scatter but must author its own level builder, props and materials.
-13. **No reusable camera controllers.** `crates/kestrel/src/camera_fx.rs`, `crates/kestrel/src/freecam.rs` and
-    `crates/nocturne_lab/src/camera.rs` contain first-person/spring/fly camera code; the engine has no camera component or
+13. **No reusable camera controllers.** `games/kestrel/crates/kestrel/src/camera_fx.rs`, `games/kestrel/crates/kestrel/src/freecam.rs` and
+    `tools/lab/src/camera.rs` contain first-person/spring/fly camera code; the engine has no camera component or
     third-person/top-down/vehicle camera. Every new game copies and rewrites camera behavior.
 14. **No engine input crate and no shared input mapping.** Key/mouse handling is winit-specific and duplicated between
-    `crates/kestrel/src/input.rs` and `crates/nocturne_lab/src/input.rs`; a top-down game or gamepad-driven driving game
+    `games/kestrel/crates/kestrel/src/input.rs` and `tools/lab/src/input.rs`; a top-down game or gamepad-driven driving game
     has no engine input abstraction to build on.
 15. **No automatic LOD generation or async asset pipeline.** LODs are prebuilt during level generation in
-    `crates/nocturne_procgen/src/level/builder.rs` and selected by `crates/nocturne_render/src/lod.rs`; imported models are
-    loaded synchronously in `crates/nocturne_asset/src/glb.rs` with no LOD builder or background loading. A driving game
+    `engine/crates/nocturne_procgen/src/level/builder.rs` and selected by `engine/crates/nocturne_render/src/lod.rs`; imported models are
+    loaded synchronously in `engine/crates/nocturne_asset/src/glb.rs` with no LOD builder or background loading. A driving game
     with car models must generate LODs offline or extend the importer.
