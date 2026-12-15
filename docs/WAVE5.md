@@ -23,6 +23,7 @@ Backup bare repo: `/data/nocturne.git`. Tar snapshot before wave 5: `/data/kestr
 
 ## 2. Rules for Wave 5 tasks
 
+- **Hard two-part separation (owner rule, 15 Dec 2026):** every capability built from now on MUST have two separate parts: (1) a generic, data-driven **engine part** (`engine/crates/*`) reusable for any future game/world condition (never hardcoding a specific map, biome layout, or game rule), documented in `docs/ENGINE_GUIDE.md` + `engine/samples/`; and (2) a **game/demo part** (`games/kestrel/*` or `games/testbed/*`) constructed strictly *from* those engine capabilities.
 - Subagents run ONLY on `opencode` / `opencode-go/deepseek-v4.1-flash` ("DeepSeek V4.1 Flash 1214") in isolated git worktrees (`isolation: "worktree"`).
 - At most 3 agents running concurrently on this laptop. Every cargo command uses `nice -n 10`.
 - Every GPU command uses `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 ...`.
@@ -39,6 +40,7 @@ Backup bare repo: `/data/nocturne.git`. Tar snapshot before wave 5: `/data/kestr
 | W5-3 | `nocturne_terrain` crate (5×5 km multi-biome heightfield, f64 WorldPos, quadtree LOD meshing, worker streaming) | `docs/wave5/W5-3-tiled-terrain.md` | done (`e62640d`, 21 tests, LOD0 2.5–3.1 ms) |
 | W5-3b | `nocturne_terrain` Blueprint Bin guide hardening (cavity AO fix, SebLague macro erosion, zero-hole/hysteresis/coarsening/gen-token streaming, guide notes) | `docs/wave5/W5-3b-terrain-hardening.md` | running |
 | W5-3c | Live dynamic GPU streaming terrain (`Renderer::update_mesh` slot reuse + `nocturne_lab --scene terrain` captures & 180 m/s streaming bench) | `docs/wave5/W5-3c-terrain-gpu-streaming.md` | running |
+| W5-3d | Data-driven `TerrainBlueprint` (decouple 5×5 km test map as a preset), promote GPU streaming pool into the engine, add `ENGINE_GUIDE.md` chapter + `engine/samples/` proof | next after W5-3b/c review | planned |
 
 ### Batch 2 (Planned — after Batch 1 merges)
 | ID | Task | Notes |

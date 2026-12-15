@@ -30,6 +30,16 @@ animation are in progress (`docs/WAVE4.md`) and are not documented as stable yet
 
 ## Rules for working here
 
+- **Hard two-part separation (engine vs. game).** Everything built in this workspace MUST split cleanly into two
+  separate parts:
+  1. **Engine part (`engine/crates/`)**: generic, data-driven, reusable for ANY future 3D game or world condition
+     (RPG, open world, FPS, driving, etc.). Engine crates must NEVER hardcode a specific game's map layout, biome
+     placements, weapons, enemies, or assets, and must NEVER depend on `kestrel*`.
+  2. **Game / demo part (`games/` — e.g. `games/kestrel/` and future test maps)**: built strictly ON TOP of
+     engine capabilities by passing data/blueprints/config into the engine. Kestrel Range is a showcase made *from*
+     the engine, never fused *into* the engine.
+  Every new engine capability must expose a clean reusable API and be documented in `docs/ENGINE_GUIDE.md` with a
+  runnable proof in `engine/samples/` so future agents automatically know how to use it.
 - **Version control and ownership.** This workspace is a local git repository (with git-lfs for `assets/`). Delegated
   tasks run in isolated git worktrees; never push, force-reset, rewrite history, run `rm -rf`, `cargo clean`, or
   `cargo update`. Never change dependency versions unless your specification allows it. Only edit files listed in

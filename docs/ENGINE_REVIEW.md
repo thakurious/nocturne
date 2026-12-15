@@ -33,6 +33,8 @@ Every decision that is still open is therefore taken as my recommendation in thi
 
 Still the owner's to decide later: a Mac (or a cloud Mac runner) for testing; GitHub hosting; recorded sound.
 
+**Hard architectural rule added by the owner (15 Dec 2026):** everything built going forward MUST be split into two distinct parts — (1) a generic, data-driven **engine capability** (`engine/crates/*`) reusable for any future game or world condition, documented so future agents use it automatically; and (2) a **game/demo layer** (`games/kestrel/*`, test maps) built strictly *from* those engine capabilities. Kestrel Range must never be fused into engine crates.
+
 **Shared Colab tools** (`/data/shared-tools/colab`): copied unchanged from `/data/stealth-game/tools/colab`
 (`colab_api.py`, the notebooks, `TOOLSET_GUIDE.md`, the self-test, `reference/colab-building-pipeline.md`), plus a small
 launcher `colab` that keeps its output folders (`runs/`, `vault/`) inside the shared folder instead of
