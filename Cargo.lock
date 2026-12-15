@@ -1142,6 +1142,7 @@ dependencies = [
  "nocturne_physics",
  "nocturne_procgen",
  "nocturne_render",
+ "nocturne_terrain",
  "png",
  "pollster",
  "wgpu",

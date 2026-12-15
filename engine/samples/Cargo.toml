@@ -16,3 +16,4 @@ nocturne_audio = { workspace = true }
 nocturne_procgen = { workspace = true }
 nocturne_ai = { workspace = true }
 nocturne_asset = { workspace = true }
+nocturne_terrain = { workspace = true }
