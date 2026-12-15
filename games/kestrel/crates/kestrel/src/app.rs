@@ -16,6 +16,7 @@ use crate::game::Game;
 use kestrel_present::Menu;
 use kestrel_sound::SoundDirector;
 use nocturne_audio::AudioEngine;
+use nocturne_platform::surface::{configure_surface, pick_present_mode, set_cursor_grab, toggle_fullscreen};
 use nocturne_render::*;
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,7 +25,7 @@ use winit::dpi::PhysicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
+use winit::window::{Window, WindowId};
 
 pub fn run(cli: &Cli) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|e| format!("cannot create event loop: {e}"))?;
@@ -62,36 +63,6 @@ struct State {
     exit: bool,
 }
 
-fn pick_format(caps: &wgpu::SurfaceCapabilities) -> wgpu::TextureFormat {
-    caps.formats.iter().copied().find(|f| f.remove_srgb_suffix() != *f).unwrap_or(caps.formats[0])
-}
-
-fn pick_present_mode(caps: &wgpu::SurfaceCapabilities, vsync: bool) -> wgpu::PresentMode {
-    use wgpu::PresentMode::*;
-    let has = |m| caps.present_modes.contains(&m);
-    if vsync {
-        Fifo
-    } else if has(Immediate) {
-        Immediate
-    } else if has(Mailbox) {
-        Mailbox
-    } else {
-        Fifo
-    }
-}
-
-fn set_grab(window: &Window, grab: bool) -> bool {
-    if grab {
-        let ok = window.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined)).is_ok();
-        window.set_cursor_visible(!ok);
-        ok
-    } else {
-        let _ = window.set_cursor_grab(CursorGrabMode::None);
-        window.set_cursor_visible(true);
-        false
-    }
-}
-
 impl State {
     fn new(event_loop: &ActiveEventLoop, cli: &Cli) -> Result<Self, String> {
         let (w, h) = cli.size.unwrap_or((1280, 800));
@@ -102,13 +73,8 @@ impl State {
         let instance = create_instance();
         let surface = instance.create_surface(window.clone()).map_err(|e| format!("cannot create surface: {e}"))?;
         let gpu = create_device_with(instance, Some(&surface))?;
-        let caps = surface.get_capabilities(&gpu.adapter);
         let size = window.inner_size();
-        let mut config = surface.get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1)).ok_or("surface not supported by the adapter")?;
-        config.format = pick_format(&caps);
-        config.present_mode = pick_present_mode(&caps, !cli.no_vsync);
-        config.desired_maximum_frame_latency = 2;
-        surface.configure(&gpu.device, &config);
+        let config = configure_surface(&gpu.device, &gpu.adapter, &surface, size.width, size.height, !cli.no_vsync, 2)?;
         eprintln!("[kestrel] surface {:?} {:?} {}x{}", config.format, config.present_mode, config.width, config.height);
 
         let preset = cli.preset.unwrap_or(QualityPreset::High);
@@ -138,7 +104,7 @@ impl State {
             game.request_time_of_day(t);
         }
         // Never grab the mouse in automated runs (--exit-after).
-        let grabbed = cli.exit_after.is_none() && set_grab(&window, true);
+        let grabbed = cli.exit_after.is_none() && set_cursor_grab(&window, true);
         game.live_look = grabbed;
         Ok(Self {
             window,
@@ -171,7 +137,7 @@ impl State {
     }
 
     fn grab(&mut self, on: bool) {
-        self.grabbed = set_grab(&self.window, on) && on;
+        self.grabbed = set_cursor_grab(&self.window, on) && on;
         self.game.input.release_all();
     }
 
@@ -270,10 +236,7 @@ impl State {
                     self.renderer.set_settings(s);
                     eprintln!("[kestrel] vsync {} ({:?})", if s.vsync { "on" } else { "off" }, self.config.present_mode);
                 }
-                KeyCode::F11 => {
-                    let fs = if self.window.fullscreen().is_some() { None } else { Some(Fullscreen::Borderless(None)) };
-                    self.window.set_fullscreen(fs);
-                }
+                KeyCode::F11 => toggle_fullscreen(&self.window),
                 KeyCode::KeyQ if !self.game.paused => {
                     self.game.toggle_menu(Menu::Spawn);
                     return;

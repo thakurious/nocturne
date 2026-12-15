@@ -1,17 +1,17 @@
 //! Raw winit input -> one `PlayerInput` per simulation tick.
 //!
-//! The window delivers events at frame rate (or faster, for mouse motion); the sim wants one tidy struct per 60 Hz tick:
+//! The generic accumulation (rebindable action bindings, sub-tick tap preservation, movement axis, mouse look and
+//! wheel) lives in `nocturne_platform::input`; this file only declares Kestrel's action ids/bindings and converts
+//! the platform `ActionFrame` into the game's frozen `PlayerInput` contract.
+//!
 //! * mouse motion is summed between ticks and converted to radians once (`sensitivity` applied here, not in the sim);
 //! * a key or button that goes down AND up between two ticks (a tap shorter than 16.7 ms, common with fast clicks at
 //!   144 Hz) still reports held for one tick and sets its `pressed` edge, so no click is ever lost;
 //! * weapon keys 1 to 5 and the wheel are consumed once.
-//!
-//! Guides: `fixed-timestep-loop--bevyengine-bevy` (sample inputs once per tick, outside the frame) and
-//! `bounded-frame-loop--xikhar-papertrails` ("compute input edges once before the update"). Neither says anything about
-//! sub-tick taps; that rule is ours.
 
 use glam::Vec2;
 use kestrel_proto::{Buttons, PlayerInput, WeaponKind};
+use nocturne_platform::input::{ActionId, ActionInput, InputMap, LookSettings};
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
@@ -30,32 +30,43 @@ impl Default for InputSettings {
     }
 }
 
-/// Movement keys as a small bit set so sub-tick taps can be remembered.
-const FWD: u8 = 1;
-const BACK: u8 = 2;
-const LEFT: u8 = 4;
-const RIGHT: u8 = 8;
+// Kestrel's action ids. They fit the platform's 64-bit held/pressed masks with room to spare.
+const ACT_JUMP: ActionId = ActionId(0);
+const ACT_SPRINT: ActionId = ActionId(1);
+const ACT_CROUCH: ActionId = ActionId(2);
+const ACT_RELOAD: ActionId = ActionId(3);
+const ACT_USE: ActionId = ActionId(4);
+const ACT_FLASHLIGHT: ActionId = ActionId(5);
+const ACT_FIRE: ActionId = ActionId(6);
+const ACT_ALT_FIRE: ActionId = ActionId(7);
 
-fn move_bit(k: KeyCode) -> Option<u8> {
-    match k {
-        KeyCode::KeyW | KeyCode::ArrowUp => Some(FWD),
-        KeyCode::KeyS | KeyCode::ArrowDown => Some(BACK),
-        KeyCode::KeyA | KeyCode::ArrowLeft => Some(LEFT),
-        KeyCode::KeyD | KeyCode::ArrowRight => Some(RIGHT),
-        _ => None,
-    }
-}
+const BUTTON_ACTIONS: &[(ActionId, u32)] = &[
+    (ACT_JUMP, Buttons::JUMP),
+    (ACT_SPRINT, Buttons::SPRINT),
+    (ACT_CROUCH, Buttons::CROUCH),
+    (ACT_RELOAD, Buttons::RELOAD),
+    (ACT_USE, Buttons::USE),
+    (ACT_FLASHLIGHT, Buttons::FLASHLIGHT),
+    (ACT_FIRE, Buttons::FIRE),
+    (ACT_ALT_FIRE, Buttons::ALT_FIRE),
+];
 
-fn button_bit(k: KeyCode) -> Option<u32> {
-    Some(match k {
-        KeyCode::Space => Buttons::JUMP,
-        KeyCode::ShiftLeft | KeyCode::ShiftRight => Buttons::SPRINT,
-        KeyCode::ControlLeft | KeyCode::ControlRight | KeyCode::KeyC => Buttons::CROUCH,
-        KeyCode::KeyR => Buttons::RELOAD,
-        KeyCode::KeyE => Buttons::USE,
-        KeyCode::KeyF => Buttons::FLASHLIGHT,
-        _ => return None,
-    })
+fn kestrel_map() -> InputMap {
+    let mut map = InputMap::wasd_and_arrows();
+    // Kestrel's sim expects the raw -1..1 per-axis movement vector (diagonals are (1, 1)); keep that contract.
+    map.set_normalize_diagonal(false);
+    map.bind_key(ACT_JUMP, KeyCode::Space)
+        .bind_key(ACT_SPRINT, KeyCode::ShiftLeft)
+        .bind_key(ACT_SPRINT, KeyCode::ShiftRight)
+        .bind_key(ACT_CROUCH, KeyCode::ControlLeft)
+        .bind_key(ACT_CROUCH, KeyCode::ControlRight)
+        .bind_key(ACT_CROUCH, KeyCode::KeyC)
+        .bind_key(ACT_RELOAD, KeyCode::KeyR)
+        .bind_key(ACT_USE, KeyCode::KeyE)
+        .bind_key(ACT_FLASHLIGHT, KeyCode::KeyF)
+        .bind_mouse(ACT_FIRE, MouseButton::Left)
+        .bind_mouse(ACT_ALT_FIRE, MouseButton::Right);
+    map
 }
 
 fn weapon_key(k: KeyCode) -> Option<WeaponKind> {
@@ -69,39 +80,52 @@ fn weapon_key(k: KeyCode) -> Option<WeaponKind> {
     })
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct InputAccum {
     pub settings: InputSettings,
-    move_down: u8,
-    move_tap: u8,
-    held: u32,
-    /// Buttons that went down since the last tick (edge), kept even when released again before the tick.
-    pressed: u32,
-    /// Raw counts since the last tick.
-    mouse: (f64, f64),
+    core: ActionInput,
     select: Option<WeaponKind>,
     wheel: f32,
     /// Look handed to the latest tick (radians); see `interp::late_look`.
     pub last_tick_look: Vec2,
 }
 
+impl Default for InputAccum {
+    fn default() -> Self {
+        Self::new(InputSettings::default())
+    }
+}
+
 impl InputAccum {
     pub fn new(settings: InputSettings) -> Self {
-        Self { settings, ..Default::default() }
+        let look = LookSettings {
+            sensitivity: settings.sensitivity,
+            invert_y: settings.invert_y,
+            rad_per_count: RAD_PER_COUNT,
+        };
+        Self {
+            settings,
+            core: ActionInput::new(kestrel_map(), look),
+            select: None,
+            wheel: 0.0,
+            last_tick_look: Vec2::ZERO,
+        }
+    }
+
+    fn kestrel_look(&self) -> LookSettings {
+        LookSettings {
+            sensitivity: self.settings.sensitivity,
+            invert_y: self.settings.invert_y,
+            rad_per_count: RAD_PER_COUNT,
+        }
+    }
+
+    fn sync_look(&mut self) {
+        self.core.set_look(self.kestrel_look());
     }
 
     pub fn key(&mut self, k: KeyCode, down: bool) {
-        if let Some(b) = move_bit(k) {
-            if down {
-                self.move_down |= b;
-                self.move_tap |= b;
-            } else {
-                self.move_down &= !b;
-            }
-        }
-        if let Some(b) = button_bit(k) {
-            self.set_button(b, down);
-        }
+        self.core.on_key(k, down);
         if down {
             if let Some(w) = weapon_key(k) {
                 self.select = Some(w);
@@ -110,107 +134,94 @@ impl InputAccum {
     }
 
     pub fn mouse_button(&mut self, b: MouseButton, down: bool) {
-        match b {
-            MouseButton::Left => self.set_button(Buttons::FIRE, down),
-            MouseButton::Right => self.set_button(Buttons::ALT_FIRE, down),
-            _ => {}
-        }
-    }
-
-    fn set_button(&mut self, bit: u32, down: bool) {
-        if down {
-            if self.held & bit == 0 {
-                self.pressed |= bit;
-            }
-            self.held |= bit;
-        } else {
-            self.held &= !bit;
-        }
+        self.core.on_mouse_button(b, down);
     }
 
     pub fn mouse_motion(&mut self, dx: f64, dy: f64) {
-        self.mouse.0 += dx;
-        self.mouse.1 += dy;
+        self.core.on_mouse_motion(dx, dy);
     }
 
     /// Wheel steps: positive = away from the user = previous weapon... we follow the usual convention that scrolling
     /// up selects the previous weapon, so the sim's `+1 = next` receives the negated value.
     pub fn wheel(&mut self, lines: f32) {
-        self.wheel += lines;
+        self.core.on_wheel(lines);
     }
 
     /// Mouse motion collected since the last tick, as radians (x right, y up). Used by the late-look correction and
     /// by the viewmodel sway, which want the freshest motion.
     pub fn pending_look(&self) -> Vec2 {
-        self.to_radians(self.mouse)
-    }
-
-    fn to_radians(&self, m: (f64, f64)) -> Vec2 {
-        let k = RAD_PER_COUNT * self.settings.sensitivity;
-        Vec2::new(m.0 as f32 * k, -(m.1 as f32) * k * if self.settings.invert_y { -1.0 } else { 1.0 })
+        self.core.pending_look_with(self.kestrel_look())
     }
 
     /// Forget everything held (focus lost, menu opened): no stuck keys.
     pub fn release_all(&mut self) {
-        self.move_down = 0;
-        self.move_tap = 0;
-        self.held = 0;
-        self.pressed = 0;
+        self.core.clear_all();
         self.select = None;
         self.wheel = 0.0;
     }
 
     /// Drop motion and edges without reporting them (while a menu or the pause screen owns the input).
     pub fn discard_pending(&mut self) {
-        self.mouse = (0.0, 0.0);
-        self.pressed = 0;
-        self.move_tap = 0;
+        self.core.discard_pending();
         self.select = None;
         self.wheel = 0.0;
     }
 
     pub fn held_buttons(&self) -> u32 {
-        self.held
+        let mut bits = 0u32;
+        for &(action, button) in BUTTON_ACTIONS {
+            if self.core.is_action_held(action) {
+                bits |= button;
+            }
+        }
+        bits
     }
 
     /// Consume the mouse motion as radians (free camera).
     pub fn take_look(&mut self) -> Vec2 {
-        let l = self.to_radians(self.mouse);
-        self.mouse = (0.0, 0.0);
-        l
+        self.sync_look();
+        self.core.take_look()
     }
 
     /// Current movement keys as an axis (x right, y forward) without consuming taps.
     pub fn peek_move(&self) -> Vec2 {
-        let m = self.move_down;
-        Vec2::new((m & RIGHT != 0) as i32 as f32 - (m & LEFT != 0) as i32 as f32, (m & FWD != 0) as i32 as f32 - (m & BACK != 0) as i32 as f32)
+        self.core.peek_move()
     }
 
     /// Produce the input for one tick and clear the per-tick accumulators. Call once per simulation tick.
     pub fn take_tick(&mut self) -> PlayerInput {
-        let m = self.move_down | self.move_tap;
-        let axis = |pos: u8, neg: u8| (m & pos != 0) as i32 as f32 - (m & neg != 0) as i32 as f32;
-        let look = self.to_radians(self.mouse);
-        let held = Buttons(self.held | self.pressed);
+        self.sync_look();
+        let frame = self.core.take_tick();
+        let held = buttons_from_mask(frame.held_mask);
+        let pressed = buttons_from_mask(frame.pressed_mask);
+        let look = frame.look_delta;
         let input = PlayerInput {
-            move_axis: Vec2::new(axis(RIGHT, LEFT), axis(FWD, BACK)),
-            look_delta: look,
-            held,
-            pressed: Buttons(self.pressed),
+            move_axis: frame.move_axis,
+            look_delta: frame.look_delta,
+            held: Buttons(held),
+            pressed: Buttons(pressed),
             select_weapon: self.select.take(),
             weapon_scroll: {
                 // Whole steps only; fractional trackpad scrolling accumulates until it makes one.
+                self.wheel += frame.wheel;
                 let steps = self.wheel.trunc();
                 self.wheel -= steps;
                 (-steps).clamp(-4.0, 4.0) as i8
             },
         };
-        self.mouse = (0.0, 0.0);
-        self.pressed = 0;
-        self.move_tap = 0;
         self.last_tick_look = look;
         input
     }
+}
+
+fn buttons_from_mask(mask: u64) -> u32 {
+    let mut bits = 0u32;
+    for &(action, button) in BUTTON_ACTIONS {
+        if (action.0 as usize) < 64 && (mask >> action.0) & 1 != 0 {
+            bits |= button;
+        }
+    }
+    bits
 }
 
 #[cfg(test)]

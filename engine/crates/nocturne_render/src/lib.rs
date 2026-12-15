@@ -29,7 +29,7 @@ pub use water::{Wave, WaveSet}; // W4-W1
 
 pub use gi::{mean_albedo, GiSource};
 pub use nocturne_trace;
-pub use gpu::{create_device, create_device_with, create_instance, Gpu};
+pub use gpu::{create_device, create_device_with, create_instance, Gpu, GpuCapabilities};
 pub use renderer::{FrameStats, Renderer};
 pub use resources::{DynamicMeshPool, DynamicMeshPoolStats, ImportedMaterialDesc};
 pub use settings::{DebugView, Level, MaterialSettings, PostSettings, QualityPreset, RenderSettings, ShadowSettings, Tonemapper, Upscaler};
