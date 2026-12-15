@@ -3,16 +3,17 @@
 //! percentiles as sorted-copy index min(n-1, floor(0.99 n)), fps from summed wall intervals, GPU samples kept apart
 //! from CPU samples and reported as unavailable rather than zero).
 //! Route time = simulated time (frame k is always at k / 60 s), so every run renders identical camera poses.
+//! Recording and GPU frame pacing come from `nocturne_app::bench`.
 
 use crate::cli::Cli;
 use crate::scene::Scene;
 use glam::Vec3;
+use nocturne_app::bench::{BenchRecorder, PacingController, MAX_IN_FLIGHT};
 use nocturne_core::time::FixedStep;
 use nocturne_render::*;
-use std::collections::BTreeMap;
 use std::time::Instant;
 
-pub const WARMUP_FRAMES: usize = 30;
+pub const WARMUP_FRAMES: usize = nocturne_app::bench::DEFAULT_WARMUP_FRAMES;
 
 /// (eye, target) keyframes of the closed route.
 const ROUTE: &[(Vec3, Vec3)] = &[
@@ -43,95 +44,36 @@ pub fn route_camera(u: f32) -> Camera {
     Camera::look_at(eye, target, 70f32.to_radians())
 }
 
-#[derive(Default)]
+/// Lab-facing recorder wrapper over the engine `BenchRecorder`; keeps the two-argument `push` used by the
+/// lab's other scenes and the existing `run`/windowed call sites.
 pub struct Recorder {
-    pub frame_ms: Vec<f32>,
-    pub cpu_ms: Vec<f32>,
-    pass_cpu: BTreeMap<&'static str, (f64, u32)>,
-    pass_gpu: BTreeMap<&'static str, (f64, u32)>,
-    gpu_total: (f64, u32),
-    pub draw_calls: u64,
-    pub triangles: u64,
-    pub tris_main: u64,
-    pub lod_switches: u64,
-    pub lod_switch_max: u32,
-    pub drawn: u64,
-    pub culled: u64,
-    pub batches: u64,
-    pub lights: u64,
-    counted: u64,
-    pub seen: usize,
+    inner: BenchRecorder,
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        Self { inner: BenchRecorder::new(WARMUP_FRAMES) }
+    }
 }
 
 impl Recorder {
     pub fn push(&mut self, frame_ms: f32, s: &FrameStats) {
-        self.seen += 1;
-        if self.seen <= WARMUP_FRAMES {
-            return;
-        }
-        self.frame_ms.push(frame_ms);
-        self.cpu_ms.push(s.cpu_ms);
-        for p in &s.passes {
-            let e = self.pass_cpu.entry(p.name).or_default();
-            e.0 += p.cpu_ms as f64;
-            e.1 += 1;
-            if let Some(g) = p.gpu_ms {
-                let e = self.pass_gpu.entry(p.name).or_default();
-                e.0 += g as f64;
-                e.1 += 1;
-            }
-        }
-        if s.gpu_timing_available {
-            self.gpu_total.0 += s.gpu_ms as f64;
-            self.gpu_total.1 += 1;
-        }
-        self.draw_calls += s.draw_calls as u64;
-        self.triangles += s.triangles;
-        self.tris_main += s.triangles_main_view;
-        self.lod_switches += s.lod_switches as u64;
-        self.lod_switch_max = self.lod_switch_max.max(s.lod_switches);
-        self.drawn += s.instances_drawn as u64;
-        self.culled += s.instances_culled as u64;
-        self.batches += s.batches as u64;
-        self.lights += s.lights as u64;
-        self.counted += 1;
+        let scale = if s.output_size.0 > 0 { s.render_size.0 as f32 / s.output_size.0 as f32 } else { 1.0 };
+        self.inner.push(frame_ms, 0.0, scale, s);
     }
 
+    /// Mark the warm-up as already done (used by the A/B arm B recorder, which runs without warm-up frames).
+    pub fn skip_warmup(&mut self) {
+        self.inner.seen = self.inner.warmup_frames;
+    }
 
     /// Standard JSON object plus extra `"key": value` fields (already JSON-formatted) inserted before the closing brace.
     pub fn json_with_extra(&self, adapter: &str, settings: &RenderSettings, size: (u32, u32), render_size: (u32, u32), seconds: f32, windowed: bool, extra_fields: &str) -> String {
-        let base = self.json(adapter, settings, size, render_size, seconds, windowed);
-        let trimmed = base.strip_suffix('}').unwrap_or(&base);
-        format!("{trimmed}, {extra_fields}}}")
+        self.inner.to_json(adapter, settings, size, render_size, seconds, windowed, extra_fields)
     }
 
     pub fn json(&self, adapter: &str, settings: &RenderSettings, size: (u32, u32), render_size: (u32, u32), seconds: f32, windowed: bool) -> String {
-        let n = self.frame_ms.len().max(1);
-        let mut sorted = self.frame_ms.clone();
-        sorted.sort_by(|a, b| a.total_cmp(b));
-        let pct = |p: f32| sorted.get(((p * n as f32) as usize).min(n - 1)).copied().unwrap_or(0.0);
-        let sum: f32 = self.frame_ms.iter().sum();
-        let avg = sum / n as f32;
-        let fps = if sum > 0.0 { n as f32 / (sum / 1000.0) } else { 0.0 };
-        let c = self.counted.max(1) as f64;
-        let avg_of = |m: &BTreeMap<&'static str, (f64, u32)>| {
-            m.iter().map(|(k, (s, c))| format!("\"{k}\": {:.4}", s / (*c).max(1) as f64)).collect::<Vec<_>>().join(", ")
-        };
-        let cpu_avg = self.cpu_ms.iter().sum::<f32>() / n as f32;
-        let gpu_total = if self.gpu_total.1 > 0 { format!("{:.4}", self.gpu_total.0 / self.gpu_total.1 as f64) } else { "null".into() };
-        format!(
-            "{{\"frames\": {}, \"warmup_discarded\": {}, \"seconds_requested\": {}, \"windowed\": {}, \"adapter\": \"{}\", \"output_size\": [{}, {}], \"render_size\": [{}, {}], \
-\"frame_ms\": {{\"avg\": {:.4}, \"p50\": {:.4}, \"p95\": {:.4}, \"p99\": {:.4}, \"max\": {:.4}}}, \"avg_fps\": {:.2}, \
-\"render_cpu_ms_avg\": {:.4}, \"gpu_ms_avg\": {}, \"pass_cpu_ms\": {{{}}}, \"pass_gpu_ms\": {{{}}}, \
-\"draw_calls_avg\": {:.1}, \"triangles_avg\": {:.0}, \"triangles_main_view_avg\": {:.0}, \"lod_switches_avg\": {:.2}, \"lod_switches_max\": {}, \"instances_drawn_avg\": {:.1}, \"instances_culled_avg\": {:.1}, \"batches_avg\": {:.1}, \"lights_avg\": {:.1}, \
-\"settings\": {{\"render_scale\": {}, \"shadow_size\": {}, \"shadow_cascades\": {}, \"gtao\": {}, \"taa\": {}, \"lod_bias\": {}, \"parallax\": {}, \"anisotropy\": {}, \"texture_detail\": {}, \"max_lights\": {}, \"debug_view\": \"{}\"}}}}",
-            n, WARMUP_FRAMES, seconds, windowed, adapter, size.0, size.1, render_size.0, render_size.1,
-            avg, pct(0.50), pct(0.95), pct(0.99), sorted.last().copied().unwrap_or(0.0), fps,
-            cpu_avg, gpu_total, avg_of(&self.pass_cpu), avg_of(&self.pass_gpu),
-            self.draw_calls as f64 / c, self.triangles as f64 / c, self.tris_main as f64 / c, self.lod_switches as f64 / c, self.lod_switch_max, self.drawn as f64 / c, self.culled as f64 / c, self.batches as f64 / c, self.lights as f64 / c,
-            settings.render_scale, settings.shadows.size, settings.shadows.cascades, settings.gtao_quality as u32, settings.taa, settings.lod_bias,
-            settings.parallax_quality, settings.anisotropy, settings.texture_detail as u32, settings.max_lights, settings.debug_view.name(),
-        )
+        self.inner.to_json(adapter, settings, size, render_size, seconds, windowed, "")
     }
 }
 
@@ -147,7 +89,9 @@ pub fn run(cli: &Cli, seconds: f32) -> Result<(), String> {
     cli.apply_overrides(&mut settings);
     let gpu = create_device(None)?;
     let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, w, h, settings);
-    renderer.set_sync_timings(true);
+    let pipelined = cli.pipelined;
+    renderer.set_sync_timings(!pipelined);
+    let mut pacing = PacingController::new(pipelined, MAX_IN_FLIGHT);
     let mut scene = Scene::new(&mut renderer, cli);
     // Offscreen colour target (no readback in the timed loop).
     let target = renderer.device().create_texture(&wgpu::TextureDescriptor {
@@ -186,15 +130,17 @@ pub fn run(cli: &Cli, seconds: f32) -> Result<(), String> {
         let cam = scene.route_camera(sim_t / seconds);
         let frame = scene.frame(cam, 1.0, sim_t, step.dt());
         let stats = renderer.render(&frame, &view);
-        renderer.wait_idle();
-        let ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let ms = pacing.finish_frame(&renderer, t0);
         render_size = stats.render_size;
         if arm_b {
-            rec_b.seen = WARMUP_FRAMES + 1; // arm B has no warm-up of its own
+            rec_b.skip_warmup(); // arm B has no warm-up of its own
             rec_b.push(ms, &stats);
         } else {
             rec.push(ms, &stats);
         }
+    }
+    if pipelined {
+        renderer.wait_idle();
     }
     let errs = gpu.errors();
     println!("{}", rec.json(&gpu.info.name, &settings_a, (w, h), render_size, seconds, false));
@@ -224,11 +170,23 @@ mod tests {
     }
     #[test]
     fn percentile_index_matches_guide() {
-        let mut r = Recorder::default();
+        let mut r = BenchRecorder::new(0);
         for ms in [10.0f32, 12.0, 16.7, 33.0] {
-            r.frame_ms.push(ms);
+            r.push(ms, 0.0, 1.0, &FrameStats::default());
         }
-        let j = r.json("x", &RenderSettings::default(), (1, 1), (1, 1), 1.0, false);
+        let j = r.to_json("x", &RenderSettings::default(), (1, 1), (1, 1), 1.0, false, "");
         assert!(j.contains("\"p99\": 33.0000"), "{j}");
+    }
+    #[test]
+    fn recoder_wrapper_skips_warmup_for_arm_b() {
+        let mut r = Recorder::default();
+        for _ in 0..WARMUP_FRAMES {
+            r.push(1.0, &FrameStats::default());
+        }
+        r.skip_warmup();
+        r.push(12.5, &FrameStats::default());
+        let j = r.json("x", &RenderSettings::default(), (2, 2), (2, 2), 1.0, false);
+        assert!(j.contains("\"frames\": 1"), "{j}");
+        assert!(j.contains("\"p99\": 12.5000"), "{j}");
     }
 }

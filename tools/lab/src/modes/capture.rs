@@ -9,16 +9,8 @@ use nocturne_core::time::FixedStep;
 use nocturne_render::*;
 use std::path::Path;
 
-pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    }
-    let file = std::fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header().and_then(|mut w| w.write_image_data(rgba)).map_err(|e| format!("png encode: {e}"))
-}
+// Engine-owned deterministic PNG writer; re-exported so existing callers keep the same path.
+pub use nocturne_app::capture::write_png;
 
 pub fn run(cli: &Cli, view_names: &[String], out: &Path, warmup: u32) -> Result<(), String> {
     if crate::waterscene::is_water_scene(cli) { return crate::waterscene::run_capture(cli, view_names, out, warmup); } // W4-W1
