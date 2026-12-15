@@ -31,12 +31,14 @@ Backup bare repo: `/data/nocturne.git`. Tar snapshot before wave 5: `/data/kestr
 
 ## 3. Work batches & status board
 
-### Batch 1 (Engine extraction + 5×5 km terrain foundation — disjoint crates, parallel)
+### Batch 1 (Engine extraction + 5×5 km dynamic terrain — in progress)
 | ID | Task | Spec | Status |
 |---|---|---|---|
-| W5-1 | `nocturne_ui` crate (extracted from `kestrel_present` + generic UI layout/widgets) | `docs/wave5/W5-1-ui-crate.md` | spec ready |
-| W5-2 | `nocturne_gameplay` crate (springs, interp, FreeCam, StaticProbe + SpringArm/Orbit/Shake) | `docs/wave5/W5-2-gameplay-crate.md` | spec ready |
-| W5-3 | `nocturne_terrain` crate (5×5 km multi-biome heightfield, f64 WorldPos, quadtree LOD meshing, worker streaming) | `docs/wave5/W5-3-tiled-terrain.md` | spec ready |
+| W5-1 | `nocturne_ui` crate (extracted from `kestrel_present` + generic UI layout/widgets) | `docs/wave5/W5-1-ui-crate.md` | done (`de5ac46`, 24+23 tests) |
+| W5-2 | `nocturne_gameplay` crate (springs, interp, FreeCam, StaticProbe + SpringArm/Orbit/Shake) | `docs/wave5/W5-2-gameplay-crate.md` | done (`d5b2123`, 25+85 tests) |
+| W5-3 | `nocturne_terrain` crate (5×5 km multi-biome heightfield, f64 WorldPos, quadtree LOD meshing, worker streaming) | `docs/wave5/W5-3-tiled-terrain.md` | done (`e62640d`, 21 tests, LOD0 2.5–3.1 ms) |
+| W5-3b | `nocturne_terrain` Blueprint Bin guide hardening (cavity AO fix, SebLague macro erosion, zero-hole/hysteresis/coarsening/gen-token streaming, guide notes) | `docs/wave5/W5-3b-terrain-hardening.md` | running |
+| W5-3c | Live dynamic GPU streaming terrain (`Renderer::update_mesh` slot reuse + `nocturne_lab --scene terrain` captures & 180 m/s streaming bench) | `docs/wave5/W5-3c-terrain-gpu-streaming.md` | running |
 
 ### Batch 2 (Planned — after Batch 1 merges)
 | ID | Task | Notes |
