@@ -344,7 +344,14 @@ fn world_overlays(o_in: MatOut, p: vec3f, ng: vec3f, ddx_p: vec3f, ddy_p: vec3f,
     let dx = grunge_dx(ddx_p, ng);
     let dy = grunge_dx(ddy_p, ng);
     let g1 = textureSampleGrad(tex_grunge, mat_samp, uv * GRUNGE_MACRO_SCALE, dx * GRUNGE_MACRO_SCALE, dy * GRUNGE_MACRO_SCALE);
-    let tone = 0.5 * g1.r + 0.33 * g1.g + 0.17 * g1.b;
+    // Blend in a rotated, incommensurate-scale copy so the 182 m macro tile cannot read as a grid at altitude.
+    let rot = mat2x2<f32>(0.8, -0.6, 0.6, 0.8);
+    let uv2 = (rot * uv) * (GRUNGE_MACRO_SCALE * 0.37) + vec2f(0.37, 0.71);
+    let dx2 = (rot * dx) * (GRUNGE_MACRO_SCALE * 0.37);
+    let dy2 = (rot * dy) * (GRUNGE_MACRO_SCALE * 0.37);
+    let g1b = textureSampleGrad(tex_grunge, mat_samp, uv2, dx2, dy2);
+    let g1m = 0.55 * g1 + 0.45 * g1b;
+    let tone = 0.5 * g1m.r + 0.33 * g1m.g + 0.17 * g1m.b;
     if (is_static && k_macro > 0.0) {
         // Multiplicative tone drift (+-18 % at strength 1; terrain a little more) with a slight warm/cool shift.
         let amp = select(0.36, 0.5, is_terrain) * k_macro;

@@ -243,6 +243,7 @@ fn terrain_pbr_texture(size: u32) -> textures::PbrSet {
     let nf = n as f32;
     let mut heights = vec![0.0f32; n * n];
     let mut pebble = vec![0.0f32; n * n];
+    let mut fine_grit = vec![0.0f32; n * n];
     for y in 0..n {
         for x in 0..n {
             let (u, v) = ((x as f32 + 0.5) / nf, (y as f32 + 0.5) / nf);
@@ -255,9 +256,13 @@ fn terrain_pbr_texture(size: u32) -> textures::PbrSet {
             // Ridged Worley edges read as small embedded stones; F1 spots add fine grit.
             let stone = (1.0 - (f2a - f1a).clamp(0.0, 1.0)).powi(2);
             let grit = 1.0 - f1b.clamp(0.0, 1.0);
-            let base = 0.5 + 0.5 * (broad * 0.42 + mid * 0.24 + fine * 0.16);
+            // Broad roll stays subtle and only feeds normal/roughness relief, never albedo.
+            let base = 0.5 + 0.5 * (broad * 0.18 + mid * 0.34 + fine * 0.30);
             heights[y * n + x] = (base * 0.66 + stone * 0.24 + grit * 0.10).clamp(0.0, 1.0);
             pebble[y * n + x] = (stone * 0.65 + grit * 0.35).clamp(0.0, 1.0);
+            // Albedo uses only high-frequency isotropic grit (no broad/mid wave) so it cannot stripe at distance.
+            let fine01 = (0.5 + 0.5 * fine).clamp(0.0, 1.0);
+            fine_grit[y * n + x] = (0.55 * fine01 + 0.45 * pebble[y * n + x]).clamp(0.0, 1.0);
         }
     }
     let at = |x: i32, y: i32| heights[(y.rem_euclid(n as i32) as usize) * n + x.rem_euclid(n as i32) as usize];
@@ -281,8 +286,7 @@ fn terrain_pbr_texture(size: u32) -> textures::PbrSet {
             let slope = dx * NORMAL_STRENGTH * 10.0;
             let slope_up = dy_up * NORMAL_STRENGTH * 10.0;
             let nv = Vec3::new(-slope, -slope_up, 1.0).normalize();
-            let grain = (0.55 * hc + 0.45 * p).clamp(0.0, 1.0);
-            let g = 0.82 + 0.18 * grain;
+            let g = 0.91 + 0.09 * fine_grit[y as usize * n + x as usize];
             albedo.put(x as u32, y as u32, [to_srgb(g * 0.995), to_srgb(g), to_srgb(g * 0.985), 255]);
             normal.put(x as u32, y as u32, [enc(nv.x * 0.5 + 0.5), enc(nv.y * 0.5 + 0.5), enc(nv.z * 0.5 + 0.5), 255]);
             let ao = 0.80 + 0.20 * (0.45 + 0.55 * hc).clamp(0.0, 1.0);
@@ -378,7 +382,7 @@ impl TerrainScene {
         // give crisp grazing-light detail without the blurry cloth-like look of a low-frequency noise texture.
         let rock = terrain_pbr_texture(512);
         let mut desc = MaterialDesc::standard(&rock.albedo, &rock.normal, &rock.orm);
-        desc.uv_scale = 0.25; // 4 m texture repeat: 256 m origin snaps are exact integer UV multiples
+        desc.uv_scale = 0.125; // 8 m texture repeat: 256 m origin snaps are exact integer UV multiples
         desc.triplanar = true;
         desc.detail_scale = 1.5;
         desc.detail_strength = 0.35;

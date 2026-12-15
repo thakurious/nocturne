@@ -291,12 +291,30 @@ impl WorldTerrain {
     fn compute_weights(&self, x: f64, z: f64, river: &RiverSample) -> [f32; 8] {
         let mut raw = [0.0f32; 8];
         let mut fallback_weight = 0.0f64;
+        // Gentle low-frequency domain warp on biome shapes so region edges wind across terrain instead of
+        // tracing straight blueprint lines. Scaled with world extent so small maps keep proportional shapes.
+        let map_scale = (self.config.map_half_extent / 2560.0).clamp(0.25, 1.0) as f32;
+        let (wx, wz) = warp2(
+            x as f32,
+            z as f32,
+            self.seed ^ 0x18D5_0E73,
+            210.0 * map_scale,
+            1.0 / (900.0 * map_scale),
+            2,
+            0.5,
+            2.0,
+            WarpMode::Progressive,
+        );
+        let (wx, wz) = (wx as f64, wz as f64);
         for region in &self.blueprint.regions {
             if matches!(region.shape, RegionShape::GlobalBase) {
                 fallback_weight += region.weight.max(0.0) as f64;
                 continue;
             }
-            let w = region.shape.weight(x, z) * region.weight.max(0.0) as f64;
+            // Keep the Proving Ground biome boundary exact; its flat pad stays a crisp geometric pad.
+            let warp_shape = !matches!(region.profile.kind, BiomeKind::ProvingGround);
+            let (sx, sz) = if warp_shape { (wx, wz) } else { (x, z) };
+            let w = region.shape.weight(sx, sz) * region.weight.max(0.0) as f64;
             if w > 0.0 {
                 raw[region.profile.kind.index()] += w as f32;
             }

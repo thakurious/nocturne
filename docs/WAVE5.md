@@ -40,8 +40,9 @@ Backup bare repo: `/data/nocturne.git`. Tar snapshot before wave 5: `/data/kestr
 | W5-3 | `nocturne_terrain` crate (5×5 km multi-biome heightfield, f64 WorldPos, quadtree LOD meshing, worker streaming) | `docs/wave5/W5-3-tiled-terrain.md` | done (`e62640d`, 21 tests, LOD0 2.5–3.1 ms) |
 | W5-3b | `nocturne_terrain` Blueprint Bin guide hardening (cavity AO fix, SebLague macro erosion, zero-hole/hysteresis/coarsening/gen-token streaming, guide notes) | `docs/wave5/W5-3b-terrain-hardening.md` | done (`d41c67b`, 27 tests, 70 ms init, 2.0 ms LOD0) |
 | W5-3c | Live dynamic GPU streaming terrain (`Renderer::update_mesh` slot reuse + `nocturne_lab --scene terrain` captures & 180 m/s streaming bench) | `docs/wave5/W5-3c-terrain-gpu-streaming.md` | done (`15d9e95`, 132 render tests, 92.7 FPS @ 1920×1200) |
-| W5-3d | Data-driven `TerrainBlueprint` (two-part separation) + fix stalagmite mountains/erosion units, spiky dunes, circular lake/oasis, river water | `docs/wave5/W5-3d-terrain-blueprint-and-sculpt.md` | running |
-| W5-3e | Fix `shadows.rs` stale `WORLD_SLOT` shadows, full-horizon LOD4, ocean foam dots, crisp PBR material, engine `DynamicMeshPool`, `ENGINE_GUIDE` + sample | `docs/wave5/W5-3e-terrain-shadows-horizon-and-docs.md` | running |
+| W5-3d | Data-driven `TerrainBlueprint` (two-part separation) + fix stalagmite mountains/erosion units, spiky dunes, circular lake/oasis, river water | `docs/wave5/W5-3d-terrain-blueprint-and-sculpt.md` | done (`e1208d0`, 35 tests, p95 slope 30.25°, 3.2 m erosion RMS, 2nd world verified) |
+| W5-3e | Fix `shadows.rs` stale `WORLD_SLOT` shadows, full-horizon LOD4, ocean foam dots, crisp PBR material, engine `DynamicMeshPool`, `ENGINE_GUIDE` + sample | `docs/wave5/W5-3e-terrain-shadows-horizon-and-docs.md` | done (`ec5cfaf`, 134 render + 6 sample tests, full horizon, 96.6 FPS) |
+| W5-3f | Eliminate macro/micro terrain tiling patterns & domain-warp biome borders | `docs/wave5/W5-3f-terrain-tiling-and-borders.md` | done (86.14 FPS @ 1920×1200, p99 16.58 ms, all 8 captures verified) |
 
 ### Batch 2 (Planned — after Batch 1 merges)
 | ID | Task | Notes |
