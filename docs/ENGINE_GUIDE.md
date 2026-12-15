@@ -119,6 +119,14 @@ pass is in progress, `docs/WAVE4.md`).
 | `DynamicMeshPool::acquire_or_update` | `pub fn acquire_or_update(&mut self, renderer: &mut Renderer, bucket: usize, existing: Option<(MeshId, usize)>, mesh: &MeshData) -> Result<MeshId, String>` | Update a same-bucket slot in place, take a free slot from the bucket, or upload a new mesh once. |
 | `DynamicMeshPool::release` | `pub fn release(&mut self, bucket: usize, id: MeshId)` | Return an evicted slot to its bucket's free-list. |
 | `DynamicMeshPool::stats` | `pub fn stats(&self) -> DynamicMeshPoolStats` | Read allocated, reused and released counters and currently free slots. |
+| `GrassField` | `pub struct GrassField` | Camera-centred toroidal Bézier grass window: `radius_m`, `grid_n`, render-space `center_xz` and optional `Arc<GrassPatchData>`. |
+| `GrassPatchData` | `pub struct GrassPatchData` | CPU-owned grass data map (`height_density`, `color_wind`, `tip_color`, `revision`) uploaded only when `revision` changes. |
+| `Renderer::bake_impostor` | `pub fn bake_impostor(&mut self, parts: &[ImpostorBakePart], desc: &ImpostorDesc) -> Result<ImpostorId, String>` | Bake a `grid x grid` hemisphere octahedral atlas (albedo+alpha and normal+AO) from uploaded mesh/material parts. |
+| `ImpostorDesc` | `pub struct ImpostorDesc` | Bake parameters: `grid` (`3..=13`), `tile_size` (`32..=512`), `yaw_rad` and `alpha_cutoff`. |
+| `ImpostorBakePart` | `pub struct ImpostorBakePart` | One mesh + material + object-space `local` transform contributing to an impostor bake. |
+| `ImpostorMeta` | `pub struct ImpostorMeta` | Baked atlas metadata: object-space centre/radius, grid, tile size, yaw, alpha cutoff and VRAM bytes. |
+| `ImpostorInstance` | `pub struct ImpostorInstance` | Runtime billboard instance (`impostor`, `position`, `prev_position`, `scale`, `yaw`, `tint`, `fade`); `new`, `with_fade_in`, `with_fade_out`. |
+| `ImpostorId` | `pub struct ImpostorId` | Handle to a baked impostor atlas returned by `Renderer::bake_impostor`. |
 
 ### Minimal working example
 
@@ -645,6 +653,171 @@ Source: engine/samples/src/terrain_stream.rs
 - Treating `StreamConfig::max_uploads_per_frame` as the total tile budget instead of per-frame cap: streaming needs
   `unload_distance > lod_distances[4]` and a cache cap large enough for the desired ring, or tiles churn every frame
   (`engine/crates/nocturne_terrain/src/stream.rs`).
+
+---
+
+## nocturne_foliage
+
+### What it does
+
+Data-driven multi-biome vegetation for any streaming world: a `FoliageBlueprint` owns `SpeciesRule` placement windows
+(biome affinity, elevation, slope, moisture, water depth, road clearance, spacing, scale, wind, shadow and draw
+distance), per-biome `GrassBiomeRule` grass appearance/density and a seed. `scatter_tile(coord, terrain, blueprint)`
+runs a seeded Bridson Poisson-disk scatter per tile with snapshot relaxation (`relax_positions_cpu`), deterministic
+`stable_instance_id` transforms and rule-constraint evaluation against `WorldTerrain`; `FoliageCache` keys those
+`TileFoliage` results by `TileCoord` so streaming drivers regenerate identical instances after eviction.
+`FoliageBlueprint::sample_grass_at(terrain, x, z)` blends the eight biome grass rules into a `GrassSample` (ground
+height, density, blade height/width, linear base/tip RGB and wind bend) already clamped to zero on roads, pads,
+water, snow and steep slopes, ready to fill a `nocturne_render::GrassPatchData` for the GPU toroidal grass pass.
+The crate is pure CPU and depends only on `glam`, `nocturne_core` and `nocturne_terrain`; the test-ground preset
+lives in `presets` as plain data, not engine logic.
+
+### What it does not do
+
+It does not load GLB/GLTF assets or create GPU meshes/materials (use `nocturne_asset` + `nocturne_render`), does not
+bake or draw impostors (that is `nocturne_render::Renderer::bake_impostor` and `ImpostorInstance`), and does not
+create or upload the grass GPU map/textures itself (`GrassPatchData` + `GrassField` are renderer types). It does not
+simulate tree growth, wind, physics colliders or persistence: scatter is deterministic from `(seed, tile coord)` and
+recomputed on demand rather than stored on disk.
+
+### Types and functions
+
+| Name | Signature | When to use |
+|---|---|---|
+| `FoliageBlueprint` | `pub struct FoliageBlueprint` | Complete data contract: `seed`, `species: Vec<SpeciesRule>` and `grass: [GrassBiomeRule; 8]` indexed by `BiomeKind::index()`. |
+| `SpeciesRule` | `pub struct SpeciesRule` | Per-species placement/render rules (`biome_affinity`, elevation/slope/moisture/water windows, `spacing_m`, `scale_range`, `sink_m`, `wind_scale`, `casts_shadow`, `max_draw_distance_m`, optional `impostor_start_m`). |
+| `SpeciesId` | `pub struct SpeciesId` | Stable numeric species identifier used by `FoliageInstance::species`. |
+| `FoliageClass` | `pub enum FoliageClass` | Coarse class hint (`Tree`, `Shrub`, `Cactus`, `Fern`, `Rock`, `Reed`) for renderer/LOD policy. |
+| `GrassBiomeRule` | `pub struct GrassBiomeRule` | Per-biome grass density, height/width range, linear base/tip colours, wind bend and maximum slope. |
+| `GrassSample` | `pub struct GrassSample` | Blended grass result: `height_y`, `density`, `blade_height`, `blade_width`, `base_rgb`, `tip_rgb`, `wind_bend`. |
+| `FoliageInstance` | `pub struct FoliageInstance` | One scattered instance: `stable_id`, `species`, `WorldPos`, `yaw`, `tilt_x`/`tilt_z`, `scale`, `tint_shift`. |
+| `TileFoliage` | `pub struct TileFoliage` | All instances of one tile (`coord`, deterministic `instances` order). |
+| `scatter_tile` | `pub fn scatter_tile(coord: TileCoord, terrain: &WorldTerrain, blueprint: &FoliageBlueprint) -> TileFoliage` | Deterministically scatter one terrain tile (uses `terrain.config().tile_size` for the tile grid). |
+| `relax_positions_cpu` | `pub fn relax_positions_cpu(pts: &mut [Vec2], iterations: usize, initial_step: f32, decay: f32)` | Snapshot nearest-neighbour relaxation used by scatter; also available standalone. |
+| `stable_instance_id` | `pub fn stable_instance_id(seed: u64, coord: TileCoord, species: SpeciesId, local_idx: u32) -> u64` | Identity hash independent of camera/order for stable streaming state. |
+| `FoliageCache` | `pub struct FoliageCache` | Per-tile cache of `TileFoliage` results keyed by `TileCoord`. |
+| `FoliageCache::get_or_generate` | `pub fn get_or_generate(&mut self, coord: TileCoord, terrain: &WorldTerrain, blueprint: &FoliageBlueprint) -> &TileFoliage` | Return the cached tile, generating it once from `coord` when absent. |
+| `FoliageCache::retain_coords` | `pub fn retain_coords(&mut self, keep: &[TileCoord]) -> usize` | Evict cached tiles outside the desired radial set. |
+| `FoliageBlueprint::species` | `pub fn species(&self, id: SpeciesId) -> Option<&SpeciesRule>` | Look up the rule for an instance's species id. |
+| `FoliageBlueprint::sample_grass_at` | `pub fn sample_grass_at(&self, terrain: &WorldTerrain, x: f64, z: f64) -> GrassSample` | Blend biome grass rules at a world point for a GPU grass data map; density is 0 on road/pad/water/snow/steep slope. |
+| `test_ground_foliage` | `pub fn test_ground_foliage(seed: u64) -> FoliageBlueprint` | Reference multi-biome preset (14 species, 8 grass rules) for demos and tests. |
+| `empty_blueprint` | `pub fn empty_blueprint(seed: u64) -> FoliageBlueprint` | Blueprint with no species and zero grass density, convenient as a starting point. |
+
+### Minimal working example
+
+```rust
+    let terrain = sample_terrain();
+    let blueprint = sample_blueprint();
+
+    // Deterministic per-tile scatter cached by coordinate.
+    let mut cache = FoliageCache::new();
+    let coord = TileCoord::new(0, 0);
+    let tile = cache.get_or_generate(coord, &terrain, &blueprint).clone();
+    let tile_instances = tile.instances.len();
+    if tile_instances == 0 {
+        return Err(format!("sample tile {coord:?} produced no foliage instances"));
+    }
+
+    let center = tile.coord.world_center(128.0);
+    let ground_y = terrain.sample_height(center.x, center.z);
+    let camera_pos = Vec3::new(center.x as f32 + 22.0, ground_y + 2.6, center.z as f32 + 26.0);
+    let camera = Camera::look_at(camera_pos, Vec3::new(center.x as f32, ground_y + 1.8, center.z as f32), 62f32.to_radians());
+
+    // Camera-centered grass data map + GPU toroidal field.
+    let mut patch = fill_grass_patch(&terrain, &blueprint, camera_pos.x as f64, camera_pos.z as f64);
+    let grass_max_density = patch.height_density.iter().map(|t| t[1]).fold(0.0f32, f32::max);
+    patch.revision = 1;
+    let grass = GrassField {
+        radius_m: 45.0,
+        grid_n: 96,
+        center_xz: [camera_pos.x, camera_pos.z],
+        patch: Some(Arc::new(patch)),
+    };
+```
+Source: engine/samples/src/foliage_world.rs
+
+Bake an impostor atlas from uploaded parts and reference it from runtime instances:
+
+```rust
+    // Bake the synthetic tree into a hemisphere octahedral impostor atlas.
+    let bake_parts = [
+        ImpostorBakePart { mesh: trunk_mesh, material: bark_mat, local: trunk_local },
+        ImpostorBakePart { mesh: canopy_mesh, material: leaf_mat, local: canopy_local },
+    ];
+    let desc = ImpostorDesc { grid: 5, tile_size: 128, yaw_rad: 0.0, alpha_cutoff: 0.45 };
+    let impostor_id = renderer.bake_impostor(&bake_parts, &desc)?;
+    let meta = renderer.impostor_meta(impostor_id).ok_or("baked impostor has no metadata")?;
+```
+Source: engine/samples/src/foliage_world.rs
+
+Render one frame with both 3D foliage and `GrassField` + `ImpostorInstance` lists:
+
+```rust
+    let env = Environment::at_time(12.5);
+    let ui = UiDrawList::default();
+    let mut stats = FrameStats::default();
+    let mut pixels = Vec::new();
+    for frame_i in 0..2 {
+        let frame = RenderFrame {
+            camera,
+            time: frame_i as f32 / 60.0,
+            dt: 1.0 / 60.0,
+            env,
+            instances: &instances,
+            lights: &[],
+            particles: &[],
+            decals: &[],
+            lines: &[],
+            ui: &ui,
+            water: &[],
+            grass: Some(&grass),
+            impostors: &impostors,
+        };
+        let (px, st) = renderer.render_to_rgba8_with_stats(&frame);
+        pixels = px;
+        stats = st;
+    }
+```
+Source: engine/samples/src/foliage_world.rs
+
+### Units and conventions
+
+- Metres, +Y up, right-handed; `WorldTerrain` uses `f64` `WorldPos` and `TileCoord` tiles of `terrain.config().tile_size`
+  (128 m by default). Pass the same `TileCoord` convention to `scatter_tile`, `FoliageCache` and your tile streamer.
+- `biome_affinity` and `grass` are indexed by `BiomeKind::index()` in order Mountains, Forest, Desert, Grassland,
+  Coast, RiverBed, ProvingGround, Oasis; windows (`min_*`/`max_*`) are inclusive.
+- `spacing_m` is a minimum centre-to-centre Poisson radius, not mesh radius. `sink_m` buries the instance base below
+  the surface; `align_to_normal` tilts toward the terrain normal (`0` upright, `1` flush).
+- `GrassSample` colours are linear RGB; encode to `GrassPatchData` unorm8 with `(c.clamp(0.0,1.0)*255.0+0.5) as u8`.
+  `revision` must be bumped whenever the patch data changes so the renderer re-uploads the three small textures.
+- `GrassField::center_xz` and `GrassPatchData::origin_xz` are render-space relative to the floating render origin;
+  keep `origin_xz` synced when the origin snaps so world-locked blades do not slide.
+
+### Costs
+
+- A dense forest 128 m tile scatters in about 1.8 to 2.0 ms release (measured on the reference test-ground forest tile);
+  empty or Proving Ground tiles are near zero. Scatter is deterministic and can be generated on a worker thread.
+- `sample_grass_at` evaluates the full biome + height + normal stack (about 6 to 10 us per point release); a
+  128 x 128 grass map is 16,384 samples, so fill a coarse grid in parallel and upsample, or budget the fill across
+  frames (the `foliage_world` sample fills 128 x 128 directly for clarity).
+- `foliage_world` GPU unit test (`nocturne_samples`) renders 640 x 400 with 96 x 96 grass blades, 15 impostor
+  instances and a 5 x 5 x 128 baked atlas in about 0.6 s, including terrain setup; `gpu_errors == 0`.
+- `nocturne_foliage` tests run CPU-only and complete in well under a second in release mode.
+
+### Mistakes that fail silently
+
+- Using a different tile size for `TileCoord` than `terrain.config().tile_size` scatters foliage into shifted tiles
+  (empty close-ups, trees in the wrong biome); read the tile size from the terrain config.
+- Forgetting `FoliageCache::retain_coords` lets the tile map grow without bound while streaming; forgetting to
+  generate nearest-first tiles on the main thread causes visible tree pop-in after teleports.
+- Mirroring `WorldPos` into `f32` before subtracting the render origin loses precision far from the map centre;
+  always emit camera-relative transforms via `WorldPos::relative_to(render_origin)`.
+- Treating `GrassSample` density as final blade opacity: the shader already fades the outer radius; keep density 0
+  on roads/water/snow (the helper does this) or grass blades float on water and paved roads.
+- Not bumping `GrassPatchData::revision` when texel data changes leaves the GPU texture stale (old biome/road mask);
+  changing only `origin_xz` needs no revision bump and is applied through the grass uniforms.
+- Rendering a tree impostor with `with_fade_out` while its 3D mesh still uses `tint[3] = 1.0` doubles foliage
+  coverage; use complementary `mesh_alpha` with `with_fade_in(1.0 - mesh_alpha)` for a gap-free cross-fade.
 
 ---
 

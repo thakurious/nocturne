@@ -4,6 +4,7 @@
 //! processes; the files in `examples/` are thin entry points that print one JSON line and exit non-zero on error.
 
 pub mod audio_offline;
+pub mod foliage_world;
 pub mod gen_level;
 pub mod load_model;
 pub mod mini_game;

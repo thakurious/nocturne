@@ -11,16 +11,25 @@ use crate::cli::Cli;
 use crate::modes::bench::{Recorder, WARMUP_FRAMES};
 use crate::testscene::textures;
 use glam::{Mat4, Vec2, Vec3};
+use nocturne_asset::{build_lods, load_glb_file, model_bounds, LodSettings};
 use nocturne_core::time::FixedStep;
 use nocturne_core::{TextureData, TextureKind};
+use nocturne_foliage::{test_ground_foliage, FoliageBlueprint, FoliageCache, GrassSample, SpeciesId};
 use nocturne_procgen::noise::{pfbm2xy, pworley2xy};
 use nocturne_render::*;
 use nocturne_terrain::{
     OriginShifter, StreamConfig, StreamStats, TerrainConfig, TerrainStreamer, TileCoord, WorldPos, WorldTerrain, MAX_LOD,
 };
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const GRASS_RADIUS_M: f32 = 55.0;
+const GRASS_GRID_N: u32 = 208;
+const GRASS_MAP_SIZE: u32 = 128;
+const GRASS_SPAN_M: f32 = 160.0;
+const GRASS_REBUILD_DIST_M: f64 = 18.0;
 
 /// One named camera shot. `eye_xz`/`target_xz` are world metres; the heights are evaluated against
 /// `WorldTerrain::sample_height` each time so a camera never starts underground.
@@ -98,6 +107,38 @@ pub const VIEWS: &[TerrainView] = &[
         target_dy: 5.0,
         fov_deg: 66.0,
     },
+    TerrainView {
+        name: "forest_floor",
+        eye_xz: (-264.0, -1400.0),
+        eye_dy: 3.2,
+        target_xz: (-600.0, -1700.0),
+        target_dy: 2.5,
+        fov_deg: 68.0,
+    },
+    TerrainView {
+        name: "grassland_low",
+        eye_xz: (-1400.0, 1000.0),
+        eye_dy: 2.2,
+        target_xz: (-1900.0, 300.0),
+        target_dy: 10.0,
+        fov_deg: 66.0,
+    },
+    TerrainView {
+        name: "desert_close",
+        eye_xz: (1900.0, 180.0),
+        eye_dy: 3.5,
+        target_xz: (1640.0, -70.0),
+        target_dy: 2.0,
+        fov_deg: 64.0,
+    },
+    TerrainView {
+        name: "mountain_pines",
+        eye_xz: (-1250.0, -1250.0),
+        eye_dy: 6.0,
+        target_xz: (-1750.0, -1750.0),
+        target_dy: 35.0,
+        fov_deg: 66.0,
+    },
 ];
 
 impl TerrainView {
@@ -140,6 +181,23 @@ pub struct ActiveTile {
     pub mesh: MeshId,
     pub lod: u8,
     pub origin: WorldPos,
+}
+
+struct AssetPart {
+    mesh: MeshId,
+    material: MaterialId,
+    local: Mat4,
+    has_wind: bool,
+}
+
+struct LoadedAsset {
+    parts: Vec<AssetPart>,
+}
+
+#[derive(Clone, Copy)]
+struct SpeciesAsset {
+    asset: usize,
+    impostor: Option<ImpostorId>,
 }
 
 /// Fixed-capacity GPU tile pool: one free-list per LOD, in-place mesh updates, camera-relative transforms.
@@ -317,6 +375,22 @@ pub struct TerrainScene {
     pub pool: GpuTerrainPool,
     pub material: MaterialId,
     instances: Vec<MeshInstance>,
+    impostors: Vec<ImpostorInstance>,
+    blueprint: FoliageBlueprint,
+    foliage_cache: FoliageCache,
+    foliage_assets: Vec<LoadedAsset>,
+    species_assets: HashMap<SpeciesId, SpeciesAsset>,
+    pub impostor_species: usize,
+    prev_render_origin: WorldPos,
+    grass_patch: Arc<GrassPatchData>,
+    grass_field: GrassField,
+    grass_patch_world_origin: (f64, f64),
+    grass_patch_valid: bool,
+    grass_revision: u64,
+    pub grass_rebuilds: u64,
+    pub last_foliage_instances: usize,
+    pub last_foliage_tiles: usize,
+    pub last_impostor_instances: usize,
     water: Vec<WaterBody>,
     water_world: Vec<WaterWorld>,
     ui: UiDrawList,
@@ -325,6 +399,15 @@ pub struct TerrainScene {
     focus: WorldPos,
     /// Time spent inside the streaming/upload step of the latest frame (ms), for the bench `peak_upload_ms`.
     pub last_stream_ms: f32,
+}
+
+fn workspace_asset_root() -> PathBuf {
+    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if manifest_root.join("assets").is_dir() {
+        manifest_root
+    } else {
+        std::env::current_dir().unwrap_or(manifest_root)
+    }
 }
 
 impl TerrainScene {
@@ -378,6 +461,37 @@ impl TerrainScene {
         }
         water_world.extend(bounded.into_iter().take(MAX_BOUNDED_WATER_BODIES).map(|(_, w)| w));
         let pool = GpuTerrainPool::new(terrain, stream_config(), initial_focus);
+        let initial_origin = pool.shifter.origin();
+
+        // Multi-biome foliage assets: deduplicate shared GLBs (Granite Boulder), reserve the hero texture arrays
+        // once, then upload every part and bake one hemisphere impostor atlas for each tree species asset.
+        let blueprint = test_ground_foliage(42);
+        let asset_root = workspace_asset_root();
+        let mut unique_paths: Vec<String> = Vec::new();
+        let mut path_index: HashMap<String, usize> = HashMap::new();
+        let mut species_asset_idx: HashMap<SpeciesId, usize> = HashMap::new();
+        for rule in &blueprint.species {
+            let idx = match path_index.get(&rule.asset_rel_path) {
+                Some(&i) => i,
+                None => {
+                    let i = unique_paths.len();
+                    unique_paths.push(rule.asset_rel_path.clone());
+                    path_index.insert(rule.asset_rel_path.clone(), i);
+                    i
+                }
+            };
+            species_asset_idx.insert(rule.id, idx);
+        }
+        let mut models = Vec::with_capacity(unique_paths.len());
+        let mut total_mats: u32 = 0;
+        for rel in &unique_paths {
+            let path = asset_root.join(rel);
+            let model = load_glb_file(&path).unwrap_or_else(|e| panic!("terrain foliage asset {}: {e}", path.display()));
+            total_mats += model.materials.len() as u32;
+            models.push(model);
+        }
+        renderer.reserve_materials(4);
+        renderer.reserve_hero_materials(total_mats);
         // Tileable 512 px rock/soil micro-relief: vertex biome colours carry the biome look, the normal and ORM
         // give crisp grazing-light detail without the blurry cloth-like look of a low-frequency noise texture.
         let rock = terrain_pbr_texture(512);
@@ -388,15 +502,118 @@ impl TerrainScene {
         desc.detail_strength = 0.35;
         desc.height_scale = 0.0; // skip parallax on full-screen terrain
         let material = renderer.create_material(&desc);
+
+        let mut foliage_assets = Vec::with_capacity(models.len());
+        let mut asset_impostors: Vec<Option<ImpostorId>> = vec![None; models.len()];
+        for (asset_idx, model) in models.iter().enumerate() {
+            let bounds = model_bounds(model);
+            let cx = 0.5 * (bounds.min.x + bounds.max.x);
+            let cz = 0.5 * (bounds.min.z + bounds.max.z);
+            let placement = Mat4::from_translation(Vec3::new(-cx, -bounds.min.y, -cz));
+            let mat_ids: Vec<MaterialId> = model
+                .materials
+                .iter()
+                .map(|m| {
+                    renderer.create_imported_material(&ImportedMaterialDesc {
+                        albedo: m.albedo.as_ref(),
+                        normal: m.normal.as_ref(),
+                        orm: m.orm.as_ref(),
+                        base_color: m.base_color,
+                        roughness: m.roughness,
+                        metallic: m.metallic,
+                        emissive: m.emissive,
+                        alpha_cutoff: m.alpha_cutoff,
+                        double_sided: m.double_sided,
+                    })
+                })
+                .collect();
+            let mut parts = Vec::with_capacity(model.parts.len());
+            let lod_settings = LodSettings { ratios: vec![0.5, 0.22, 0.09, 0.035], max_error: 0.03, lock_border: false };
+            for part in &model.parts {
+                // Upload LOD0 plus simplified levels: the renderer picks a level per instance from projected
+                // screen-space error, keeping full-detail trees close to the camera and distant 3D crowns cheap.
+                let lods = build_lods(&part.mesh, &lod_settings);
+                let lod_refs: Vec<&nocturne_core::MeshData> = lods.iter().map(|l| &l.mesh).collect();
+                let mesh = if lods.len() > 1 { renderer.upload_mesh_lods(&lod_refs) } else { renderer.upload_mesh(&part.mesh) };
+                let material = mat_ids
+                    .get(part.material)
+                    .or_else(|| mat_ids.first())
+                    .copied()
+                    .unwrap_or_else(|| panic!("imported foliage model {} has no material", unique_paths[asset_idx]));
+                parts.push(AssetPart { mesh, material, local: placement * part.local.matrix(), has_wind: part.has_wind });
+            }
+            let needs_impostor = blueprint
+                .species
+                .iter()
+                .any(|r| species_asset_idx.get(&r.id) == Some(&asset_idx) && r.impostor_start_m.is_some());
+            if needs_impostor && !parts.is_empty() {
+                let bake_parts: Vec<ImpostorBakePart> = parts
+                    .iter()
+                    .map(|p| ImpostorBakePart { mesh: p.mesh, material: p.material, local: p.local })
+                    .collect();
+                match renderer.bake_impostor(
+                    &bake_parts,
+                    &ImpostorDesc { grid: 5, tile_size: 128, yaw_rad: 0.0, alpha_cutoff: 0.45 },
+                ) {
+                    Ok(id) => {
+                        eprintln!("[terrain] baked impostor {} for {}", id.0, unique_paths[asset_idx]);
+                        asset_impostors[asset_idx] = Some(id);
+                    }
+                    Err(e) => eprintln!("[terrain] impostor bake failed for {}: {e}", unique_paths[asset_idx]),
+                }
+            }
+            foliage_assets.push(LoadedAsset { parts });
+        }
+        let mut species_assets = HashMap::with_capacity(blueprint.species.len());
+        let mut impostor_species = 0usize;
+        for rule in &blueprint.species {
+            let asset_idx = species_asset_idx[&rule.id];
+            let impostor = if rule.impostor_start_m.is_some() { asset_impostors[asset_idx] } else { None };
+            if impostor.is_some() {
+                impostor_species += 1;
+            }
+            species_assets.insert(rule.id, SpeciesAsset { asset: asset_idx, impostor });
+        }
+        eprintln!(
+            "[terrain] foliage: {} species, {} unique assets, {} materials, {} impostor species",
+            blueprint.species.len(),
+            foliage_assets.len(),
+            total_mats,
+            impostor_species
+        );
+
+        let grass_patch = Arc::new(GrassPatchData::new(GRASS_MAP_SIZE, [0.0, 0.0], GRASS_SPAN_M));
+        let grass_field = GrassField {
+            radius_m: GRASS_RADIUS_M,
+            grid_n: GRASS_GRID_N,
+            center_xz: [0.0, 0.0],
+            patch: None,
+        };
         Self {
             pool,
             material,
             instances: Vec::new(),
+            impostors: Vec::new(),
+            blueprint,
+            foliage_cache: FoliageCache::new(),
+            foliage_assets,
+            species_assets,
+            impostor_species,
+            prev_render_origin: initial_origin,
+            grass_patch,
+            grass_field,
+            grass_patch_world_origin: (0.0, 0.0),
+            grass_patch_valid: false,
+            grass_revision: 0,
+            grass_rebuilds: 0,
+            last_foliage_instances: 0,
+            last_foliage_tiles: 0,
+            last_impostor_instances: 0,
             water: Vec::new(),
             water_world,
             ui: UiDrawList::default(),
             time_of_day,
-            render_origin: WorldPos::ORIGIN,
+            render_origin: initial_origin,
             focus: initial_focus,
             last_stream_ms: 0.0,
         }
@@ -433,25 +650,234 @@ impl TerrainScene {
         self.time_of_day
     }
 
-    /// Synchronously pull every desired tile for `focus` into the GPU pool (capture only; the bench streams live).
+    fn max_foliage_radius(&self) -> f32 {
+        self.blueprint.species.iter().map(|s| s.max_draw_distance_m).fold(0.0f32, f32::max)
+    }
+
+    /// Foliage tiles within `radius` metres of the camera XZ, clipped to the terrain map and sorted nearest-first.
+    /// `scatter_tile` lays tiles out on the terrain's `config().tile_size` grid (128 m by default).
+    fn foliage_tile_list(&self, cam_x: f64, cam_z: f64, radius: f64) -> Vec<(f64, TileCoord)> {
+        let half = self.pool.terrain.config().map_half_extent;
+        let tile = self.pool.terrain.config().tile_size;
+        let min_tx = (-half / tile).floor() as i32;
+        let max_tx = (half / tile).ceil() as i32 - 1;
+        let min_tz = min_tx;
+        let max_tz = max_tx;
+        let r2 = radius * radius;
+        let mut out = Vec::new();
+        for tz in min_tz..=max_tz {
+            for tx in min_tx..=max_tx {
+                let cx = (tx as f64 + 0.5) * tile;
+                let cz = (tz as f64 + 0.5) * tile;
+                let dx = cx - cam_x;
+                let dz = cz - cam_z;
+                let d2 = dx * dx + dz * dz;
+                if d2 <= r2 {
+                    out.push((d2, TileCoord::new(tx, tz)));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        out
+    }
+
+    /// Populate missing foliage tiles near `focus`. Prewarm generates every desired tile synchronously so captures
+    /// never show missing trees; live frames generate at most one nearest missing tile so scatter time stays bounded.
+    fn update_foliage_tiles(&mut self, focus: WorldPos, all: bool) {
+        let max_radius = self.max_foliage_radius() as f64;
+        let desired = self.foliage_tile_list(focus.x, focus.z, max_radius + 200.0);
+        if all {
+            for (_, coord) in &desired {
+                if self.foliage_cache.get(*coord).is_none() {
+                    let _ = self.foliage_cache.get_or_generate(*coord, self.pool.terrain.as_ref(), &self.blueprint);
+                }
+            }
+        } else {
+            let missing = desired
+                .iter()
+                .find(|(_, coord)| self.foliage_cache.get(*coord).is_none())
+                .map(|(_, coord)| *coord);
+            if let Some(coord) = missing {
+                let _ = self.foliage_cache.get_or_generate(coord, self.pool.terrain.as_ref(), &self.blueprint);
+            }
+        }
+        let keep: Vec<TileCoord> = self
+            .foliage_tile_list(focus.x, focus.z, max_radius + 320.0)
+            .into_iter()
+            .map(|(_, coord)| coord)
+            .collect();
+        self.foliage_cache.retain_coords(&keep);
+    }
+
+    fn rebuild_grass_patch(&mut self, cam_world: WorldPos) {
+        let center_x = (cam_world.x / 4.0).round() * 4.0;
+        let center_z = (cam_world.z / 4.0).round() * 4.0;
+        let span = GRASS_SPAN_M as f64;
+        let origin_x = center_x - 0.5 * span;
+        let origin_z = center_z - 0.5 * span;
+        let n = GRASS_MAP_SIZE as usize;
+        let mut patch = GrassPatchData::new(GRASS_MAP_SIZE, [0.0, 0.0], GRASS_SPAN_M);
+        self.grass_revision += 1;
+        patch.revision = self.grass_revision;
+        let terrain = self.pool.terrain.as_ref();
+        let blueprint = &self.blueprint;
+        let enc = |c: f32| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        // `sample_grass_at` evaluates the full biome/height/normal stack (~6-10 us), so 16k direct samples would
+        // stall a moving camera. Sample a 32 x 32 world grid in four parallel row strips (256 samples/thread,
+        // ~2 ms) and bilinearly upsample every field to the 128 x 128 GPU data map: height, density, blade size,
+        // base/tip colour and wind all vary smoothly across a 5 m cell, while the shader itself bilinearly filters.
+        const SAMPLE_N: usize = 32;
+        let sample_texel_m = span / SAMPLE_N as f64;
+        let blank = GrassSample {
+            height_y: 0.0,
+            density: 0.0,
+            blade_height: 0.0,
+            blade_width: 0.0,
+            base_rgb: [0.0; 3],
+            tip_rgb: [0.0; 3],
+            wind_bend: 0.0,
+        };
+        let mut coarse = vec![blank; SAMPLE_N * SAMPLE_N];
+        const STRIPS: usize = 4;
+        let coarse_rows = SAMPLE_N / STRIPS;
+        std::thread::scope(|scope| {
+            for (strip, rows) in coarse.chunks_mut(coarse_rows * SAMPLE_N).enumerate() {
+                let row_start = strip * coarse_rows;
+                scope.spawn(move || {
+                    for local_row in 0..coarse_rows {
+                        let iz = row_start + local_row;
+                        let wz = origin_z + (iz as f64 + 0.5) * sample_texel_m;
+                        for ix in 0..SAMPLE_N {
+                            let wx = origin_x + (ix as f64 + 0.5) * sample_texel_m;
+                            rows[local_row * SAMPLE_N + ix] = blueprint.sample_grass_at(terrain, wx, wz);
+                        }
+                    }
+                });
+            }
+        });
+        let rows_per_strip = n / STRIPS;
+        let coarse = &coarse;
+        std::thread::scope(|scope| {
+            let hd_strips = patch.height_density.chunks_mut(rows_per_strip * n);
+            let cw_strips = patch.color_wind.chunks_mut(rows_per_strip * n);
+            let tip_strips = patch.tip_color.chunks_mut(rows_per_strip * n);
+            for (strip, ((hd, cw), tip)) in hd_strips.zip(cw_strips).zip(tip_strips).enumerate() {
+                let row_start = strip * rows_per_strip;
+                let coarse = &*coarse;
+                scope.spawn(move || {
+                    let scale = SAMPLE_N as f32 / n as f32;
+                    let max_g = (SAMPLE_N - 1) as f32;
+                    for local_row in 0..rows_per_strip {
+                        let iz = row_start + local_row;
+                        let gz = ((iz as f32 + 0.5) * scale - 0.5).clamp(0.0, max_g);
+                        let z0 = gz.floor() as usize;
+                        let z1 = (z0 + 1).min(SAMPLE_N - 1);
+                        let fz = gz - z0 as f32;
+                        for ix in 0..n {
+                            let gx = ((ix as f32 + 0.5) * scale - 0.5).clamp(0.0, max_g);
+                            let x0 = gx.floor() as usize;
+                            let x1 = (x0 + 1).min(SAMPLE_N - 1);
+                            let fx = gx - x0 as f32;
+                            let g00 = coarse[z0 * SAMPLE_N + x0];
+                            let g10 = coarse[z0 * SAMPLE_N + x1];
+                            let g01 = coarse[z1 * SAMPLE_N + x0];
+                            let g11 = coarse[z1 * SAMPLE_N + x1];
+                            let bilerp = |a: f32, b: f32, c: f32, d: f32| -> f32 {
+                                let top = a + (b - a) * fx;
+                                let bot = c + (d - c) * fx;
+                                top + (bot - top) * fz
+                            };
+                            let i = local_row * n + ix;
+                            hd[i] = [
+                                bilerp(g00.height_y, g10.height_y, g01.height_y, g11.height_y),
+                                bilerp(g00.density, g10.density, g01.density, g11.density),
+                                bilerp(g00.blade_height, g10.blade_height, g01.blade_height, g11.blade_height),
+                                bilerp(g00.blade_width, g10.blade_width, g01.blade_width, g11.blade_width),
+                            ];
+                            let base = [
+                                bilerp(g00.base_rgb[0], g10.base_rgb[0], g01.base_rgb[0], g11.base_rgb[0]),
+                                bilerp(g00.base_rgb[1], g10.base_rgb[1], g01.base_rgb[1], g11.base_rgb[1]),
+                                bilerp(g00.base_rgb[2], g10.base_rgb[2], g01.base_rgb[2], g11.base_rgb[2]),
+                            ];
+                            let tip_rgb = [
+                                bilerp(g00.tip_rgb[0], g10.tip_rgb[0], g01.tip_rgb[0], g11.tip_rgb[0]),
+                                bilerp(g00.tip_rgb[1], g10.tip_rgb[1], g01.tip_rgb[1], g11.tip_rgb[1]),
+                                bilerp(g00.tip_rgb[2], g10.tip_rgb[2], g01.tip_rgb[2], g11.tip_rgb[2]),
+                            ];
+                            let wind = bilerp(g00.wind_bend, g10.wind_bend, g01.wind_bend, g11.wind_bend);
+                            cw[i] = [enc(base[0]), enc(base[1]), enc(base[2]), enc(wind)];
+                            tip[i] = [enc(tip_rgb[0]), enc(tip_rgb[1]), enc(tip_rgb[2]), 255];
+                        }
+                    }
+                });
+            }
+        });
+        self.grass_patch = Arc::new(patch);
+        self.grass_patch_world_origin = (origin_x, origin_z);
+        self.grass_patch_valid = true;
+        self.grass_rebuilds += 1;
+    }
+
+    /// Rebuild the camera-centered grass data map only when the camera has left its 18 m patch radius, then sync
+    /// `origin_xz` to the current render origin so the toroidal grass stays world-locked across origin snaps.
+    fn update_grass(&mut self, cam_world: WorldPos, origin: WorldPos, cam_rel: Vec3) {
+        let needs_rebuild = if !self.grass_patch_valid {
+            true
+        } else {
+            let cx = self.grass_patch_world_origin.0 + 0.5 * GRASS_SPAN_M as f64;
+            let cz = self.grass_patch_world_origin.1 + 0.5 * GRASS_SPAN_M as f64;
+            (cam_world.x - cx).hypot(cam_world.z - cz) > GRASS_REBUILD_DIST_M
+        };
+        if needs_rebuild {
+            self.rebuild_grass_patch(cam_world);
+        }
+        self.grass_field.patch = None;
+        let origin_xz = [
+            (self.grass_patch_world_origin.0 - origin.x) as f32,
+            (self.grass_patch_world_origin.1 - origin.z) as f32,
+        ];
+        if let Some(patch) = Arc::get_mut(&mut self.grass_patch) {
+            if patch.origin_xz != origin_xz {
+                patch.origin_xz = origin_xz;
+            }
+        } else {
+            let mut copy = (*self.grass_patch).clone();
+            copy.origin_xz = origin_xz;
+            self.grass_revision += 1;
+            copy.revision = self.grass_revision;
+            self.grass_patch = Arc::new(copy);
+        }
+        self.grass_field.center_xz = [cam_rel.x, cam_rel.z];
+        self.grass_field.patch = Some(self.grass_patch.clone());
+    }
+
+    /// Synchronously pull every desired tile for `focus` into the GPU pool and foliage cache (capture only; the
+    /// live bench streams terrain and foliage at its per-frame budget).
     pub fn prewarm(&mut self, renderer: &mut Renderer, focus: WorldPos, max_wait: Duration) -> StreamStats {
         let deadline = Instant::now() + max_wait;
         const MAX_STEPS: usize = 1200;
+        let mut last = self.pool.streamer.stats();
         for _ in 0..MAX_STEPS {
             let stats = self.pool.step(renderer, focus);
+            last = stats;
             if stats.pending_jobs == 0 && stats.ready_backlog == 0 {
-                return stats;
+                break;
             }
             if Instant::now() >= deadline {
                 eprintln!(
                     "[terrain] prewarm timed out: {} active tiles, {} pending jobs, {} backlog",
                     stats.active_tiles, stats.pending_jobs, stats.ready_backlog
                 );
-                return stats;
+                break;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        self.pool.streamer.stats()
+        self.update_foliage_tiles(focus, true);
+        let origin = self.pool.shifter.origin();
+        let cam_rel = focus.relative_to(origin);
+        self.update_grass(focus, origin, cam_rel);
+        self.last_foliage_tiles = self.foliage_cache.active_tiles();
+        last
     }
 
     /// Stream around the camera, update the floating origin, water planes and instances, then build the frame.
@@ -460,6 +886,7 @@ impl TerrainScene {
         let t0 = Instant::now();
         let _stats = self.pool.step(renderer, focus);
         self.last_stream_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        self.update_foliage_tiles(focus, false);
         self.focus = focus;
         let shifted = self.pool.rebuild_instances(focus, self.material, &mut self.instances);
         if shifted {
@@ -467,9 +894,39 @@ impl TerrainScene {
             // WORLD_SLOT) so neither smears or keeps stale casters across the cut.
             renderer.reset_history();
         }
-        self.render_origin = self.pool.shifter.origin();
+        let origin = self.pool.shifter.origin();
+        let prev_origin = self.prev_render_origin;
+        self.render_origin = origin;
+        let rel_pos = WorldPos::from_vec3(camera_world.pos).relative_to(origin);
+        self.impostors.clear();
+        let mut foliage_count = 0usize;
+        let max_radius = self.max_foliage_radius() as f64;
+        let mut coords: Vec<TileCoord> = self
+            .foliage_tile_list(focus.x, focus.z, max_radius + 320.0)
+            .into_iter()
+            .map(|(_, coord)| coord)
+            .collect();
+        coords.sort_unstable();
+        emit_foliage(
+            &self.foliage_cache,
+            &self.blueprint,
+            &self.species_assets,
+            &self.foliage_assets,
+            &coords,
+            origin,
+            prev_origin,
+            rel_pos,
+            shifted,
+            &mut self.instances,
+            &mut self.impostors,
+            &mut foliage_count,
+        );
+        self.prev_render_origin = origin;
+        self.last_foliage_instances = foliage_count;
+        self.last_foliage_tiles = self.foliage_cache.active_tiles();
+        self.last_impostor_instances = self.impostors.len();
         self.build_water();
-        let rel_pos = WorldPos::from_vec3(camera_world.pos).relative_to(self.render_origin);
+        self.update_grass(focus, origin, rel_pos);
         let camera = Camera { pos: rel_pos, ..camera_world };
         RenderFrame {
             camera,
@@ -483,8 +940,8 @@ impl TerrainScene {
             lines: &[],
             ui: &self.ui,
             water: &self.water,
-            grass: None,
-            impostors: &[],
+            grass: Some(&self.grass_field),
+            impostors: &self.impostors,
         }
     }
 
@@ -504,6 +961,104 @@ impl TerrainScene {
                 let mut pond = WaterBody::pond(w.level, center, w.half_extent, w.depth);
                 pond.wave_scale = w.wave_scale;
                 self.water.push(pond);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_foliage(
+    cache: &FoliageCache,
+    blueprint: &FoliageBlueprint,
+    species_assets: &HashMap<SpeciesId, SpeciesAsset>,
+    assets: &[LoadedAsset],
+    coords: &[TileCoord],
+    origin: WorldPos,
+    prev_origin: WorldPos,
+    cam_rel: Vec3,
+    shifted: bool,
+    instances: &mut Vec<MeshInstance>,
+    impostors: &mut Vec<ImpostorInstance>,
+    foliage_count: &mut usize,
+) {
+    for &coord in coords {
+        let Some(tile) = cache.get(coord) else { continue };
+        for inst in &tile.instances {
+            let Some(rule) = blueprint.species(inst.species) else { continue };
+            let Some(asset_ref) = species_assets.get(&inst.species) else { continue };
+            let Some(asset) = assets.get(asset_ref.asset) else { continue };
+            let rel = inst.world_pos.relative_to(origin);
+            let prev_rel = if shifted { rel } else { inst.world_pos.relative_to(prev_origin) };
+            let dist = (rel - cam_rel).length();
+            if !dist.is_finite() || dist >= rule.max_draw_distance_m {
+                continue;
+            }
+            let s = inst.tint_shift * 0.07;
+            let rgb = [1.0 + s * 0.6, 1.0 + s, 1.0 - s * 0.5];
+            let rot_scale = Mat4::from_rotation_z(inst.tilt_z)
+                * Mat4::from_rotation_x(inst.tilt_x)
+                * Mat4::from_rotation_y(inst.yaw)
+                * Mat4::from_scale(Vec3::splat(inst.scale));
+            let base = Mat4::from_translation(rel) * rot_scale;
+            let prev_base = Mat4::from_translation(prev_rel) * rot_scale;
+            if let (Some(imp_start), Some(impostor_id)) = (rule.impostor_start_m, asset_ref.impostor) {
+                // The imported tree GLBs are dense (40k-220k triangles); cap the 3D->impostor hand-off at 40 m
+                // (24 m complementary screen-door band 28..52 m) where one 128 px atlas tile still matches the
+                // on-screen texel density, keeping dense forests above 60 FPS while close-ups keep full 3D crowns.
+                let imp_start = imp_start.min(40.0);
+                let x0 = (imp_start - 12.0).max(20.0);
+                let x1 = imp_start + 12.0;
+                if dist < x1 {
+                    let mesh_alpha = ((x1 - dist) / (x1 - x0)).clamp(0.0, 1.0);
+                    for part in &asset.parts {
+                        let mut mi = MeshInstance::new(part.mesh, part.material, base * part.local);
+                        mi.prev_transform = prev_base * part.local;
+                        mi.tint = [rgb[0], rgb[1], rgb[2], mesh_alpha];
+                        let mut flags = InstanceFlags::NONE;
+                        if rule.casts_shadow && dist < 145.0 {
+                            flags = flags | InstanceFlags::CAST_SHADOW;
+                        }
+                        if part.has_wind && rule.wind_scale > 0.01 && dist < 110.0 {
+                            flags = flags | InstanceFlags::WIND;
+                        }
+                        mi.flags = flags;
+                        if mesh_alpha > 1e-3 {
+                            instances.push(mi);
+                            *foliage_count += 1;
+                        }
+                    }
+                }
+                if dist > x0 {
+                    let mut imp = ImpostorInstance::new(impostor_id, rel, inst.scale, inst.yaw);
+                    imp.prev_position = prev_rel;
+                    imp.tint = rgb;
+                    if dist < x1 {
+                        imp = imp.with_fade_in(((dist - x0) / (x1 - x0)).clamp(0.0, 1.0));
+                    } else if dist > rule.max_draw_distance_m - 35.0 {
+                        imp = imp.with_fade_out(((rule.max_draw_distance_m - dist) / 35.0).clamp(0.0, 1.0));
+                    }
+                    impostors.push(imp);
+                }
+            } else {
+                let alpha = ((rule.max_draw_distance_m - dist) / 20.0).clamp(0.0, 1.0);
+                if alpha <= 1e-3 {
+                    continue;
+                }
+                for part in &asset.parts {
+                    let mut mi = MeshInstance::new(part.mesh, part.material, base * part.local);
+                    mi.prev_transform = prev_base * part.local;
+                    mi.tint = [rgb[0], rgb[1], rgb[2], alpha];
+                    let mut flags = InstanceFlags::NONE;
+                    if rule.casts_shadow && dist < 120.0 {
+                        flags = flags | InstanceFlags::CAST_SHADOW;
+                    }
+                    if part.has_wind && rule.wind_scale > 0.01 && dist < 85.0 {
+                        flags = flags | InstanceFlags::WIND;
+                    }
+                    mi.flags = flags;
+                    instances.push(mi);
+                    *foliage_count += 1;
+                }
             }
         }
     }
@@ -598,11 +1153,20 @@ pub fn run_capture(cli: &Cli, view_names: &[String], out: &std::path::Path, warm
     settings.auto_exposure = false;
     cli.apply_overrides(&mut settings);
     settings.dynamic_resolution = false;
+    let motion_frames: usize = std::env::var("NOCTURNE_TERRAIN_MOTION_FRAMES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(1);
     let gpu = create_device(None)?;
     let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, w, h, settings);
     let mut scene = TerrainScene::new(&mut renderer, cli.time_of_day.unwrap_or(10.0));
+    let terrain = scene.pool.terrain.clone();
     let mut step = FixedStep::manual(1);
     for name in view_names {
+        let view_def = VIEWS
+            .iter()
+            .find(|v| v.name == name.as_str())
+            .ok_or_else(|| format!("unknown view '{name}' (see --list-views)"))?;
         let cam = scene.select_view(name).ok_or_else(|| format!("unknown view '{name}' (see --list-views)"))?;
         let focus = WorldPos::from_vec3(cam.pos);
         let stats = scene.prewarm(&mut renderer, focus, Duration::from_secs(6));
@@ -633,9 +1197,49 @@ pub fn run_capture(cli: &Cli, view_names: &[String], out: &std::path::Path, warm
             st.instances_drawn,
             st.instances_culled
         );
+        println!(
+            "  foliage {}: {} foliage tiles, {} 3D foliage instances, {} impostor instances, {} grass blades, {} grass rebuilds",
+            name,
+            scene.last_foliage_tiles,
+            scene.last_foliage_instances,
+            scene.last_impostor_instances,
+            GRASS_GRID_N * GRASS_GRID_N,
+            scene.grass_rebuilds
+        );
         let path = out.join(format!("{name}.png"));
         crate::modes::capture::write_png(&path, w, h, &px)?;
         println!("captured {} ({}x{}) -> {}", name, w, h, path.display());
+        if motion_frames > 1 {
+            let dx = view_def.target_xz.0 - view_def.eye_xz.0;
+            let dz = view_def.target_xz.1 - view_def.eye_xz.1;
+            let len = (dx * dx + dz * dz).sqrt().max(1e-6);
+            let (fwd_x, fwd_z) = (dx / len, dz / len);
+            let (mut wx, mut wz) = view_def.eye_xz;
+            let target_h = terrain.sample_height(view_def.target_xz.0, view_def.target_xz.1);
+            let target = Vec3::new(view_def.target_xz.0 as f32, target_h + view_def.target_dy, view_def.target_xz.1 as f32);
+            for k in 0..motion_frames {
+                let (cam_k, t_k) = if k == 0 {
+                    (cam, t)
+                } else {
+                    wx += fwd_x * 1.2;
+                    wz += fwd_z * 1.2;
+                    step.advance(0.0);
+                    step.advance(0.0);
+                    let eye_h = terrain.sample_height(wx, wz);
+                    let eye = Vec3::new(wx as f32, eye_h + view_def.eye_dy, wz as f32);
+                    let cam_k = Camera::look_at(eye, target, view_def.fov_deg.to_radians());
+                    scene.prewarm(&mut renderer, WorldPos::from_vec3(cam_k.pos), Duration::from_secs(2));
+                    (cam_k, step.sim_time() as f32)
+                };
+                let px_k = {
+                    let f = scene.frame(&mut renderer, cam_k, 1.0, t_k, step.dt());
+                    renderer.render_to_rgba8(&f)
+                };
+                let mpath = out.join(format!("{name}_f{k:02}.png"));
+                crate::modes::capture::write_png(&mpath, w, h, &px_k)?;
+                println!("  motion {} f{:02} -> {}", name, k, mpath.display());
+            }
+        }
     }
     let errs = gpu.errors();
     if errs > 0 {
@@ -673,6 +1277,8 @@ pub fn run_bench(cli: &Cli, seconds: f32) -> Result<(), String> {
     let mut rec = Recorder::default();
     let mut render_size = (0, 0);
     let mut active_sum = 0.0f64;
+    let mut foliage_mesh_sum = 0.0f64;
+    let mut impostor_sum = 0.0f64;
     let mut active_n = 0usize;
     let mut peak_upload_ms = 0.0f32;
     const MAX_IN_FLIGHT: usize = 2;
@@ -708,6 +1314,8 @@ pub fn run_bench(cli: &Cli, seconds: f32) -> Result<(), String> {
         render_size = stats.render_size;
         if fi >= WARMUP_FRAMES {
             active_sum += scene.pool.active_len() as f64;
+            foliage_mesh_sum += scene.last_foliage_instances as f64;
+            impostor_sum += scene.last_impostor_instances as f64;
             active_n += 1;
             peak_upload_ms = peak_upload_ms.max(scene.last_stream_ms);
         }
@@ -718,16 +1326,24 @@ pub fn run_bench(cli: &Cli, seconds: f32) -> Result<(), String> {
     }
     let errs = gpu.errors();
     let active_avg = if active_n > 0 { active_sum / active_n as f64 } else { 0.0 };
+    let foliage_mesh_avg = if active_n > 0 { foliage_mesh_sum / active_n as f64 } else { 0.0 };
+    let impostor_avg = if active_n > 0 { impostor_sum / active_n as f64 } else { 0.0 };
     let mesh_stats = scene.pool.mesh_stats();
     let extra = format!(
-        "\"terrain_streaming\": {{\"active_tiles_avg\": {:.1}, \"tiles_uploaded\": {}, \"tiles_reused\": {}, \"tiles_evicted\": {}, \"origin_shifts\": {}, \"mesh_pool_count\": {}, \"peak_upload_ms\": {:.3}}}",
+        "\"terrain_streaming\": {{\"active_tiles_avg\": {:.1}, \"tiles_uploaded\": {}, \"tiles_reused\": {}, \"tiles_evicted\": {}, \"origin_shifts\": {}, \"mesh_pool_count\": {}, \"peak_upload_ms\": {:.3}}}, \"foliage\": {{\"tiles_cached\": {}, \"mesh_instances_avg\": {:.1}, \"impostor_instances_avg\": {:.1}, \"grass_blades\": {}, \"grass_rebuilds\": {}, \"impostor_species\": {}}}",
         active_avg,
         mesh_stats.allocated,
         mesh_stats.reused,
         scene.pool.total_evictions,
         scene.pool.origin_shifts,
         renderer.mesh_count(),
-        peak_upload_ms
+        peak_upload_ms,
+        scene.foliage_cache.active_tiles(),
+        foliage_mesh_avg,
+        impostor_avg,
+        GRASS_GRID_N * GRASS_GRID_N,
+        scene.grass_rebuilds,
+        scene.impostor_species
     );
     println!("{}", rec.json_with_extra(&gpu.info.name, &settings, (w, h), render_size, seconds, false, &extra));
     if errs > 0 {
@@ -741,17 +1357,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn view_names_are_unique_and_include_the_eight_shots() {
+    fn view_names_are_unique_and_include_all_twelve_shots() {
         let names: Vec<&str> = VIEWS.iter().map(|v| v.name).collect();
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 12);
         for (i, a) in names.iter().enumerate() {
             for b in &names[i + 1..] {
                 assert_ne!(a, b);
             }
         }
-        for want in ["mountains", "forest", "river_lake", "coast", "desert_oasis", "grassland", "proving_ground", "overview"] {
+        for want in [
+            "mountains",
+            "forest",
+            "river_lake",
+            "coast",
+            "desert_oasis",
+            "grassland",
+            "proving_ground",
+            "overview",
+            "forest_floor",
+            "grassland_low",
+            "desert_close",
+            "mountain_pines",
+        ] {
             assert!(names.contains(&want), "missing view {want}");
         }
+    }
+
+    #[test]
+    fn close_up_views_sit_in_their_intended_biomes_and_biome_areas_are_populated() {
+        use nocturne_foliage::{scatter_tile, test_ground_foliage};
+        use nocturne_terrain::BiomeKind;
+        let terrain = WorldTerrain::new(TerrainConfig::default());
+        let bp = test_ground_foliage(42);
+        let expected = [
+            ("forest_floor", BiomeKind::Forest),
+            ("grassland_low", BiomeKind::Grassland),
+            ("desert_close", BiomeKind::Desert),
+            ("mountain_pines", BiomeKind::Mountains),
+        ];
+        for (name, biome) in expected {
+            let v = VIEWS.iter().find(|v| v.name == name).expect("close-up view present");
+            let s = terrain.sample_biome(v.eye_xz.0, v.eye_xz.1);
+            assert_eq!(s.dominant, biome, "{name} eye sits in {:?}, expected {biome:?}", s.dominant);
+            assert_eq!(s.road_blend, 0.0, "{name} eye is on a road");
+            assert_eq!(s.water_depth, 0.0, "{name} eye is underwater");
+            let tile = WorldPos::new(v.eye_xz.0, 0.0, v.eye_xz.1).tile_coord(terrain.config().tile_size);
+            let scattered = scatter_tile(tile, &terrain, &bp);
+            assert!(!scattered.instances.is_empty(), "{name} tile has no scattered foliage");
+            let g = bp.sample_grass_at(&terrain, v.eye_xz.0, v.eye_xz.1);
+            if biome != BiomeKind::Desert {
+                assert!(g.density > 0.25, "{name} ground grass density {} too low", g.density);
+            }
+        }
+        // Grassland close-up is a full-density meadow.
+        let gv = VIEWS.iter().find(|v| v.name == "grassland_low").unwrap();
+        let gg = bp.sample_grass_at(&terrain, gv.eye_xz.0, gv.eye_xz.1);
+        assert!(gg.density > 0.8, "grassland_low grass density {}", gg.density);
     }
 
     #[test]

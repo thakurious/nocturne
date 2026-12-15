@@ -1237,6 +1237,7 @@ dependencies = [
  "nocturne_asset",
  "nocturne_audio",
  "nocturne_core",
+ "nocturne_foliage",
  "nocturne_physics",
  "nocturne_procgen",
  "nocturne_render",

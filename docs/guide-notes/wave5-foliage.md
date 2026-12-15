@@ -135,3 +135,129 @@ Also used: `docs/wave5/RESEARCH-foliage-and-rocks.md` and `docs/wave4/reports/tr
 - `nice -n 10 python3 -I tools/check_docs.py`: exits 0.
 - `engine/crates/nocturne_foliage/Cargo.toml` depends only on `glam`, `nocturne_core` and
   `nocturne_terrain` (zero `kestrel*`, `wgpu`, `winit` dependencies).
+
+---
+
+## W5-8 — GPU toroidal Bézier grass & mip alpha-coverage
+
+Guide read: `grass-rendering--brunosimon-folio-2025` (brunosimon/folio-2025, rev `70764a94`,
+MIT). Design and verification notes for `engine/crates/nocturne_render` + the terrain integration.
+
+### Adopted
+
+- **Floor-based toroidal wrap, never signed remainder.** The guide's `mod(p - c + S/2, S)` is
+  implemented in `shaders/grass.wgsl` and mirrored by `passes/grass.rs::wrap_toroidal` with
+  `S = 2 * radius_m`:
+  `rel = anchor - center + 0.5*S; wrapped = center + (rel - floor(rel / S) * S) - 0.5*S`.
+  Worked fixture (S = 40, center = (-2, 3), anchor = (19, -19)) wraps to (-21, 21); +20 and -20
+  both map to -20; -21 maps to +19 (unit test in `passes/grass.rs`).
+- **One persistent jittered anchor buffer.** `grid_n x grid_n` anchors (cell origin
+  `-S/2 + i*S/N` plus `[0, d0)` jitter per axis, plus height/yaw randoms) are uploaded once per
+  `(grid_n, radius_m)` pair; moving the camera only updates the grass uniform buffer, with zero
+  vertex uploads or buffer reallocations. The integration uses `radius_m = 55`, `grid_n = 208`
+  (43,264 blades), `GrassField::center_xz = camera XZ in render space`.
+- **Solid curved blade, no alpha overdraw.** Each blade is a 5-vertex, 3-triangle tapered ribbon
+  (base-L/R, mid-L/R, tip) with a Ghost-of-Tsushima style `h^2` Bézier bend, dual-wave rolling
+  wind evaluated at both `time` and `time - dt` for exact TAA velocity, and a smooth
+  `1 - smoothstep(0.68*r, 0.96*r, dist)` outer toroidal fade. Blades outside the patch map or with
+  low density collapse behind the camera instead of lifting into the air (the guide's aerial-grass
+  pitfall is avoided).
+- **Compact camera-centred data map.** `GrassPatchData` (128 x 128 texels, 160 m span, 1.25 m
+  texels, ±80 m around patch centre giving 25 m margin beyond the 55 m grass radius) stores
+  `height_density` (Rgba32Float: ground y, density, height, width), `color_wind` (Rgba8Unorm
+  linear base rgb + wind bend) and `tip_color` (Rgba8Unorm linear tip rgb). `revision` gates the
+  three texture uploads; the renderer keys the pass on `(size, revision, Arc pointer)`.
+- **Mip alpha-coverage preservation.** Alpha-cutout albedo mips run `preserve_alpha_coverage` (10
+  bisection iterations scaling alpha in `[0.5, 4.0]` to match mip 0's cutoff coverage) via
+  `build_mips_cutout`, so distant trees and ferns keep the same silhouette density instead of
+  thinning/flickering as mips switch.
+
+### Integration notes (`tools/lab/src/terrainscene.rs`)
+
+- `TerrainScene` rebuilds the grass patch only when the camera leaves an 18 m radius of the patch
+  centre; the centre snaps to a 4 m grid and `world_origin = patch_center - 80 m`. `origin_xz` is
+  recomputed every frame as `world_origin - render_origin`, so an `OriginShifter` snap shifts
+  `origin_xz` and `center_xz` together by the same 256 m while world-locked blade positions stay
+  identical (no revision bump, no texture re-upload).
+- `sample_grass_at` costs ~6–10 us per call (biome + height + normal stack), so a direct 16,384
+  sample fill took ~40 ms on 4 threads and stalled a moving 60 FPS bench. The final fill samples a
+  32 x 32 grid across four parallel row strips with `std::thread::scope` and bilinearly upsamples
+  every field to the 128 x 128 GPU map in four strips (~2 ms, <0.5 ms average frame cost at
+  180 m/s with 37 rebuilds in the 4 s route).
+- Complementing the impostor pass, `MeshInstance::tint[3]` drives screen-door dither fades for
+  non-impostor species (undergrowth/rocks/cacti/reeds) over the last 20 m of their draw distance,
+  and shadows/wind disable with distance (120/85 m) to keep the forward and shadow passes cheap.
+
+### Verification
+
+- `nocturne_render` unit + GPU tests: mip coverage, toroidal wrap fixture, grass headless render
+  (zero errors, green pixels present, moving `center_xz` by 10 m does not rebuild anchors or
+  re-upload the patch) pass.
+- Live 1920 x 1200 High pipelined bench on Intel Arc 140V (4 s route, DRS off): grass pass GPU
+  ~0.3–0.4 ms, 43,264 blades drawn with 37 patch rebuilds, `peak_upload_ms` ~1.2 ms.
+
+---
+
+## W5-9 — Hemisphere octahedral impostors, dither cross-fade & live integration
+
+Guide read: `tree-impostor-capture--samg-coder-procthreetree` (SamG-Coder/ProcThreeTree, rev
+`b50623b6`, MIT). Design and verification notes for `engine/crates/nocturne_render` + the terrain
+integration.
+
+### Adopted
+
+- **Folded hemisphere grid.** For view `(i, j)` of a `grid x grid` atlas:
+  `x = (i + j)/(grid - 1) - 1`, `z = (i - j)/(grid - 1)`, `y = max(0, 1 - |x| - |z|)`, normalized
+  and yawed around `+Y`; the inverse rotates by `-yaw`, clamps `y >= 0`, folds onto the L1
+  octahedron and maps back to grid coordinates. `grid` is clamped to `3..=13`, `tile_size` to
+  `32..=512`. Unit tests cover `grid = 3` centre `(0,1,0)` and horizon corners, and round trips
+  across grids 3/5/7 and yaws 0/0.73/-1.9.
+- **Capture basis never degenerates.** Near-vertical views (`|dir.y| > 0.995`) use signed `Z` as
+  the up reference; `right = up_ref x dir`, `up = dir x right`, right-handed with view forward
+  `-dir`. The ortho bounds fit the shared bounding sphere (`center`, `radius = half-diagonal *
+  1.04`) and every atlas cell is cleared to transparent and edge-dilated strictly inside its own
+  `tile_size x tile_size` cell so bilinear filtering never bleeds neighbouring tree silhouettes.
+- **Lighting-independent two-atlas bake.** `Renderer::bake_impostor` renders every cell into
+  `albedo+alpha` (Rgba8UnormSrgb) and object-space `normal+AO` (Rgba8Unorm) with a transient
+  depth buffer, stores a persistent bind group + `ImpostorMeta` (`vram_bytes = 2 * atlas_dim^2 *
+  4`, so a 5 x 5 x 128 atlas is 819,200 bytes) and never mutates frame targets, history or the
+  shared instance buffer.
+- **Runtime multi-view blend + dynamic lighting.** Each `ImpostorInstance` is a camera-facing quad
+  sized by `meta.radius * scale`, centred at `position + rot_yaw(meta.center, yaw) * scale`, with
+  `prev_position` driving exact TAA velocity. The fragment shader looks up the 2 x 2 enclosing
+  atlas cells (half-texel inset), weights albedo/normal by `w * alpha` to avoid transparent
+  darkening, applies the material `alpha_cutoff`, rotates the sampled normal by instance yaw and
+  lights it with scene sun shadows, ambient, fog and exposure.
+- **Complementary screen-door fade.** `MeshInstance::tint[3]` in `prepass.wgsl` + `forward.wgsl`
+  and `ImpostorInstance::fade` in `impostor.wgsl` share the 4 x 4 Bayer `dither_discard` /
+  `dither_discard_complementary` helpers; CPU tests verify exact boolean complementarity for all
+  16 screen cells, and culling skips `tint[3] <= 0.001`. 3D mesh `alpha in (0,1)` pairs with
+  `with_fade_in(1 - alpha)` for a 24 m gap-free dissolve.
+
+### Integration notes (`tools/lab/src/terrainscene.rs`)
+
+- 13 unique GLBs (Granite Boulder deduplicated across species 4 and 14; 18 materials total, hero
+  arrays reserved once) are loaded at scene start. Each part is uploaded with a 5-level
+  `nocturne_asset::build_lods` chain (renderer selects by screen-space error) and the five tree
+  species assets (English Oak 216k tris, Silver Birch 40k, Scots Pine 144k, Blue Spruce 183k,
+  Canary Island Date Palm 64k) bake one 5 x 5 x 128 atlas each (`alpha_cutoff = 0.45`).
+- Because the exported crowns are dense, the 3D-to-impostor hand-off is capped at 40 m
+  (complementary dither band 28..52 m) where one 128 px atlas tile still matches on-screen texel
+  density; uncapped 130/140 m 3D crowns pushed the 1920 x 1200 bench to ~22 FPS. With the cap,
+  googly-free impostors for all trees beyond 52 m, 3D LODs for undergrowth/rocks/cacti, and
+  complementary mesh/impostor fades, the live route runs at ~61–68 FPS (`avg_fps`, High preset,
+  pipelined, DRS off) with `peak_upload_ms` ~1.1–1.3 ms and bounded `mesh_pool_count` 556.
+- Foliage streaming uses the terrain tile size (128 m) so `FoliageCache` keys match
+  `scatter_tile`; prewarm populates all desired tiles within `max_radius + 200 m` synchronously for
+  captures, live frames generate at most one nearest missing tile per frame, and tiles beyond
+  `max_radius + 320 m` are evicted via `retain_coords`. `prev_transform` / `prev_position` use the
+  previous render origin except on `OriginShifter` snap frames where `prev == cur` (no TAA smear).
+- Four extra low-altitude views (`forest_floor`, `grassland_low`, `desert_close`, `mountain_pines`)
+  sit inside populated Forest/Grassland/Desert/Mountains tiles with 1.1k–1.7k 3D foliage instances
+  and 5.8k–6.4k impostors in view; `NOCTURNE_TERRAIN_MOTION_FRAMES=N` writes `{name}_f00..f(N-1).png`
+  while stepping 1.2 m forward and advancing 2 ticks (1/30 s) per shot so wind, grass and fades can
+  be audited frame-to-frame.
+- `engine/samples/src/foliage_world.rs` is a runnable, dependency-clean sample proving the public
+  `FoliageBlueprint` + `FoliageCache` + `GrassPatchData`/`GrassField` + `bake_impostor` +
+  `ImpostorInstance` path without any game crate (unit test passes with 0 wgpu errors, 5 x 5 x 128
+  atlas = 819,200 bytes, 96 x 96 grass blades).
