@@ -30,9 +30,14 @@ animation are in progress (`docs/WAVE4.md`) and are not documented as stable yet
 
 ## Rules for working here
 
-- **No deleting or resetting.** This workspace is not a git repository; nothing can be undone. Never run `rm -rf`,
-  `cargo clean`, `cargo update`, any `git` command, or delete/rewrite files you do not own. Never change dependency
-  versions. Only edit files assigned to you; never edit `.rs` files outside your ownership.
+- **Version control and ownership.** This workspace is a local git repository (with git-lfs for `assets/`). Delegated
+  tasks run in isolated git worktrees; never push, force-reset, rewrite history, run `rm -rf`, `cargo clean`, or
+  `cargo update`. Never change dependency versions unless your specification allows it. Only edit files listed in
+  your task specification; stay inside your assigned scope.
+- **Shared target dir in worktrees.** When running cargo inside a git worktree, set
+  `CARGO_TARGET_DIR=/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target` only if instructed;
+  actually, prefer a per-worktree target or follow your task spec so parallel builds do not contend on the Cargo lock.
+  (Never run two cargo builds against the same `CARGO_TARGET_DIR` at the same time.)
 - **Machine courtesy.** Prefix every cargo command with `nice -n 10`. Run one heavy command at a time. Build with
   `--release`; test/build only your crate with `-p <crate>`, never `--workspace` except the single final workspace
   check. Cargo is capped at 3 jobs and 2 test threads by `.cargo/config.toml`; do not override it.
