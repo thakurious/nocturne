@@ -25,11 +25,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const GRASS_RADIUS_M: f32 = 55.0;
-const GRASS_GRID_N: u32 = 208;
+const GRASS_RADIUS_M: f32 = 30.0;
+// Tuned down from 208 for the 1920 x 1200 High pipelined 60 FPS budget while keeping the 30 m carpet dense.
+const GRASS_GRID_N: u32 = 176;
 const GRASS_MAP_SIZE: u32 = 128;
-const GRASS_SPAN_M: f32 = 160.0;
-const GRASS_REBUILD_DIST_M: f64 = 18.0;
+const GRASS_SPAN_M: f32 = 96.0;
+const GRASS_REBUILD_DIST_M: f64 = 12.0;
+/// A soil/ground texture map needs only land-cover resolution; blade texture fields are separate.
+const GRASS_BLADES_PER_TUSSOCK: u32 = 7;
 
 /// One named camera shot. `eye_xz`/`target_xz` are world metres; the heights are evaluated against
 /// `WorldTerrain::sample_height` each time so a camera never starts underground.
@@ -109,18 +112,22 @@ pub const VIEWS: &[TerrainView] = &[
     },
     TerrainView {
         name: "forest_floor",
-        eye_xz: (-264.0, -1400.0),
-        eye_dy: 3.2,
-        target_xz: (-600.0, -1700.0),
-        target_dy: 2.5,
+        // Open forest-floor pocket: dense woodland grass carpet at the lens, overlapping fern beds
+        // ahead and the nearest oak trunk ~30 m away under the canopy.
+        eye_xz: (-420.0, -1340.0),
+        eye_dy: 2.8,
+        target_xz: (-640.0, -1740.0),
+        target_dy: 3.0,
         fov_deg: 68.0,
     },
     TerrainView {
         name: "grassland_low",
-        eye_xz: (-1400.0, 1000.0),
+        // Open rolling meadow clearing: nearest tree is ~87 m away so the lens looks across lush
+        // arching wild grass tussocks toward distant solitary meadow oaks and the NW mountains.
+        eye_xz: (-1500.0, 900.0),
         eye_dy: 2.2,
-        target_xz: (-1900.0, 300.0),
-        target_dy: 10.0,
+        target_xz: (-1830.0, 525.0),
+        target_dy: 8.0,
         fov_deg: 66.0,
     },
     TerrainView {
@@ -369,7 +376,7 @@ struct WaterWorld {
 
 /// Largest bounded (lake/oasis/river) water bodies drawn per frame. The water pass draws its full camera-centred
 /// grid for every body, so the scene keeps the major basins and drops the thousands of tiny river micro-patches.
-const MAX_BOUNDED_WATER_BODIES: usize = 4;
+const MAX_BOUNDED_WATER_BODIES: usize = 2;
 
 pub struct TerrainScene {
     pub pool: GpuTerrainPool,
@@ -528,7 +535,7 @@ impl TerrainScene {
                 })
                 .collect();
             let mut parts = Vec::with_capacity(model.parts.len());
-            let lod_settings = LodSettings { ratios: vec![0.5, 0.22, 0.09, 0.035], max_error: 0.03, lock_border: false };
+            let lod_settings = LodSettings { ratios: vec![0.5, 0.22, 0.09, 0.035], max_error: 0.12, lock_border: false };
             for part in &model.parts {
                 // Upload LOD0 plus simplified levels: the renderer picks a level per instance from projected
                 // screen-space error, keeping full-detail trees close to the camera and distant 3D crowns cheap.
@@ -925,7 +932,7 @@ impl TerrainScene {
         self.last_foliage_instances = foliage_count;
         self.last_foliage_tiles = self.foliage_cache.active_tiles();
         self.last_impostor_instances = self.impostors.len();
-        self.build_water();
+        self.build_water(camera_world, rel_pos);
         self.update_grass(focus, origin, rel_pos);
         let camera = Camera { pos: rel_pos, ..camera_world };
         RenderFrame {
@@ -945,19 +952,73 @@ impl TerrainScene {
         }
     }
 
-    fn build_water(&mut self) {
+    fn build_water(&mut self, camera_world: Camera, cam_rel: Vec3) {
         self.water.clear();
         let origin = self.render_origin;
+        // Horizontal view-cone cull for water bodies: the water pass rasterises a 16 km camera-centred
+        // grid per body, so skip ponds/lakes/ocean regions with no part inside the horizontal FOV.
+        // Test a fan of rays across the horizontal field of view against each body's XZ rectangle.
+        let fwd = camera_world.forward();
+        let fl = (fwd.x * fwd.x + fwd.z * fwd.z).sqrt();
+        let (fx, fz) = if fl > 1e-4 { (fwd.x / fl, fwd.z / fl) } else { (0.0, -1.0) };
+        let aspect = 16.0f32 / 10.0;
+        let htan = (camera_world.fov_y * 0.5).tan().abs() * aspect * 1.15 + 0.12;
+        let base_ang = fz.atan2(fx);
+        let half_ang = htan.atan();
+        // Ray/AABB hit in 2D (camera XZ relative to origin; box center + half extent).
+        let ray_hits = |cx: f32, cz: f32, hx: f32, hz: f32, ox: f32, oz: f32, dx: f32, dz: f32| -> bool {
+            let mut tmin = 0.0f32;
+            let mut tmax = 1.0e9f32;
+            for (o, d, c, h) in [(ox, dx, cx, hx), (oz, dz, cz, hz)] {
+                let lo = c - h;
+                let hi = c + h;
+                if d.abs() < 1e-6 {
+                    if o < lo || o > hi {
+                        return false;
+                    }
+                } else {
+                    let t1 = (lo - o) / d;
+                    let t2 = (hi - o) / d;
+                    tmin = tmin.max(t1.min(t2));
+                    tmax = tmax.min(t1.max(t2));
+                    if tmin > tmax {
+                        return false;
+                    }
+                }
+            }
+            tmax > 0.0
+        };
+        let visible = |cx: f32, cz: f32, hx: f32, hz: f32| -> bool {
+            for k in 0..=8 {
+                let a = base_ang + half_ang * (k as f32 / 4.0 - 1.0);
+                let (dx, dz) = (a.cos(), a.sin());
+                if ray_hits(cx, cz, hx, hz, cam_rel.x, cam_rel.z, dx, dz) {
+                    return true;
+                }
+            }
+            // Also test the straight-ahead ray when it lies exactly between fan rays.
+            ray_hits(cx, cz, hx, hz, cam_rel.x, cam_rel.z, fx, fz)
+        };
         for w in &self.water_world {
             let rel = WorldPos::new(w.center_x, 0.0, w.center_z).relative_to(origin);
             let center = Vec2::new(rel.x, rel.z);
-            if w.ocean {
+            if !(w.half_extent.x.is_finite() && w.half_extent.y.is_finite()) {
+                // Ocean: skip when the whole sea rectangle is outside the view cone (e.g. heading inland).
+                if !visible(center.x, center.y, w.half_extent.x, w.half_extent.y) {
+                    continue;
+                }
                 let mut ocean = WaterBody::ocean(w.level);
                 ocean.center = center;
                 ocean.half_extent = w.half_extent;
                 ocean.depth = w.depth;
                 self.water.push(ocean);
             } else {
+                if cam_rel.y + camera_world.pos.y < w.level {
+                    continue;
+                }
+                if !visible(center.x, center.y, w.half_extent.x, w.half_extent.y) {
+                    continue;
+                }
                 let mut pond = WaterBody::pond(w.level, center, w.half_extent, w.depth);
                 pond.wave_scale = w.wave_scale;
                 self.water.push(pond);
@@ -994,7 +1055,12 @@ fn emit_foliage(
                 continue;
             }
             let s = inst.tint_shift * 0.07;
-            let rgb = [1.0 + s * 0.6, 1.0 + s, 1.0 - s * 0.5];
+            let mut rgb = [1.0 + s * 0.6, 1.0 + s, 1.0 - s * 0.5];
+            // Subtle cool-evergreen tint modulation so mountain Scots Pine timberlines read lush
+            // evergreen rather than rusty brown.
+            if inst.species == SpeciesId(5) {
+                rgb = [rgb[0] * 0.78, rgb[1] * 1.08, rgb[2] * 0.84];
+            }
             let rot_scale = Mat4::from_rotation_z(inst.tilt_z)
                 * Mat4::from_rotation_x(inst.tilt_x)
                 * Mat4::from_rotation_y(inst.yaw)
@@ -1002,10 +1068,10 @@ fn emit_foliage(
             let base = Mat4::from_translation(rel) * rot_scale;
             let prev_base = Mat4::from_translation(prev_rel) * rot_scale;
             if let (Some(imp_start), Some(impostor_id)) = (rule.impostor_start_m, asset_ref.impostor) {
-                // The imported tree GLBs are dense (40k-220k triangles); cap the 3D->impostor hand-off at 40 m
-                // (24 m complementary screen-door band 28..52 m) where one 128 px atlas tile still matches the
+                // The imported tree GLBs are dense (40k-220k triangles); hold full 3D crowns out to 58 m
+                // (24 m IGN cross-fade band 46..70 m) where one 128 px atlas tile still matches the
                 // on-screen texel density, keeping dense forests above 60 FPS while close-ups keep full 3D crowns.
-                let imp_start = imp_start.min(40.0);
+                let imp_start = imp_start.min(58.0);
                 let x0 = (imp_start - 12.0).max(20.0);
                 let x1 = imp_start + 12.0;
                 if dist < x1 {
@@ -1015,7 +1081,9 @@ fn emit_foliage(
                         mi.prev_transform = prev_base * part.local;
                         mi.tint = [rgb[0], rgb[1], rgb[2], mesh_alpha];
                         let mut flags = InstanceFlags::NONE;
-                        if rule.casts_shadow && dist < 145.0 {
+                        // 3D crowns cast shadows out to 50 m (capped below the 75 m spec ceiling to hold 60 FPS;
+                        // farther crowns still match the impostor lighting and read as soft canopy shade).
+                        if rule.casts_shadow && dist < 50.0 {
                             flags = flags | InstanceFlags::CAST_SHADOW;
                         }
                         if part.has_wind && rule.wind_scale > 0.01 && dist < 110.0 {
@@ -1034,8 +1102,8 @@ fn emit_foliage(
                     imp.tint = rgb;
                     if dist < x1 {
                         imp = imp.with_fade_in(((dist - x0) / (x1 - x0)).clamp(0.0, 1.0));
-                    } else if dist > rule.max_draw_distance_m - 35.0 {
-                        imp = imp.with_fade_out(((rule.max_draw_distance_m - dist) / 35.0).clamp(0.0, 1.0));
+                    } else if dist > rule.max_draw_distance_m - 100.0 {
+                        imp = imp.with_fade_out(((rule.max_draw_distance_m - dist) / 100.0).clamp(0.0, 1.0));
                     }
                     impostors.push(imp);
                 }
@@ -1049,10 +1117,10 @@ fn emit_foliage(
                     mi.prev_transform = prev_base * part.local;
                     mi.tint = [rgb[0], rgb[1], rgb[2], alpha];
                     let mut flags = InstanceFlags::NONE;
-                    if rule.casts_shadow && dist < 120.0 {
+                    if rule.casts_shadow && dist < 25.0 {
                         flags = flags | InstanceFlags::CAST_SHADOW;
                     }
-                    if part.has_wind && rule.wind_scale > 0.01 && dist < 85.0 {
+                    if part.has_wind && rule.wind_scale > 0.01 && dist < 55.0 {
                         flags = flags | InstanceFlags::WIND;
                     }
                     mi.flags = flags;
@@ -1198,11 +1266,12 @@ pub fn run_capture(cli: &Cli, view_names: &[String], out: &std::path::Path, warm
             st.instances_culled
         );
         println!(
-            "  foliage {}: {} foliage tiles, {} 3D foliage instances, {} impostor instances, {} grass blades, {} grass rebuilds",
+            "  foliage {}: {} foliage tiles, {} 3D foliage instances, {} impostor instances, {} grass blades ({} tussock anchors), {} grass rebuilds",
             name,
             scene.last_foliage_tiles,
             scene.last_foliage_instances,
             scene.last_impostor_instances,
+            GRASS_GRID_N * GRASS_GRID_N * GRASS_BLADES_PER_TUSSOCK,
             GRASS_GRID_N * GRASS_GRID_N,
             scene.grass_rebuilds
         );
@@ -1341,7 +1410,7 @@ pub fn run_bench(cli: &Cli, seconds: f32) -> Result<(), String> {
         scene.foliage_cache.active_tiles(),
         foliage_mesh_avg,
         impostor_avg,
-        GRASS_GRID_N * GRASS_GRID_N,
+        GRASS_GRID_N * GRASS_GRID_N * GRASS_BLADES_PER_TUSSOCK,
         scene.grass_rebuilds,
         scene.impostor_species
     );
@@ -1447,4 +1516,12 @@ mod tests {
         assert!(kinds.contains(&BiomeKind::ProvingGround), "route biomes: {kinds:?}");
         assert!(kinds.len() >= 3, "expected several biomes along the route, got {kinds:?}");
     }
+
+
+
+
+
+
+
+
 }

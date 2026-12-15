@@ -332,6 +332,110 @@ mod tests {
         }
     }
 
+    #[test]
+    fn natural_scatter_produces_groves_and_clearings() {
+        use crate::scatter::natural_grove_density;
+        let bp = blueprint();
+        let t = terrain();
+        // 4x4 block of Forest tiles around the known dense forest tile (0,-8).
+        let mut points: Vec<(f64, f64)> = Vec::new();
+        let mut per_tile: Vec<Vec<(f64, f64)>> = Vec::new();
+        for tz in -10..-6 {
+            for tx in -1..3 {
+                let coord = TileCoord::new(tx, tz);
+                let tile = scatter(coord, &bp);
+                let mut local_pts = Vec::new();
+                for inst in &tile.instances {
+                    if inst.species == SpeciesId(1) {
+                        points.push((inst.world_pos.x, inst.world_pos.z));
+                        local_pts.push((inst.world_pos.x, inst.world_pos.z));
+                    }
+                }
+                per_tile.push(local_pts);
+            }
+        }
+        assert!(points.len() > 40, "too few forest oaks across 4x4 tiles: {}", points.len());
+        // 512x512 m block binned into 16x16 cells of 32 m: real scatter has both empty clearings and
+        // dense groves instead of a uniform lattice.
+        let x0 = -128.0f64;
+        let z0 = -1280.0f64;
+        let cell = 32.0f64;
+        let mut counts = vec![0u32; 16 * 16];
+        for &(x, z) in &points {
+            let cx = ((x - x0) / cell).floor() as i64;
+            let cz = ((z - z0) / cell).floor() as i64;
+            if (0..16).contains(&cx) && (0..16).contains(&cz) {
+                counts[(cz * 16 + cx) as usize] += 1;
+            }
+        }
+        let max_cell = *counts.iter().max().unwrap();
+        let zero_cells = counts.iter().filter(|&&c| c == 0).count();
+        let occupied = 16 * 16 - zero_cells;
+        let mean_occ = points.len() as f32 / occupied.max(1) as f32;
+        // Nearest-neighbour distance distribution for oaks within each tile (Poisson clearance is enforced
+        // per tile; cross-tile pairs are independent). Deterministic O(n^2), ~hundreds of points.
+        let mut nn: Vec<f32> = Vec::with_capacity(points.len());
+        for tile_pts in &per_tile {
+            for i in 0..tile_pts.len() {
+                let mut best = f64::INFINITY;
+                for j in 0..tile_pts.len() {
+                    if i == j {
+                        continue;
+                    }
+                    let dx = tile_pts[i].0 - tile_pts[j].0;
+                    let dz = tile_pts[i].1 - tile_pts[j].1;
+                    let d2 = dx * dx + dz * dz;
+                    if d2 < best {
+                        best = d2;
+                    }
+                }
+                if best.is_finite() {
+                    nn.push(best.sqrt() as f32);
+                }
+            }
+        }
+        let nn_mean = nn.iter().sum::<f32>() / nn.len() as f32;
+        let nn_var = nn.iter().map(|d| (d - nn_mean).powi(2)).sum::<f32>() / nn.len() as f32;
+        let nn_cv = nn_var.sqrt() / nn_mean.max(1e-6);
+        let nn_min = nn.iter().fold(f32::INFINITY, |a, &b| a.min(b));
+        let nn_max = nn.iter().fold(0.0f32, |a, &b| a.max(b));
+        // Directly verify the world-space grove mask has both clearings (0.0) and dense cores.
+        let mut clear = 0usize;
+        let mut core = 0usize;
+        for iz in 0..64 {
+            for ix in 0..64 {
+                let wx = x0 + (ix as f64 + 0.5) * 8.0;
+                let wz = z0 + (iz as f64 + 0.5) * 8.0;
+                let g = natural_grove_density(wx, wz, bp.seed, FoliageClass::Tree);
+                if g < 0.22 {
+                    clear += 1;
+                }
+                if g > 0.78 {
+                    core += 1;
+                }
+            }
+        }
+        println!(
+            "natural groves: oaks {}, zero cells {zero_cells}/256, max cell {max_cell}, occupied mean {mean_occ:.2}, NN mean {nn_mean:.2}, min {nn_min:.2}, max {nn_max:.2}, CV {nn_cv:.3}, mask clear {clear}/4096, core {core}/4096",
+            points.len()
+        );
+        let _ = &t;
+        let overall_mean = points.len() as f32 / 256.0;
+        assert!(zero_cells >= 32, "expected open clearings (zero cells {zero_cells}/256)");
+        assert!(max_cell >= 8, "expected dense grove cells (max_cell {max_cell})");
+        assert!(
+            max_cell as f32 > 2.0 * overall_mean,
+            "groves are not clustered: max {max_cell}, tile-block mean {overall_mean:.2}"
+        );
+        assert!(nn_cv > 0.15, "nearest-neighbour distance CV {nn_cv:.3} too uniform for natural groves");
+        assert!(nn_max > 2.0 * nn_min, "NN distances too uniform: {nn_min:.2}..{nn_max:.2}");
+        assert!(clear > 200 && core > 200, "grove mask lacks clearings/cores: {clear}/{core}");
+        // The grove mask is continuous across tile seams: neighbouring world samples differ smoothly.
+        let a = natural_grove_density(127.995, -940.0, bp.seed, FoliageClass::Tree);
+        let b = natural_grove_density(128.005, -940.0, bp.seed, FoliageClass::Tree);
+        assert!((a - b).abs() < 0.05, "grove mask discontinuity across tile seam: {a} vs {b}");
+    }
+
     // --- Multi-biome differentiation ---
 
     #[test]
@@ -577,28 +681,54 @@ mod tests {
     #[test]
     fn preset_contains_required_species_spacings_and_grass_densities() {
         let bp = blueprint();
-        assert_eq!(bp.grass[BiomeKind::Forest.index()].density, 0.55);
+        assert_eq!(bp.grass[BiomeKind::Forest.index()].density, 0.92);
         assert_eq!(bp.grass[BiomeKind::Mountains.index()].density, 0.35);
         assert_eq!(bp.grass[BiomeKind::Desert.index()].density, 0.18);
-        assert_eq!(bp.grass[BiomeKind::Grassland.index()].density, 0.92);
-        assert_eq!(bp.grass[BiomeKind::RiverBed.index()].density, 0.8);
+        assert_eq!(bp.grass[BiomeKind::Grassland.index()].density, 0.98);
+        assert_eq!(bp.grass[BiomeKind::RiverBed.index()].density, 0.90);
+        assert_eq!(bp.grass[BiomeKind::Oasis.index()].density, 0.90);
         assert_eq!(bp.grass[BiomeKind::ProvingGround.index()].density, 0.0);
         let find = |name: &str, spacing: f32| {
             bp.species.iter().any(|s| s.name == name && (s.spacing_m - spacing).abs() < 1e-4)
         };
-        assert!(find("English Oak", 13.0));
-        assert!(find("Silver Birch", 16.0));
-        assert!(find("Western Sword Fern", 5.5));
-        assert!(find("Granite Boulder", 22.0));
-        assert!(find("Granite Boulder", 16.0));
-        assert!(find("Scots Pine", 12.0));
-        assert!(find("Blue Spruce", 14.0));
-        assert!(find("Saguaro", 24.0));
-        assert!(find("Golden Barrel Cactus", 14.0));
-        assert!(find("Creosote Bush", 11.0));
-        assert!(find("Canary Island Date Palm", 9.0));
-        assert!(find("Red Sandstone", 20.0));
+        assert!(find("English Oak", 8.5));
+        assert!(find("Silver Birch", 26.0));
+        assert!(find("Western Sword Fern", 1.6));
+        assert!(find("Granite Boulder", 6.5));
+        assert!(find("Scots Pine", 7.5));
+        assert!(find("Blue Spruce", 8.0));
+        assert!(find("Saguaro", 11.0));
+        assert!(find("Golden Barrel Cactus", 4.5));
+        assert!(find("Creosote Bush", 4.8));
+        assert!(find("Canary Island Date Palm", 6.5));
+        assert!(find("Red Sandstone", 7.5));
+        assert!(find("Namaqualand Boulder", 7.5));
         assert!(find("Broadleaf Cattail", 3.5));
+        assert!(find("Meadow Oak", 48.0));
+        // Turbulent forest-bed grass and wide-scale sanctuaries / canopy hand-offs.
+        assert_eq!(bp.grass[BiomeKind::Forest.index()].blade_width_m, 0.062);
+        assert_eq!(bp.grass[BiomeKind::Grassland.index()].blade_width_m, 0.060);
+        let oak = bp.species.iter().find(|s| s.name == "English Oak").unwrap();
+        assert_eq!(oak.biome_affinity[BiomeKind::Forest.index()], 1.0);
+        assert_eq!(oak.biome_affinity[BiomeKind::Grassland.index()], 0.0);
+        assert!(oak.min_elevation >= 6.0);
+        assert!(oak.max_draw_distance_m >= 850.0);
+        assert_eq!(oak.scale_range, (0.62, 1.38));
+        let meadow = bp.species.iter().find(|s| s.name == "Meadow Oak").unwrap();
+        assert_eq!(meadow.class, FoliageClass::Tree);
+        assert_eq!(meadow.biome_affinity[BiomeKind::Grassland.index()], 1.0);
+        assert_eq!(meadow.min_elevation, 6.0);
+        assert_eq!(meadow.max_elevation, 130.0);
+        assert_eq!(meadow.scale_range, (0.85, 1.45));
+        assert_eq!(meadow.max_draw_distance_m, 850.0);
+        assert_eq!(meadow.impostor_start_m, Some(130.0));
+        let pine = bp.species.iter().find(|s| s.name == "Scots Pine").unwrap();
+        assert_eq!(pine.max_draw_distance_m, 900.0);
+        let spruce = bp.species.iter().find(|s| s.name == "Blue Spruce").unwrap();
+        assert_eq!(spruce.max_draw_distance_m, 900.0);
+        let palm = bp.species.iter().find(|s| s.name == "Canary Island Date Palm").unwrap();
+        assert_eq!(palm.max_draw_distance_m, 850.0);
+        assert_eq!(palm.scale_range, (0.68, 1.35));
         // Oasis-only palm affinity.
         let palm = bp.species.iter().find(|s| s.name == "Canary Island Date Palm").unwrap();
         assert!(palm.biome_affinity[BiomeKind::Oasis.index()] > 0.0);
@@ -935,3 +1065,4 @@ mod tests {
         }
     }
 }
+

@@ -51,6 +51,7 @@ struct VsOut {
     @location(5) @interpolate(flat) inst_yaw: f32,
     @location(6) clip_nj: vec4f,
     @location(7) prev_clip_nj: vec4f,
+    @location(8) cloud_vis: f32,
 };
 
 @vertex
@@ -110,6 +111,8 @@ fn vs_main(in: VsIn) -> VsOut {
     o.inst_yaw = inst_yaw;
     o.clip_nj = G.view_proj_nj * vec4f(world, 1.0);
     o.prev_clip_nj = G.prev_view_proj_nj * vec4f(prev_world, 1.0);
+    // Cloud shadows vary over hundreds of metres: sample once per billboard vertex, not per fragment.
+    o.cloud_vis = cloud_shadow(world);
     return o;
 }
 
@@ -123,11 +126,47 @@ struct FsIn {
     @location(5) @interpolate(flat) inst_yaw: f32,
     @location(6) clip_nj: vec4f,
     @location(7) prev_clip_nj: vec4f,
+    @location(8) cloud_vis: f32,
 };
 struct FsOut {
     @location(0) color: vec4f,
     @location(1) velocity: vec2f,
 };
+
+// Single-tap key-light visibility with per-vertex cloud attenuation (same cascade logic as sun_shadow).
+fn impostor_sun_shadow(world_pos: vec3f, world_normal: vec3f, view_depth: f32, clouds: f32) -> f32 {
+    let count = u32(shadow.params.x);
+    if (count == 0u) {
+        return clouds;
+    }
+    let ndl = dot(world_normal, G.sun_dir.xyz);
+    if (ndl <= -0.05) {
+        return 0.0;
+    }
+    let margin = 3.5 * shadow.params.y;
+    var vis = 1.0;
+    var found = false;
+    for (var i = 0u; i < count; i = i + 1u) {
+        let texel = shadow.texel[i];
+        let c = shadow_coords(i, shadow_bias_point(world_pos, world_normal, ndl, texel));
+        let edge = layer_edge_distance(c) - margin;
+        if (edge <= 0.0) {
+            continue;
+        }
+        let ref_depth = c.z + (texel * 1.0 + 0.012) * shadow.depth_scale[i];
+        vis = shadow_tap(c.xy, i, ref_depth);
+        found = true;
+        break;
+    }
+    if (!found && shadow.params.w > 0.5) {
+        let c = shadow_coords(4u, shadow_bias_point(world_pos, world_normal, ndl, shadow.world.x));
+        if (layer_edge_distance(c) - margin > 0.0) {
+            let ref_depth = c.z + (shadow.world.x * 1.0 + 0.012) * shadow.world.y;
+            vis = shadow_tap(c.xy, count, ref_depth);
+        }
+    }
+    return vis * clouds;
+}
 
 @fragment
 fn fs_main(in: FsIn) -> FsOut {
@@ -165,24 +204,41 @@ fn fs_main(in: FsIn) -> FsOut {
     var sum_rgb = vec3f(0.0);
     var sum_n = vec3f(0.0);
     var sum_ao = 0.0;
-    for (var k = 0u; k < 4u; k = k + 1u) {
-        let di = i32(k & 1u);
-        let dj = i32(k >> 1u);
-        let ci = clamp(i0 + di, 0, gi - 1);
-        let cj = clamp(j0 + dj, 0, gi - 1);
-        let wx = select(1.0 - fx, fx, di == 1);
-        let wy = select(1.0 - fy, fy, dj == 1);
-        let w = wx * wy;
-        if (w > 0.0) {
-            let u = (f32(ci) + lu) / f32(gi);
-            let v = (f32(cj) + lv) / f32(gi);
-            let sa = textureSampleLevel(atlas_albedo, atlas_samp, vec2f(u, v), 0.0);
-            let sn = textureSampleLevel(atlas_normal, atlas_samp, vec2f(u, v), 0.0);
-            let wa = w * sa.a;
-            sum_a += wa;
-            sum_rgb += wa * sa.rgb;
-            sum_n += wa * (sn.rgb * 2.0 - 1.0);
-            sum_ao += wa * sn.a;
+    let cam_dist = length(G.camera_pos.xyz - in.world);
+    if (cam_dist > 160.0) {
+        // Distant billboards are a few pixels across: nearest octahedral cell is indistinguishable and
+        // saves 6 atlas samples per fragment across thousands of horizon trees.
+        let ci = clamp(i0 + select(0, 1, fx > 0.5), 0, gi - 1);
+        let cj = clamp(j0 + select(0, 1, fy > 0.5), 0, gi - 1);
+        let u = (f32(ci) + lu) / f32(gi);
+        let v = (f32(cj) + lv) / f32(gi);
+        let sa = textureSampleLevel(atlas_albedo, atlas_samp, vec2f(u, v), 0.0);
+        let sn = textureSampleLevel(atlas_normal, atlas_samp, vec2f(u, v), 0.0);
+        let wa = sa.a;
+        sum_a = wa;
+        sum_rgb = wa * sa.rgb;
+        sum_n = wa * (sn.rgb * 2.0 - 1.0);
+        sum_ao = wa * sn.a;
+    } else {
+        for (var k = 0u; k < 4u; k = k + 1u) {
+            let di = i32(k & 1u);
+            let dj = i32(k >> 1u);
+            let ci = clamp(i0 + di, 0, gi - 1);
+            let cj = clamp(j0 + dj, 0, gi - 1);
+            let wx = select(1.0 - fx, fx, di == 1);
+            let wy = select(1.0 - fy, fy, dj == 1);
+            let w = wx * wy;
+            if (w > 0.0) {
+                let u = (f32(ci) + lu) / f32(gi);
+                let v = (f32(cj) + lv) / f32(gi);
+                let sa = textureSampleLevel(atlas_albedo, atlas_samp, vec2f(u, v), 0.0);
+                let sn = textureSampleLevel(atlas_normal, atlas_samp, vec2f(u, v), 0.0);
+                let wa = w * sa.a;
+                sum_a += wa;
+                sum_rgb += wa * sa.rgb;
+                sum_n += wa * (sn.rgb * 2.0 - 1.0);
+                sum_ao += wa * sn.a;
+            }
         }
     }
     if (sum_a < cutoff) {
@@ -204,16 +260,16 @@ fn fs_main(in: FsIn) -> FsOut {
     let ao = clamp(sum_ao * inv_a, 0.0, 1.0);
     let n = normalize(rot_yaw(n_obj, in.inst_yaw));
 
-    let v = normalize(G.camera_pos.xyz - in.world);
     let view_depth = dot(in.world - G.camera_pos.xyz, G.camera_fwd.xyz);
-    let sun_vis = sun_shadow(in.world, n, view_depth);
+    let sun_l = G.sun_dir.xyz;
+    let sun_vis = impostor_sun_shadow(in.world, n, view_depth, in.cloud_vis);
     let albedo = albedo_s * in.tint;
-    let s = make_surface(albedo, 0.82, 0.0, ao, n, max(dot(n, v), 1e-3));
-    let direct = brdf_cos(n, v, G.sun_dir.xyz, s) * G.sun_illum.xyz * sun_vis;
-    let trans = albedo * G.sun_illum.xyz * sun_vis * max(dot(-n, G.sun_dir.xyz), 0.0) * 0.22 / PI;
-    LIGHT_FRAG = in.pos;
-    LIGHT_WORLD = vec4f(in.world, 1.0);
-    let ambient = ambient_light(n, v, s, ao);
+    // Matte foliage diffuse (imported leaf cards are rough ~0.8 with tiny specular): cheap Lambert key +
+    // backlit transmission + upward-blended ambient cube, matching 3D cutout-foliage tone and luminance.
+    let direct = albedo * (G.sun_illum.xyz / PI) * (max(dot(n, sun_l), 0.0) * sun_vis);
+    let trans = albedo * G.sun_illum.xyz * max(sun_vis, 0.22) * max(dot(-n, sun_l), 0.0) * 0.30 / PI;
+    let n_amb = normalize(mix(n, vec3f(0.0, 1.0, 0.0), 0.35));
+    let ambient = albedo * (ambient_cube_irradiance(n_amb) / PI) * ao_multibounce(ao, albedo);
     let color = max(direct + trans + ambient, vec3f(0.0)) * G.exposure.x;
 
     let cur_w = select(1e-5, in.clip_nj.w, abs(in.clip_nj.w) > 1e-5);

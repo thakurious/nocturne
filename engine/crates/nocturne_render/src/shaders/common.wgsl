@@ -175,17 +175,9 @@ fn linearize_depth(d: f32) -> f32 {
     return G.camera_pos.w / max(d, 1e-8);
 }
 
-// Deterministic 4x4 Bayer screen-door threshold (standard matrix 0..15, centred in [0, 1)).
-const BAYER4X4: array<u32, 16> = array<u32, 16>(
-     0u,  8u,  2u, 10u,
-    12u,  4u, 14u,  6u,
-     3u, 11u,  1u,  9u,
-    15u,  7u, 13u,  5u,
-);
-fn bayer4x4(p: vec2u) -> f32 {
-    let x = p.x & 3u;
-    let y = p.y & 3u;
-    return (f32(BAYER4X4[y * 4u + x]) + 0.5) / 16.0;
+// Smooth Interleaved Gradient Noise (Jimenez 2014) screen-door threshold in [0, 1).
+fn ign_dither(frag_xy: vec2f) -> f32 {
+    return fract(52.9829189 * fract(dot(floor(frag_xy), vec2f(0.06711056, 0.00583715))));
 }
 
 // Standard fade (alpha in [0, 1]): keeps pixels where alpha > threshold.
@@ -193,7 +185,7 @@ fn bayer4x4(p: vec2u) -> f32 {
 fn dither_discard(alpha: f32, frag_xy: vec2f) -> bool {
     if (alpha >= 0.999) { return false; }
     if (alpha <= 0.001) { return true; }
-    return alpha <= bayer4x4(vec2u(frag_xy));
+    return alpha <= ign_dither(frag_xy);
 }
 
 // Complementary fade-in (alpha in [0, 1]): keeps pixels where (1 - alpha) <= threshold.
@@ -201,5 +193,5 @@ fn dither_discard(alpha: f32, frag_xy: vec2f) -> bool {
 fn dither_discard_complementary(alpha: f32, frag_xy: vec2f) -> bool {
     if (alpha >= 0.999) { return false; }
     if (alpha <= 0.001) { return true; }
-    return (1.0 - alpha) > bayer4x4(vec2u(frag_xy));
+    return (1.0 - alpha) > ign_dither(frag_xy);
 }

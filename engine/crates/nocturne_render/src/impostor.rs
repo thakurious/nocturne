@@ -226,11 +226,10 @@ mod tests {
         }
     }
 
-    /// CPU mirror of the WGSL 4x4 Bayer matrix in `shaders/common.wgsl`.
-    const BAYER: [u32; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
-
-    fn bayer4x4(x: u32, y: u32) -> f32 {
-        (BAYER[((y & 3) * 4 + (x & 3)) as usize] as f32 + 0.5) / 16.0
+    /// CPU mirror of the WGSL Interleaved Gradient Noise (IGN) threshold in `shaders/common.wgsl`.
+    fn ign_dither(x: u32, y: u32) -> f32 {
+        let inner = (x as f32 * 0.06711056 + y as f32 * 0.00583715).fract();
+        (52.9829189 * inner).fract()
     }
 
     fn dither_discard(alpha: f32, x: u32, y: u32) -> bool {
@@ -240,7 +239,7 @@ mod tests {
         if alpha <= 0.001 {
             return true;
         }
-        alpha <= bayer4x4(x, y)
+        alpha <= ign_dither(x, y)
     }
 
     fn dither_discard_complementary(alpha: f32, x: u32, y: u32) -> bool {
@@ -250,22 +249,35 @@ mod tests {
         if alpha <= 0.001 {
             return true;
         }
-        (1.0 - alpha) > bayer4x4(x, y)
+        (1.0 - alpha) > ign_dither(x, y)
     }
 
     #[test]
-    fn a2_bayer_matrix_and_complementary_partition() {
-        let mut seen = [false; 16];
-        for &v in &BAYER {
-            assert!(v < 16);
-            assert!(!seen[v as usize], "duplicate Bayer value {v}");
-            seen[v as usize] = true;
+    fn a2_ign_dither_uniform_coverage_and_complementary_partition() {
+        // Interleaved Gradient Noise over a 64x64 block must cover the unit interval uniformly
+        // (±3%) with no blocky 4x4 repeat, and stay in (0, 1).
+        const N: u32 = 64;
+        let total = (N * N) as f32;
+        for &t in &[0.1f32, 0.25, 0.5, 0.75, 0.9] {
+            let mut below = 0u32;
+            for y in 0..N {
+                for x in 0..N {
+                    let v = ign_dither(x, y);
+                    assert!(v >= 0.0 && v < 1.0, "IGN value {v} at ({x},{y}) out of [0,1)");
+                    if v < t {
+                        below += 1;
+                    }
+                }
+            }
+            let share = below as f32 / total;
+            assert!(
+                (share - t).abs() <= 0.03,
+                "IGN share below {t} = {share:.4} outside ±3%"
+            );
         }
-        assert!(seen.iter().all(|&s| s), "Bayer matrix must cover 0..15 exactly once");
-        for y in 0..4u32 {
-            for x in 0..4u32 {
-                let b = bayer4x4(x, y);
-                assert!(b > 0.0 && b < 1.0);
+        // Exact complementary partition across all pixels and alphas.
+        for y in 0..16u32 {
+            for x in 0..16u32 {
                 for &t in &[0.1f32, 0.25, 0.5, 0.75, 0.9] {
                     let out_discard = dither_discard(1.0 - t, x, y);
                     let in_discard = dither_discard_complementary(t, x, y);

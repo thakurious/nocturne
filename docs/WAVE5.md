@@ -52,16 +52,30 @@ Backup bare repo: `/data/nocturne.git`. Tar snapshot before wave 5: `/data/kestr
 | W5-6 | Separate `kestrel_content` out of `nocturne_procgen` (move `level/`, `texgen/recipes.rs`, `meshkit/kit/` to `games/kestrel/crates/kestrel_content/`) | `docs/wave5/W5-6-kestrel-content-split.md` | done (`4754b9a`, 33+27 tests, engine 100% Kestrel-free) |
 | Research | Foliage & rocks deep survey (Blueprint Bin vegetation guides, ProcThreeTree 1,444-species audit, SeedRock, Poly Haven, GPU Bézier grass, octahedral impostors) | `docs/wave5/RESEARCH-foliage-and-rocks.md` | **approved by owner (15 Dec 2026)** — hybrid ProcThreeTree + Blueprint Bin guides |
 
-### Batch 3 (Multi-Biome Foliage, Grass, Impostors & Rocks — Batch 3a running now)
-Strict anti-flicker & optimization gates: mip alpha-coverage preservation (no distant crown thinning/strobing), stable world-locked instance IDs + dithered LOD/impostor cross-fade with hysteresis (no density-change popping), TAA wind motion vectors (`_WIND` -> `InstanceFlags::WIND`), toroidal world-locked GPU Bézier grass (zero alpha overdraw, zero crawling), and 60+ FPS @ 1920×1200 on Arc 140V.
+### Batch 3 (Multi-Biome Foliage, Grass, Impostors & Rocks — in visual polish)
+Strict anti-flicker & optimization gates: mip alpha-coverage preservation (no distant crown thinning/strobing), stable world-locked instance IDs + dithered LOD/impostor cross-fade with hysteresis (no density-change popping), TAA wind motion vectors (`_WIND` -> `InstanceFlags::WIND`), toroidal world-locked GPU Bézier grass (zero alpha overdraw, zero crawling), natural wilderness clumping/clearings, and 60+ FPS @ 1920×1200 on Arc 140V.
 | ID | Task | Spec | Status |
 |---|---|---|---|
-| W5-7 | `nocturne_foliage` (data-driven `FoliageBlueprint`, seeded per-tile Poisson scatter per `hungryproton-scatter`, road/water/pad/slope exclusion) + 6 new multi-biome `ProcThreeTree` exports | `docs/wave5/W5-7-foliage-scatter-and-assets.md` | running |
-| W5-8 | Anti-flicker mip alpha-coverage preservation + GPU Toroidal Bézier Grass pass in `nocturne_render` (`brunosimon/folio-2025` + *Ghost of Tsushima*, sun/shadow/wind/TAA velocities) | `docs/wave5/W5-8-gpu-grass-and-mip-coverage.md` | running |
-| W5-9 | Hemisphere Octahedral Impostor baker & renderer (`tree-impostor-capture--samg-coder-procthreetree`) + dithered LOD cross-fade + wire foliage, GPU grass & impostors into live 5×5 km `--scene terrain` + motion-sequence flicker audit | next after 3a | planned |
+| W5-7 | `nocturne_foliage` (data-driven `FoliageBlueprint`, seeded per-tile Poisson scatter per `hungryproton-scatter`, road/water/pad/slope exclusion) + 6 new multi-biome `ProcThreeTree` exports | `docs/wave5/W5-7-foliage-scatter-and-assets.md` | done (`49bc4b9`, 22 tests, 1.9 ms/tile) |
+| W5-8 | Anti-flicker mip alpha-coverage preservation + GPU Toroidal Bézier Grass pass in `nocturne_render` (`brunosimon/folio-2025` + *Ghost of Tsushima*, sun/shadow/wind/TAA velocities) | `docs/wave5/W5-8-gpu-grass-and-mip-coverage.md` | done (`de49fe4`, 140 render tests) |
+| W5-9a | Hemisphere Octahedral Impostor baker & renderer (`tree-impostor-capture--samg-coder-procthreetree`) + complementary screen-door dither in `nocturne_render` | `docs/wave5/W5-9a-impostors-and-dither.md` | done (`849a746`, 147 render tests, 0.98–1.00 silhouette match) |
+| W5-9b | Wire live multi-biome foliage, toroidal grass & impostors into `--scene terrain` + Kestrel-free `foliage_world` sample & `ENGINE_GUIDE` docs | `docs/wave5/W5-9b-live-foliage-terrain-integration.md` | done (`70a7ff8`, 69.4 FPS @ 1920×1200, 12 views + motion) |
+| W5-9c | Dense 7-blade arching carpet grass & forest beds + natural fractal grove/clearing scatter (eliminate orchard grid) + vibrant 3D foliage lighting + IGN dither + oasis pond alignment | `docs/wave5/W5-9c-foliage-visual-polish.md` | done (103.0 FPS @ 1920×1200, p99 13.9 ms, 216k curved blades, 148+35+23+17+7 tests) |
 
-### Batch 4 (Planned — World, Facade, Upscaling, Nav & CLI)
+### Batch 4 (Planned — World, Facade, Upscaling, Nav, CLI & Framework Patterns)
 | ID | Task | Notes |
 |---|---|---|
 | W5-10 | Temporal upscaling (High preset ~80% → 1920×1200) + pass-budget shrink (AO/clouds/post) | Measured with `--ab` bench + FLIP comparison |
-| W5-11 | `nocturne_world` + `nocturne` facade crate + `nocturne` CLI (`tools/cli/`, ROADMAP 5.9) + tiled navmesh (`navmesh-rs`, ROADMAP 5.5) | Games link only `nocturne` |
+| W5-11 | `nocturne_world` + `nocturne` facade crate + `nocturne` CLI (ROADMAP 5.9) + tiled navmesh (`navmesh-rs`, ROADMAP 5.5) | Games link only `nocturne`. Incorporates Wave 5 engine-framework patterns inspired by `Tristan578/project-forge`: unified typed JSON command/event bus (`handle_command` style) with strict finite/range validation and actionable error responses; automated architecture-boundary gate ensuring zero `kestrel*` leakage into `engine/`; honest capability matrix separating real end-to-end `proven` features (no mocked substitutions) from `partial`/`planned`; schema-checked CLI/API docs. |
+
+## 4. Future Exploration & External Reference Repos
+
+Recorded per owner request (15 Dec 2026) for deeper exploration:
+
+1. **SpawnForge / Project Forge (`https://github.com/Tristan578/project-forge`) — Wave 5 Batch 4 + deeper follow-up:**
+   - **Adopted in Wave 5 (W5-11):** single unified JSON command/event bus shared by CLI, tools, scripts, and AI agents; strict command-boundary input validation returning structured `{ success, error }` payloads; machine-enforced architecture boundary checks; honest end-to-end capability matrix banning mocked proofs; registry-generated docs/schemas.
+   - **Explore further later:** MCP relay architecture (keeping Nocturne's command surface compact and 100% verified, avoiding 383-command bloat), visual editor shell decoupled strictly over the command bus, and drag-and-drop/data-driven game behaviors.
+2. **C++ 3D Styles (`https://github.com/petergpt/cpp-3d-styles`, MIT — 630 styles + 15 short films) — Post-Wave-5 cinematics, look-dev & procedural reference:**
+   - **In-engine Look Recipes & Cutscene Sequencer:** adopt the searchable Look Recipe pattern (data-driven `Environment` + `RenderSettings` post/grade + lens/weather presets) and deterministic code-driven shot sequencer (`frame(t)` camera rails, lighting/animation beats, `ffmpeg` MP4 video capture, and "prove the hardest beat in motion" verification) running directly on Nocturne's 60+ FPS GPU renderer.
+   - **MIT technique & math reference:** study and port self-contained procedural geometry (lathed/swept shapes into `nocturne_procgen`), shaders (wet puddles/enamel ripples, volumetric light shafts, rain/weather), and pure-code procedural score/sound synthesis (when revisiting `nocturne_audio`).
+   - **Offline stylized cinematics:** optional external workflow for pre-rendered stylized intro movies or trailers where appropriate.

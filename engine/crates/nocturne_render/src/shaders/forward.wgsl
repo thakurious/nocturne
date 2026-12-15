@@ -116,7 +116,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     // Screen-space AO (render resolution, 1.0 = open).
     let uv_screen = in.pos.xy * G.render_size.zw;
     let ao_ss = textureSampleLevel(ao_tex, lin_samp, uv_screen, 0.0).a;
+#ifdef FOLIAGE_CUTOUT
+    // Thin cutout leaf cards overlap densely: soften screen-space GTAO so crowns are never crushed black.
+    let ao = mix(1.0, ao_ss, 0.35) * mo.ao;
+#else
     let ao = ao_ss * mo.ao;
+#endif
 
     let s = make_surface(mo.albedo, mo.roughness, mo.metallic, ao, ng, max(dot(n, v), 1e-3));
 
@@ -128,7 +133,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     }
     let direct = brdf_cos(n, v, sun_l, s) * G.sun_illum.xyz * sun_vis;
     let local = eval_local_lights(in.world, n, v, s);
+#ifdef FOLIAGE_CUTOUT
+    // Upward-blended ambient normal lifts shadowed leaf undersides to rich deep canopy green.
+    let n_amb = normalize(mix(n, vec3f(0.0, 1.0, 0.0), 0.35));
+    let ambient = ambient_light(n_amb, v, s, ao);
+#else
     let ambient = ambient_light(n, v, s, ao);
+#endif
     if (dbg >= DEBUG_SUN_SHADOW) {
         // Lighting debug views (display-referred; LightCount: blue = 0, green = 4, red = 12 or more).
         if (dbg == DEBUG_SUN_SHADOW) { return vec4f(vec3f(sun_vis) * mix(vec3f(1.0), shadow_layer_tint(in.world, ng), 0.35), 1.0); }
@@ -144,7 +155,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
 #ifdef FOLIAGE_CUTOUT
 #ifdef FOLIAGE_TWO_SIDED
     // Transmitted sunlight through thin two-sided cut-out leaves; n is the shading normal facing the viewer.
-    lo += mo.albedo * G.sun_illum.xyz * sun_vis * max(dot(-n, sun_l), 0.0) * MK.d.x / PI;
+    // Keep a partial-self-shadow floor so backlit canopies stay glowing instead of turning black.
+    lo += mo.albedo * G.sun_illum.xyz * max(sun_vis, 0.22) * max(dot(-n, sun_l), 0.0) * MK.d.x / PI;
 #endif
 #endif
     // Pre-exposure (docs/WAVE2.md section 4): the HDR target holds exposed radiance.

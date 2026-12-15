@@ -1,16 +1,19 @@
-//! GPU toroidal Bézier grass pass (wave 5 W5-8).
+//! GPU toroidal Bézier tussock grass pass (wave 5 W5-9c).
 //!
-//! Follows the Blueprint Bin guide `grass-rendering--brunosimon-folio-2025` and the Ghost of Tsushima curved
-//! blade technique: a persistent static instance buffer of `grid_n * grid_n` jittered XZ anchors is generated
-//! once (rebuilt only when `grid_n` or `radius_m` changes), and the vertex shader wraps every anchor around the
-//! camera XZ centre with a floor-based toroidal period `S = 2 * radius_m`. Camera movement therefore costs one
-//! small uniform write and never uploads or reallocates vertices.
+//! Follows the Blueprint Bin guide `grass-rendering--brunosimon-folio-2025`: a persistent static instance
+//! buffer of `grid_n * grid_n` jittered XZ anchors is generated once (rebuilt only when `grid_n` or
+//! `radius_m` changes), and the vertex shader wraps every anchor around the camera XZ centre with a
+//! floor-based toroidal period `S = 2 * radius_m`. Camera movement therefore costs one small uniform write
+//! and never uploads or reallocates vertices.
 //!
-//! Each blade is a 5-vertex, 3-triangle curved tapered ribbon (base-L, base-R, mid-L, mid-R, tip) drawn with
-//! `draw_indexed(0..9, 0, 0..blade_count)`. It reads ground height / density / blade size and linear base / tip
-//! colour / wind bend from the small `GrassPatchData` textures (re-uploaded only when `revision` or the patch
-//! identity changes), lights with the same globals and shadow map as `forward.wgsl`, and writes exact TAA
-//! velocity into the velocity target alongside the HDR colour and reverse-Z depth.
+//! Each anchor instance is a 7-blade irregular overlapping wild tussock; every blade is a 7-vertex,
+//! 5-triangle smooth quadratic Bézier ribbon (`49` vertices, `105` indices per instance) drawn with
+//! `draw_indexed(0..105, 0, 0..blade_count)`. The shader breaks grid rows with a continuous world-space
+//! position warp, culls behind-camera / off-screen tussocks in the vertex stage, and adapts blade count and
+//! width by distance. It reads ground height / density / blade size and linear base / tip colour / wind bend
+//! from the small `GrassPatchData` textures (re-uploaded only when `revision` or the patch identity changes),
+//! lights with the same globals and shadow map as `forward.wgsl`, and writes exact TAA velocity into the
+//! velocity target alongside the HDR colour and reverse-Z depth.
 
 use super::*;
 use crate::shader;
@@ -23,8 +26,30 @@ use nocturne_core::Rng;
 const ANCHOR_STRIDE: u64 = 16;
 const ANCHOR_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x4];
 
-/// Blade triangles over local vertices 0=base-L, 1=base-R, 2=mid-L, 3=mid-R, 4=tip.
-const BLADE_INDICES: [u16; 9] = [0, 1, 3, 0, 3, 2, 2, 3, 4];
+/// Triangles over local vertices 0=base-L, 1=base-R, 2=low-L, 3=low-R, 4=high-L, 5=high-R, 6=tip.
+/// The same 15-index pattern repeats for all 7 blades offset by `b * 7` (49 vertices, 105 indices).
+const BLADE_LOCAL_INDICES: [u16; 15] = [0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4, 4, 5, 6];
+/// Number of blades drawn per tussock anchor.
+pub const BLADES_PER_TUSSOCK: u32 = 7;
+/// Vertices per tapered quadratic Bézier blade (4 stations: base L/R, low L/R, high L/R, tip).
+pub const VERTS_PER_BLADE: u32 = 7;
+
+const fn build_blade_indices() -> [u16; 105] {
+    let mut out = [0u16; 105];
+    let mut b = 0usize;
+    while b < BLADES_PER_TUSSOCK as usize {
+        let base = (b * VERTS_PER_BLADE as usize) as u16;
+        let mut k = 0usize;
+        while k < BLADE_LOCAL_INDICES.len() {
+            out[b * BLADE_LOCAL_INDICES.len() + k] = base + BLADE_LOCAL_INDICES[k];
+            k += 1;
+        }
+        b += 1;
+    }
+    out
+}
+/// 7 blades x 5 triangles = 35 triangles (105 indices) per tussock instance.
+const BLADE_INDICES: [u16; 105] = build_blade_indices();
 
 /// The exact toroidal wrap used by `grass.wgsl`: floor-based modulo so negative coordinates wrap correctly.
 /// Anchors are stored in `[-S/2, S/2)` around the origin; moving `center` keeps them world-locked until the
@@ -82,6 +107,7 @@ struct PatchTextures {
 pub struct GrassPass {
     pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
     uniform_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     anchors: Option<wgpu::Buffer>,
@@ -130,6 +156,36 @@ fn upload_patch_rows(queue: &wgpu::Queue, tex: &wgpu::Texture, size: u32, bytes_
     }
 }
 
+/// Round-to-nearest IEEE 754 binary16 conversion for the filterable grass height/density map.
+fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let mut exp = (((bits >> 23) & 0xFF) as i32) - 127 + 15;
+    let mut mant = bits & 0x007F_FFFF;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        mant |= 0x0080_0000;
+        let shift = (14 - exp) as u32;
+        let half = 1u32 << (shift - 1);
+        let m = (mant + half) >> shift;
+        return sign | m as u16;
+    }
+    if exp >= 31 {
+        return sign | 0x7C00;
+    }
+    mant += 0x1000;
+    if mant >= 0x0080_0000 {
+        mant = 0;
+        exp += 1;
+        if exp >= 31 {
+            return sign | 0x7C00;
+        }
+    }
+    sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+}
+
 fn make_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     let vf = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
     let tex = |binding, filterable| wgpu::BindGroupLayoutEntry {
@@ -151,10 +207,16 @@ fn make_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
                 count: None,
             },
-            // Rgba32Float is sampled with manual textureLoad bilinear filtering, so it is unfilterable.
-            tex(1, false),
+            // Rgba16Float is hardware-filterable (f32 -> f16 keeps height within a few cm; roots embed 4 cm).
+            tex(1, true),
             tex(2, true),
             tex(3, true),
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: vf,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
         ],
     })
 }
@@ -193,6 +255,15 @@ impl GrassPass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("grass patch sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
         use wgpu::util::DeviceExt;
         let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("grass blade indices"),
@@ -202,6 +273,7 @@ impl GrassPass {
         Self {
             pipeline,
             bgl,
+            sampler,
             uniform_buf,
             index_buf,
             anchors: None,
@@ -250,7 +322,7 @@ impl GrassPass {
         }
         let need_alloc = self.patch.as_ref().map_or(true, |p| p.map_size != size);
         if need_alloc {
-            let (hd_t, hd_v) = patch_texture(device, "grass height_density", size, wgpu::TextureFormat::Rgba32Float);
+            let (hd_t, hd_v) = patch_texture(device, "grass height_density", size, wgpu::TextureFormat::Rgba16Float);
             let (cw_t, cw_v) = patch_texture(device, "grass color_wind", size, wgpu::TextureFormat::Rgba8Unorm);
             let (tip_t, tip_v) = patch_texture(device, "grass tip_color", size, wgpu::TextureFormat::Rgba8Unorm);
             self.patch = Some(PatchTextures {
@@ -264,7 +336,14 @@ impl GrassPass {
             });
         }
         let p = self.patch.as_ref().expect("patch textures allocated above");
-        upload_patch_rows(queue, &p.height_density, size, 16, bytemuck::cast_slice(&patch.height_density[..n]));
+        let mut hd16: Vec<u16> = Vec::with_capacity(n * 4);
+        for t in &patch.height_density[..n] {
+            hd16.push(f32_to_f16(t[0]));
+            hd16.push(f32_to_f16(t[1]));
+            hd16.push(f32_to_f16(t[2]));
+            hd16.push(f32_to_f16(t[3]));
+        }
+        upload_patch_rows(queue, &p.height_density, size, 8, bytemuck::cast_slice(&hd16));
         upload_patch_rows(queue, &p.color_wind, size, 4, bytemuck::cast_slice(&patch.color_wind[..n]));
         upload_patch_rows(queue, &p.tip_color, size, 4, bytemuck::cast_slice(&patch.tip_color[..n]));
         if need_alloc || self.patch_bg.is_none() {
@@ -276,6 +355,7 @@ impl GrassPass {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&p.height_view) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&p.color_view) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&p.tip_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             }));
         }
@@ -301,10 +381,16 @@ impl GrassPass {
             return;
         }
         let center = if grass.center_xz[0].is_finite() && grass.center_xz[1].is_finite() { grass.center_xz } else { [0.0, 0.0] };
+        // Precompute per-vertex constants on the CPU: cell size, 1 / toroidal side and the normalised camera
+        // forward XZ used by the fast behind-camera cull (saves a divide + normalise on every vertex).
+        let fwd = ctx.frame.camera.forward();
+        let fwd_len = (fwd.x * fwd.x + fwd.z * fwd.z).sqrt();
+        let (fwd_x, fwd_z) = if fwd_len > 1e-5 { (fwd.x / fwd_len, fwd.z / fwd_len) } else { (0.0, -1.0) };
+        let side = 2.0 * radius_m;
         let uniforms = GrassUniforms {
-            center_radius: [center[0], center[1], radius_m, 2.0 * radius_m],
+            center_radius: [center[0], center[1], radius_m, side],
             map: [patch.origin_xz[0], patch.origin_xz[1], patch.span_m, 1.0 / patch.span_m],
-            params: [grid_n as f32, (grid_n * grid_n) as f32, 0.0, 0.0],
+            params: [side / grid_n as f32, 1.0 / side, fwd_x, fwd_z],
         };
         // Zero GPU uploads on frames where the centre and patch window did not change.
         if self.last_uniform != Some(uniforms) {
@@ -354,7 +440,7 @@ impl GrassPass {
         pass.draw_indexed(0..BLADE_INDICES.len() as u32, 0, 0..blade_count);
         drop(pass);
         ctx.counters.draw_calls += 1;
-        ctx.counters.triangles += 3 * blade_count as u64;
+        ctx.counters.triangles += (BLADE_INDICES.len() as u64 / 3) * blade_count as u64;
         ctx.counters.instances += blade_count as u64;
         self.draws += 1;
     }
@@ -394,5 +480,31 @@ mod tests {
             assert!(p[0] >= -20.0 && p[0] < 20.0 && p[1] >= -20.0 && p[1] < 20.0, "{p:?}");
             assert!(p[2] >= 0.0 && p[2] <= 1.0 && p[3] >= 0.0 && p[3] <= 1.0);
         }
+    }
+
+    #[test]
+    fn seven_blade_tussock_index_layout_matches_curved_bezier_stations() {
+        // 7 blades x 7 vertices x 5 triangles = 49 vertices, 105 indices per tussock.
+        assert_eq!(BLADES_PER_TUSSOCK, 7);
+        assert_eq!(VERTS_PER_BLADE, 7);
+        assert_eq!(BLADE_INDICES.len(), 105);
+        // Every vertex index stays inside one blade's 7-vertex block and every blade uses the
+        // exact quadratic-strip pattern at stations {0.0, 0.33, 0.67, 1.0}.
+        for b in 0..7usize {
+            let base = (b * 7) as u16;
+            for k in 0..15usize {
+                let idx = BLADE_INDICES[b * 15 + k];
+                assert!(idx >= base && idx < base + 7, "blade {b} index {idx} escaped its 7-vertex block");
+            }
+            let local: Vec<u16> = (0..15).map(|k| BLADE_INDICES[b * 15 + k] - base).collect();
+            assert_eq!(local, BLADE_LOCAL_INDICES.to_vec(), "blade {b} strip pattern changed");
+        }
+        // All 49 vertices of the tussock are referenced and the 105 indices form 35 triangles.
+        let mut used = [false; 49];
+        for &idx in &BLADE_INDICES {
+            used[idx as usize] = true;
+        }
+        assert!(used.iter().all(|&u| u), "not every tussock vertex is referenced");
+        assert_eq!(BLADE_INDICES.len() / 3, 35);
     }
 }

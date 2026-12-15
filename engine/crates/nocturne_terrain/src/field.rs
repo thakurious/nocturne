@@ -312,7 +312,7 @@ impl WorldTerrain {
                 continue;
             }
             // Keep the Proving Ground biome boundary exact; its flat pad stays a crisp geometric pad.
-            let warp_shape = !matches!(region.profile.kind, BiomeKind::ProvingGround);
+            let warp_shape = !matches!(region.profile.kind, BiomeKind::ProvingGround | BiomeKind::Oasis);
             let (sx, sz) = if warp_shape { (wx, wz) } else { (x, z) };
             let w = region.shape.weight(sx, sz) * region.weight.max(0.0) as f64;
             if w > 0.0 {

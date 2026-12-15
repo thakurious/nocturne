@@ -1,7 +1,7 @@
 //! Seeded Bridson Poisson-disk scatter over a terrain tile.
 //!
 //! Follows the Blueprint Bin `procedural-scatter--hungryproton-scatter` guide:
-//! - seeded active list with `k = 15` candidates drawn at `r..2r` on the XZ circle,
+//! - seeded active list with `k = 8` candidates drawn at `r..2r` on the XZ circle,
 //! - a 2D spatial grid with cell side `r / sqrt(2)`, x-fast stride `iz * nx + ix`, and an
 //!   inclusive `±2` cell stencil,
 //! - optional snapshot nearest-neighbour relaxation (`3` iterations, step `0.01 * 0.5^k`,
@@ -12,7 +12,7 @@
 //!    disconnected valid biome islands inside one tile are never missed;
 //! 2. grid strides are explicitly x-fast (`iz * nx + ix`) and bounded.
 
-use std::f32::consts::{SQRT_2, TAU};
+use std::f32::consts::TAU;
 
 use glam::{Vec2, Vec3};
 use nocturne_core::rng::splitmix64;
@@ -20,7 +20,7 @@ use nocturne_core::{Rng, SurfaceKind};
 use nocturne_terrain::roads::RoadHit;
 use nocturne_terrain::{BiomeKind, BiomeSample, TileCoord, WorldPos, WorldTerrain};
 
-use crate::palette::{FoliageBlueprint, SpeciesId, SpeciesRule};
+use crate::palette::{FoliageBlueprint, FoliageClass, SpeciesId, SpeciesRule};
 
 /// One scattered foliage/rock instance on a tile.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -257,116 +257,151 @@ fn rng_seed(seed: u64, coord: TileCoord, species: SpeciesId, salt: u64) -> u64 {
     splitmix64(seed ^ salt ^ splitmix64(tile_key ^ ((species.0 as u64) << 29)))
 }
 
+// --- Continuous world-space fractal groves & clearings ---
+
+#[inline]
+fn grove_hash(ix: i32, iz: i32, seed: u64) -> f32 {
+    let mut h = seed
+        ^ (ix as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (iz as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= h >> 31;
+    (h >> 40) as f32 * (1.0 / 16_777_216.0)
+}
+
+/// Self-contained deterministic 2D value noise over world lattice coordinates (seamless across tiles).
+#[inline]
+fn grove_value_noise(x: f32, z: f32, seed: u64) -> f32 {
+    let ix_f = x.floor();
+    let iz_f = z.floor();
+    let fx = x - ix_f;
+    let fz = z - iz_f;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uz = fz * fz * (3.0 - 2.0 * fz);
+    let ix = ix_f as i32;
+    let iz = iz_f as i32;
+    let a = grove_hash(ix, iz, seed);
+    let b = grove_hash(ix + 1, iz, seed);
+    let c = grove_hash(ix, iz + 1, seed);
+    let d = grove_hash(ix + 1, iz + 1, seed);
+    let top = a + (b - a) * ux;
+    let bot = c + (d - c) * ux;
+    (top + (bot - top) * uz).clamp(0.0, 1.0)
+}
+
+/// Continuous world-space natural grove / clearing mask in `0.0..=1.0`.
+///
+/// Pure function of world `(wx, wz)` (seamless across tile borders) and the blueprint seed. A
+/// 2-octave macro fBm plus a single medium-frequency cluster octave, with wavelengths scaled by
+/// foliage class: trees form dense hugging groves separated by open grassy clearings/glades,
+/// shrubs/ferns grow in wild thickets and pockets, cacti cluster in desert washes, rocks form
+/// outcrops, and reeds clump along stretches of shoreline. Callers cut off clearings below ~0.22
+/// and ramp density smoothly across the remaining range.
+pub fn natural_grove_density(wx: f64, wz: f64, seed: u64, class: FoliageClass) -> f32 {
+    if !wx.is_finite() || !wz.is_finite() {
+        return 0.0;
+    }
+    let (wl_a, wl_b, wa, shift, contrast) = match class {
+        FoliageClass::Tree => (85.0f32, 26.0f32, 0.62f32, 0.55f32, 3.5f32),
+        FoliageClass::Shrub | FoliageClass::Fern => (28.0, 9.0, 0.60, 0.620, 3.9),
+        FoliageClass::Cactus => (42.0, 13.0, 0.62, 0.55, 3.5),
+        FoliageClass::Rock => (52.0, 14.0, 0.62, 0.55, 3.5),
+        FoliageClass::Reed => (18.0, 6.0, 0.72, 0.55, 3.5),
+    };
+    let x = wx as f32;
+    let z = wz as f32;
+    let sa = seed ^ 0x6A09_E667_F3BC_C909;
+    let ax = x / wl_a;
+    let az = z / wl_a;
+    let m0 = grove_value_noise(ax, az, sa);
+    let m1 = grove_value_noise(
+        ax * 2.03 + 17.31,
+        az * 2.03 - 11.73,
+        sa.wrapping_add(0x9E37_79B9_7F4A_7C15),
+    );
+    let macro_n = (m0 * 0.5 + m1 * 0.25) / 0.75;
+    let mid_n = grove_value_noise(
+        x / wl_b + 31.7,
+        z / wl_b - 11.3,
+        seed ^ 0xBB67_AE85_84CA_A73B,
+    );
+    let blended = wa * macro_n + (1.0 - wa) * mid_n;
+    // Expand contrast around the reference mean so grove cores are dense and clearings drop to zero.
+    ((blended - shift) * contrast + 0.5).clamp(0.0, 1.0)
+}
+
 struct PointMeta {
     local: Vec2,
     height: f32,
     normal: Vec3,
-}
-
-/// Containment-free minimum-spacing validation for a relaxed tile list, using the same
-/// `r / sqrt(2)` x-fast grid with a ±2 stencil instead of an O(N^2) pair scan.
-fn relaxed_spacing_ok(points: &[Vec2], r: f32) -> bool {
-    let limit = (r - 1e-4).max(0.0);
-    let limit2 = limit * limit;
-    let mut max_x = 0.0f32;
-    let mut max_y = 0.0f32;
-    for p in points {
-        max_x = max_x.max(p.x);
-        max_y = max_y.max(p.y);
-    }
-    let cell = (r / SQRT_2).max(1e-4);
-    let nx = (((max_x / cell).floor() as usize) + 1).max(1);
-    let ny = (((max_y / cell).floor() as usize) + 1).max(1);
-    let mut slots = vec![-1i32; nx * ny];
-    for (i, &p) in points.iter().enumerate() {
-        if !p.x.is_finite() || !p.y.is_finite() || p.x < 0.0 || p.y < 0.0 {
-            return false;
-        }
-        let cx = (p.x / cell).floor() as i32;
-        let cy = (p.y / cell).floor() as i32;
-        for dz in -2..=2 {
-            let iz = cy + dz;
-            if iz < 0 || iz >= ny as i32 {
-                continue;
-            }
-            for dx in -2..=2 {
-                let ix = cx + dx;
-                if ix < 0 || ix >= nx as i32 {
-                    continue;
-                }
-                let slot = slots[iz as usize * nx + ix as usize];
-                if slot >= 0 {
-                    let q = points[slot as usize];
-                    let ddx = q.x - p.x;
-                    let ddy = q.y - p.y;
-                    if ddx * ddx + ddy * ddy < limit2 {
-                        return false;
-                    }
-                }
-            }
-        }
-        let ix = cx.clamp(0, nx as i32 - 1) as usize;
-        let iz = cy.clamp(0, ny as i32 - 1) as usize;
-        slots[iz * nx + ix] = i as i32;
-    }
-    true
+    grove: f32,
 }
 
 struct Grid {
     cell: f32,
-    nx: usize,
-    nz: usize,
-    slots: Vec<i32>,
+    /// Padded cell grid side (one border cell on every side so stencil lookups need no bounds checks).
+    stride: usize,
+    cells: usize,
+    /// Head point index per cell (`-1` empty); `next` chains points sharing a cell.
+    head: Vec<i32>,
+    next: Vec<i32>,
 }
 
 impl Grid {
     fn new(tile_size: f32, r: f32) -> Self {
-        let cell = (r / SQRT_2).max(1e-4);
-        let nx = ((tile_size / cell).ceil() as usize).max(1);
-        let nz = nx;
-        Self { cell, nx, nz, slots: vec![-1; nx * nz] }
+        // Cell side = r: any point closer than r must fall in the same or an adjacent cell, so a
+        // 3x3 stencil is exact. A cell can hold up to a few points, chained through `next`.
+        let cell = r.max(1e-4);
+        let cells = ((tile_size / cell).ceil() as usize).max(1);
+        let stride = cells + 2;
+        Self { cell, stride, cells, head: vec![-1; stride * stride], next: Vec::new() }
     }
 
     #[inline]
-    fn cell_coord(&self, p: Vec2) -> (i32, i32) {
-        let cx = (p.x / self.cell).floor() as i32;
-        let cz = (p.y / self.cell).floor() as i32;
-        (cx.clamp(0, self.nx as i32 - 1), cz.clamp(0, self.nz as i32 - 1))
+    fn cell_index(&self, p: Vec2) -> usize {
+        let cx = ((p.x / self.cell).floor() as usize).min(self.cells - 1) + 1;
+        let cz = ((p.y / self.cell).floor() as usize).min(self.cells - 1) + 1;
+        cz * self.stride + cx
     }
 
     /// True when no indexed point lies closer than `r` (strict `< r^2` rejection).
+    #[inline]
     fn is_valid(&self, points: &[PointMeta], r2: f32, p: Vec2) -> bool {
-        let (cx, cz) = self.cell_coord(p);
-        for dz in -2..=2 {
-            let iz = cz + dz;
-            if iz < 0 || iz >= self.nz as i32 {
-                continue;
-            }
-            for dx in -2..=2 {
-                let ix = cx + dx;
-                if ix < 0 || ix >= self.nx as i32 {
-                    continue;
+        let center = self.cell_index(p);
+        let s = self.stride;
+        for offset in [
+            center - s - 1,
+            center - s,
+            center - s + 1,
+            center - 1,
+            center,
+            center + 1,
+            center + s - 1,
+            center + s,
+            center + s + 1,
+        ] {
+            let mut slot = self.head[offset];
+            while slot >= 0 {
+                let q = points[slot as usize].local;
+                let ddx = q.x - p.x;
+                let ddz = q.y - p.y;
+                if ddx * ddx + ddz * ddz < r2 {
+                    return false;
                 }
-                // Explicit x-fast stride: row-major `iz * nx + ix`.
-                let idx = iz as usize * self.nx + ix as usize;
-                let slot = self.slots[idx];
-                if slot >= 0 {
-                    let q = points[slot as usize].local;
-                    let ddx = q.x - p.x;
-                    let ddz = q.y - p.y;
-                    if ddx * ddx + ddz * ddz < r2 {
-                        return false;
-                    }
-                }
+                slot = self.next[slot as usize];
             }
         }
         true
     }
 
+    #[inline]
     fn insert(&mut self, point_index: usize, p: Vec2) {
-        let (cx, cz) = self.cell_coord(p);
-        let idx = cz as usize * self.nx + cx as usize;
-        self.slots[idx] = point_index as i32;
+        let idx = self.cell_index(p);
+        self.next.push(self.head[idx]);
+        self.head[idx] = point_index as i32;
     }
 }
 
@@ -422,7 +457,7 @@ impl BiomeCache {
                         if ix < 0 || ix >= n as i32 {
                             continue;
                         }
-                                        let s = &samples[iz as usize * n + ix as usize];
+                        let s = &samples[iz as usize * n + ix as usize];
                         if s.surface == SurfaceKind::Concrete || s.weights[pg] > 0.05 {
                             pad = true;
                         }
@@ -480,6 +515,13 @@ fn accept_candidate(
 ) -> Option<PointMeta> {
     let wx = origin_x + local.x as f64;
     let wz = origin_z + local.y as f64;
+
+    // Continuous world-space grove / clearing mask: hard cutoff creates genuine open clearings and
+    // glades; inside groves acceptance ramps smoothly from the edge to dense grove cores.
+    let grove = natural_grove_density(wx, wz, blueprint.seed, rule.class);
+    if grove < 0.22 {
+        return None;
+    }
 
     // Exact cheap road rejection from the road network (same blend formulas as sample_biome).
     let road = terrain.roads().sample_distance(wx, wz);
@@ -552,8 +594,12 @@ fn accept_candidate(
     if affinity <= 0.0 {
         return None;
     }
+    let effective = affinity * smoothstep_f32(0.20, 0.78, grove);
+    if effective <= 0.0 {
+        return None;
+    }
     let roll = position_random01(blueprint.seed, coord, rule.id, wx, wz, 0x00AF_F1A1);
-    if roll >= affinity {
+    if roll >= effective {
         return None;
     }
 
@@ -565,7 +611,7 @@ fn accept_candidate(
     if normal.y <= 0.0 || !rule.slope_ok(normal.y) {
         return None;
     }
-    Some(PointMeta { local, height, normal })
+    Some(PointMeta { local, height, normal, grove })
 }
 
 fn scatter_species(
@@ -594,8 +640,9 @@ fn scatter_species(
     let mut active: Vec<usize> = Vec::new();
 
     // Multi-point fallback seed search across a coarse jittered grid so disconnected valid
-    // islands inside one tile are seeded, unlike a single startup center.
-    let seed_n = ((tile_size / (r * 2.0)).ceil() as usize).clamp(1, 12);
+    // islands / grove cores inside one tile are seeded, unlike a single startup center. Cap the
+    // seed cell at 16 m so sparse species (large spacing) still sample every grove core.
+    let seed_n = ((tile_size / (r * 2.0).min(16.0)).ceil() as usize).clamp(1, 16);
     let seed_cell = tile_size / seed_n as f32;
     let mut seed_rng = Rng::new(rng_seed(blueprint.seed, coord, rule.id, 0x5EED_0001));
     for gz in 0..seed_n {
@@ -622,9 +669,10 @@ fn scatter_species(
         }
     }
 
-    // Standard Bridson active-list growth with k = 15 candidates per active point.
+    // Bridson active-list growth (k = 8 candidates per active point keeps the Poisson disk
+    // near-maximal with natural variation, while bounding scatter time on dense fern thickets).
     let mut rng = Rng::new(rng_seed(blueprint.seed, coord, rule.id, 0xA11C_E001));
-    const K: usize = 15;
+    const K: usize = 8;
     while !active.is_empty() {
         let ai = rng.index(active.len());
         let center_idx = active[ai];
@@ -659,40 +707,28 @@ fn scatter_species(
         return Vec::new();
     }
 
-    // Snapshot relaxation with post-pass containment and spacing validation; revert on any violation.
-    let original: Vec<Vec2> = points.iter().map(|p| p.local).collect();
-    let mut relaxed = original.clone();
-    relax_positions_cpu(&mut relaxed, 3, 0.01, 0.5);
-    let mut valid = true;
-    for p in &relaxed {
-        if !p.x.is_finite() || !p.y.is_finite() || p.x < 0.0 || p.x > tile_size || p.y < 0.0 || p.y > tile_size {
-            valid = false;
-            break;
-        }
-    }
-    if valid {
-        valid = relaxed_spacing_ok(&relaxed, r);
-    }
-    let local_positions: Vec<Vec2> = if valid { relaxed } else { original };
-
+    // No nearest-neighbour relaxation here: relaxation packs points into an artificial equal-distance
+    // hexagonal lattice. Positions keep the true minimum Poisson clearance while the world-space grove
+    // mask above creates genuine tight clusters and open clearings. `relax_positions_cpu` stays exported
+    // for callers/tests that explicitly want regular spacing.
     let scale_lo = rule.scale_range.0.min(rule.scale_range.1).max(0.01);
     let scale_hi = rule.scale_range.0.max(rule.scale_range.1).max(scale_lo);
     let mut out = Vec::with_capacity(points.len());
     for (i, meta) in points.iter().enumerate() {
-        let p = local_positions[i];
+        let p = meta.local;
         let wx = origin_x + p.x as f64;
         let wz = origin_z + p.y as f64;
-        let delta = p - meta.local;
-        // Follow the local tangent plane for the tiny relaxation shift so the base stays grounded.
-        let grad_x = if meta.normal.y.abs() > 1e-4 { -meta.normal.x / meta.normal.y } else { 0.0 };
-        let grad_z = if meta.normal.y.abs() > 1e-4 { -meta.normal.z / meta.normal.y } else { 0.0 };
-        let y = meta.height as f64 + (grad_x * delta.x + grad_z * delta.y) as f64 - rule.sink_m as f64;
+        let y = meta.height as f64 - rule.sink_m as f64;
 
         let h_yaw = hash_u64(blueprint.seed, coord, rule.id, p.x.to_bits(), p.y.to_bits(), 0x0011);
         let h_scale = hash_u64(blueprint.seed, coord, rule.id, p.x.to_bits(), p.y.to_bits(), 0x0022);
         let h_tint = hash_u64(blueprint.seed, coord, rule.id, p.x.to_bits(), p.y.to_bits(), 0x0033);
         let yaw = hash01_u64(h_yaw) * TAU;
-        let scale = scale_lo + (scale_hi - scale_lo) * hash01_u64(h_scale);
+        // Age/size correlates with the grove core: mature large specimens in dense cores, younger
+        // smaller saplings near grove edges, with wide deterministic variation inside each band.
+        let core = smoothstep_f32(0.22, 0.88, meta.grove);
+        let scale_t = (0.5 * hash01_u64(h_scale) + 0.5 * core).clamp(0.0, 1.0);
+        let scale = scale_lo + (scale_hi - scale_lo) * scale_t;
         let tint_shift = hash01_u64(h_tint) * 2.0 - 1.0;
 
         let up = Vec3::Y;
@@ -703,8 +739,16 @@ fn scatter_species(
         } else {
             target = target.normalize();
         }
-        let tilt_z = (-target.x).clamp(-1.0, 1.0).asin();
-        let tilt_x = target.z.atan2(target.y);
+        let mut tilt_z = (-target.x).clamp(-1.0, 1.0).asin();
+        let mut tilt_x = target.z.atan2(target.y);
+        // Small deterministic natural lean (±0.05 rad ~ ±3°) on trees and cacti so trunks are never
+        // rigid vertical flagpoles.
+        if matches!(rule.class, FoliageClass::Tree | FoliageClass::Cactus) {
+            let h_lx = hash_u64(blueprint.seed, coord, rule.id, p.x.to_bits(), p.y.to_bits(), 0x0044);
+            let h_lz = hash_u64(blueprint.seed, coord, rule.id, p.x.to_bits(), p.y.to_bits(), 0x0055);
+            tilt_x += (hash01_u64(h_lx) * 2.0 - 1.0) * 0.05;
+            tilt_z += (hash01_u64(h_lz) * 2.0 - 1.0) * 0.05;
+        }
 
         out.push(FoliageInstance {
             stable_id: stable_instance_id(blueprint.seed, coord, rule.id, i as u32),
