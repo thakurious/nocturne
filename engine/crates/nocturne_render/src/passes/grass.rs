@@ -6,9 +6,9 @@
 //! floor-based toroidal period `S = 2 * radius_m`. Camera movement therefore costs one small uniform write
 //! and never uploads or reallocates vertices.
 //!
-//! Each anchor instance is a 7-blade irregular overlapping wild tussock; every blade is a 7-vertex,
-//! 5-triangle smooth quadratic Bézier ribbon (`49` vertices, `105` indices per instance) drawn with
-//! `draw_indexed(0..105, 0, 0..blade_count)`. The shader breaks grid rows with a continuous world-space
+//! Each anchor instance is an 11-blade irregular overlapping fine tussock; every blade is a 5-vertex,
+//! 3-triangle smooth quadratic Bézier ribbon (`55` vertices, `99` indices per instance) drawn with
+//! `draw_indexed(0..99, 0, 0..blade_count)`. The shader breaks grid rows with a continuous world-space
 //! position warp, culls behind-camera / off-screen tussocks in the vertex stage, and adapts blade count and
 //! width by distance. It reads ground height / density / blade size and linear base / tip colour / wind bend
 //! from the small `GrassPatchData` textures (re-uploaded only when `revision` or the patch identity changes),
@@ -26,16 +26,16 @@ use nocturne_core::Rng;
 const ANCHOR_STRIDE: u64 = 16;
 const ANCHOR_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x4];
 
-/// Triangles over local vertices 0=base-L, 1=base-R, 2=low-L, 3=low-R, 4=high-L, 5=high-R, 6=tip.
-/// The same 15-index pattern repeats for all 7 blades offset by `b * 7` (49 vertices, 105 indices).
-const BLADE_LOCAL_INDICES: [u16; 15] = [0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4, 4, 5, 6];
-/// Number of blades drawn per tussock anchor.
-pub const BLADES_PER_TUSSOCK: u32 = 7;
-/// Vertices per tapered quadratic Bézier blade (4 stations: base L/R, low L/R, high L/R, tip).
-pub const VERTS_PER_BLADE: u32 = 7;
+/// Triangles over local vertices 0=base-L, 1=base-R, 2=mid-L, 3=mid-R, 4=tip.
+/// The same 9-index pattern repeats for all 11 blades offset by `b * 5` (55 vertices, 99 indices).
+const BLADE_LOCAL_INDICES: [u16; 9] = [0, 1, 3, 0, 3, 2, 2, 3, 4];
+/// Number of fine slender blades drawn per tussock anchor.
+pub const BLADES_PER_TUSSOCK: u32 = 11;
+/// Vertices per tapered quadratic Bézier blade (3 stations: base L/R, mid L/R, tip).
+pub const VERTS_PER_BLADE: u32 = 5;
 
-const fn build_blade_indices() -> [u16; 105] {
-    let mut out = [0u16; 105];
+const fn build_blade_indices() -> [u16; 99] {
+    let mut out = [0u16; 99];
     let mut b = 0usize;
     while b < BLADES_PER_TUSSOCK as usize {
         let base = (b * VERTS_PER_BLADE as usize) as u16;
@@ -48,8 +48,8 @@ const fn build_blade_indices() -> [u16; 105] {
     }
     out
 }
-/// 7 blades x 5 triangles = 35 triangles (105 indices) per tussock instance.
-const BLADE_INDICES: [u16; 105] = build_blade_indices();
+/// 11 blades x 3 triangles = 33 triangles (99 indices) per tussock instance.
+const BLADE_INDICES: [u16; 99] = build_blade_indices();
 
 /// The exact toroidal wrap used by `grass.wgsl`: floor-based modulo so negative coordinates wrap correctly.
 /// Anchors are stored in `[-S/2, S/2)` around the origin; moving `center` keeps them world-locked until the
@@ -483,28 +483,28 @@ mod tests {
     }
 
     #[test]
-    fn seven_blade_tussock_index_layout_matches_curved_bezier_stations() {
-        // 7 blades x 7 vertices x 5 triangles = 49 vertices, 105 indices per tussock.
-        assert_eq!(BLADES_PER_TUSSOCK, 7);
-        assert_eq!(VERTS_PER_BLADE, 7);
-        assert_eq!(BLADE_INDICES.len(), 105);
-        // Every vertex index stays inside one blade's 7-vertex block and every blade uses the
-        // exact quadratic-strip pattern at stations {0.0, 0.33, 0.67, 1.0}.
-        for b in 0..7usize {
-            let base = (b * 7) as u16;
-            for k in 0..15usize {
-                let idx = BLADE_INDICES[b * 15 + k];
-                assert!(idx >= base && idx < base + 7, "blade {b} index {idx} escaped its 7-vertex block");
+    fn eleven_blade_tussock_index_layout_matches_curved_bezier_stations() {
+        // 11 slender blades x 5 vertices x 3 triangles = 55 vertices, 99 indices per tussock.
+        assert_eq!(BLADES_PER_TUSSOCK, 11);
+        assert_eq!(VERTS_PER_BLADE, 5);
+        assert_eq!(BLADE_INDICES.len(), 99);
+        // Every vertex index stays inside one blade's 5-vertex block and every blade uses the
+        // exact quadratic-strip pattern at stations {0.0, 0.45, 1.0}.
+        for b in 0..11usize {
+            let base = (b * 5) as u16;
+            for k in 0..9usize {
+                let idx = BLADE_INDICES[b * 9 + k];
+                assert!(idx >= base && idx < base + 5, "blade {b} index {idx} escaped its 5-vertex block");
             }
-            let local: Vec<u16> = (0..15).map(|k| BLADE_INDICES[b * 15 + k] - base).collect();
+            let local: Vec<u16> = (0..9).map(|k| BLADE_INDICES[b * 9 + k] - base).collect();
             assert_eq!(local, BLADE_LOCAL_INDICES.to_vec(), "blade {b} strip pattern changed");
         }
-        // All 49 vertices of the tussock are referenced and the 105 indices form 35 triangles.
-        let mut used = [false; 49];
+        // All 55 vertices of the tussock are referenced and the 99 indices form 33 triangles.
+        let mut used = [false; 55];
         for &idx in &BLADE_INDICES {
             used[idx as usize] = true;
         }
         assert!(used.iter().all(|&u| u), "not every tussock vertex is referenced");
-        assert_eq!(BLADE_INDICES.len() / 3, 35);
+        assert_eq!(BLADE_INDICES.len() / 3, 33);
     }
 }

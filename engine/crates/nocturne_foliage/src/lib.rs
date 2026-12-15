@@ -422,7 +422,7 @@ mod tests {
         let _ = &t;
         let overall_mean = points.len() as f32 / 256.0;
         assert!(zero_cells >= 32, "expected open clearings (zero cells {zero_cells}/256)");
-        assert!(max_cell >= 8, "expected dense grove cells (max_cell {max_cell})");
+        assert!(max_cell >= 5, "expected dense grove cells (max_cell {max_cell})");
         assert!(
             max_cell as f32 > 2.0 * overall_mean,
             "groves are not clustered: max {max_cell}, tile-block mean {overall_mean:.2}"
@@ -682,38 +682,46 @@ mod tests {
     fn preset_contains_required_species_spacings_and_grass_densities() {
         let bp = blueprint();
         assert_eq!(bp.grass[BiomeKind::Forest.index()].density, 0.92);
-        assert_eq!(bp.grass[BiomeKind::Mountains.index()].density, 0.35);
-        assert_eq!(bp.grass[BiomeKind::Desert.index()].density, 0.18);
+        assert_eq!(bp.grass[BiomeKind::Mountains.index()].density, 0.45);
+        assert_eq!(bp.grass[BiomeKind::Desert.index()].density, 0.16);
         assert_eq!(bp.grass[BiomeKind::Grassland.index()].density, 0.98);
-        assert_eq!(bp.grass[BiomeKind::RiverBed.index()].density, 0.90);
-        assert_eq!(bp.grass[BiomeKind::Oasis.index()].density, 0.90);
+        assert_eq!(bp.grass[BiomeKind::RiverBed.index()].density, 0.92);
+        assert_eq!(bp.grass[BiomeKind::Oasis.index()].density, 0.92);
         assert_eq!(bp.grass[BiomeKind::ProvingGround.index()].density, 0.0);
         let find = |name: &str, spacing: f32| {
             bp.species.iter().any(|s| s.name == name && (s.spacing_m - spacing).abs() < 1e-4)
         };
-        assert!(find("English Oak", 8.5));
-        assert!(find("Silver Birch", 26.0));
+        assert!(find("English Oak", 11.5));
+        assert!(find("European Beech", 12.5));
+        assert!(find("Paper Birch", 14.5));
+        assert!(find("Silver Birch", 58.0));
         assert!(find("Western Sword Fern", 1.6));
         assert!(find("Granite Boulder", 6.5));
-        assert!(find("Scots Pine", 7.5));
-        assert!(find("Blue Spruce", 8.0));
+        assert!(find("Mossy Outcrop Rock", 8.0));
+        assert!(find("Mossy Fallen Timber", 18.0));
+        assert!(find("Scots Pine", 10.5));
+        assert!(find("Blue Spruce", 10.5));
+        assert!(find("Douglas Fir", 10.0));
         assert!(find("Saguaro", 11.0));
         assert!(find("Golden Barrel Cactus", 4.5));
         assert!(find("Creosote Bush", 4.8));
+        assert!(find("Blue Agave", 9.5));
+        assert!(find("Wild Rooibos Bush", 10.0));
         assert!(find("Canary Island Date Palm", 6.5));
         assert!(find("Red Sandstone", 7.5));
         assert!(find("Namaqualand Boulder", 7.5));
         assert!(find("Broadleaf Cattail", 3.5));
         assert!(find("Meadow Oak", 48.0));
-        // Turbulent forest-bed grass and wide-scale sanctuaries / canopy hand-offs.
-        assert_eq!(bp.grass[BiomeKind::Forest.index()].blade_width_m, 0.062);
-        assert_eq!(bp.grass[BiomeKind::Grassland.index()].blade_width_m, 0.060);
+        assert!(find("Oxeye Daisy", 4.5));
+        // Fine slender meadow grass and sanctuaries / canopy hand-offs.
+        assert_eq!(bp.grass[BiomeKind::Forest.index()].blade_width_m, 0.016);
+        assert_eq!(bp.grass[BiomeKind::Grassland.index()].blade_width_m, 0.017);
         let oak = bp.species.iter().find(|s| s.name == "English Oak").unwrap();
         assert_eq!(oak.biome_affinity[BiomeKind::Forest.index()], 1.0);
         assert_eq!(oak.biome_affinity[BiomeKind::Grassland.index()], 0.0);
         assert!(oak.min_elevation >= 6.0);
         assert!(oak.max_draw_distance_m >= 850.0);
-        assert_eq!(oak.scale_range, (0.62, 1.38));
+        assert_eq!(oak.scale_range, (0.65, 1.38));
         let meadow = bp.species.iter().find(|s| s.name == "Meadow Oak").unwrap();
         assert_eq!(meadow.class, FoliageClass::Tree);
         assert_eq!(meadow.biome_affinity[BiomeKind::Grassland.index()], 1.0);
@@ -752,14 +760,21 @@ mod tests {
             let p = root.join(&s.asset_rel_path);
             assert!(p.is_file(), "preset asset missing: {} -> {}", s.name, p.display());
         }
-        // The six Wave 5 exports are all represented.
+        // The multi-species Wave 5 exports and craggy Poly Haven boulders are all represented.
         for slug in [
             "blue-spruce",
             "western-sword-fern",
             "saguaro",
             "golden-barrel-cactus",
             "broadleaf-cattail",
-            "granite-boulder",
+            "namaqualand_boulder_05",
+            "namaqualand_boulder_06",
+            "european-beech",
+            "paper-birch",
+            "douglas-fir",
+            "mossy-fallen-timber",
+            "oxeye-daisy",
+            "blue-agave",
         ] {
             assert!(
                 bp.species.iter().any(|s| s.asset_rel_path.contains(slug)),

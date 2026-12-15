@@ -1,14 +1,14 @@
-// grass.wgsl: GPU toroidal world-locked 7-blade curved Bézier tussock grass pass. OWNER: wave 5 W5-9c.
+// grass.wgsl: GPU toroidal world-locked 11-blade fine curved Bézier tussock grass pass. OWNER: wave 5 W5-9e.
 //
 // Follows the Blueprint Bin guide `grass-rendering--brunosimon-folio-2025`: a fixed population of tussock
 // anchors is generated once in `[-radius, radius]` and wrapped around the camera XZ centre with a floor-based
 // toroidal period S = 2 * radius, so anchors stay world-locked until they cross the window boundary inside the
-// smooth outer fade. Each anchor instance is a 7-blade irregular overlapping wild tussock: every blade is a
-// 7-vertex, 5-triangle smooth quadratic Bézier ribbon (49 vertices, 105 indices per instance) built procedurally
-// from `vi` (`blade_idx = vi / 7u`, `local_vi = vi % 7u`). A continuous world-space position warp breaks any
-// grid rows, blades embed 4 cm below the ground, and the vertex shader frustum-culls and applies distance-
-// adaptive blade count/width LOD before doing any Bézier work. Lighting uses the same globals and shadow map
-// as forward.wgsl (groups 0 and 1); the sky/fog composite applies aerial perspective over the depth written.
+// smooth outer fade. Each anchor instance is an 11-blade irregular overlapping fine meadow tussock: every blade
+// is a 5-vertex, 3-triangle smooth quadratic Bézier ribbon (55 vertices, 99 indices per instance) built
+// procedurally from `vi` (`blade_idx = vi / 5u`, `local_vi = vi % 5u`). A continuous world-space position warp
+// breaks any grid rows, blades embed 4 cm below the ground, and the vertex shader frustum-culls and applies
+// distance-adaptive blade count/width LOD before doing any Bézier work. Lighting uses the same globals and shadow
+// map as forward.wgsl (groups 0 and 1); the sky/fog composite applies aerial perspective over the depth written.
 #include "common.wgsl"
 #include "lighting_bindings.wgsl"
 #include "shadow_sampling.wgsl"
@@ -125,10 +125,10 @@ fn collapsed_vertex() -> VsOut {
 
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
-    // 7 blades per tussock, 7 vertices per blade: stations t in {0.0, 0.33, 0.67, 1.0}
-    // with local roles 0 base-L, 1 base-R, 2 low-L, 3 low-R, 4 high-L, 5 high-R, 6 tip.
-    let blade_idx = in.vi / 7u;
-    let local_vi = in.vi % 7u;
+    // 11 slender blades per tussock, 5 vertices per blade: stations t in {0.0, 0.45, 1.0}
+    // with local roles 0 base-L, 1 base-R, 2 mid-L, 3 mid-R, 4 tip.
+    let blade_idx = in.vi / 5u;
+    let local_vi = in.vi % 5u;
     var h_frac = 0.0;
     var side_sign = 0.0;
     if (local_vi == 0u) {
@@ -138,16 +138,10 @@ fn vs_main(in: VsIn) -> VsOut {
         h_frac = 0.0;
         side_sign = 1.0;
     } else if (local_vi == 2u) {
-        h_frac = 0.33;
+        h_frac = 0.45;
         side_sign = -1.0;
     } else if (local_vi == 3u) {
-        h_frac = 0.33;
-        side_sign = 1.0;
-    } else if (local_vi == 4u) {
-        h_frac = 0.67;
-        side_sign = -1.0;
-    } else if (local_vi == 5u) {
-        h_frac = 0.67;
+        h_frac = 0.45;
         side_sign = 1.0;
     } else {
         h_frac = 1.0;
@@ -168,18 +162,18 @@ fn vs_main(in: VsIn) -> VsOut {
     }
 
     // Radius-relative distance-adaptive blade count + widening LOD (decided before any noise / texture work).
-    let d_mid = 0.36 * radius;
-    let d_far = 0.62 * radius;
+    let d_mid = 0.30 * radius;
+    let d_far = 0.58 * radius;
     let cam_delta = G.camera_pos.xz - wrapped0;
     let cam_d2 = dot(cam_delta, cam_delta);
-    var blade_limit = 7u;
+    var blade_limit = 11u;
     var width_lod = 1.0;
     if (cam_d2 > d_far * d_far) {
-        blade_limit = 2u;
-        width_lod = 2.25;
+        blade_limit = 3u;
+        width_lod = 1.85;
     } else if (cam_d2 > d_mid * d_mid) {
-        blade_limit = 4u;
-        width_lod = 1.55;
+        blade_limit = 6u;
+        width_lod = 1.38;
     }
     if (blade_idx >= blade_limit) {
         return collapsed_vertex();
@@ -233,12 +227,12 @@ fn vs_main(in: VsIn) -> VsOut {
     // meadow dissolves irregularly into the terrain with zero crawling/shimmering (both waves are pure
     // functions of world-space `wrapped`).
     let edge_noise = (wave_macro - 0.5) * (0.28 * radius) + (wave_mid - 0.5) * (0.10 * radius);
-    let dist_fade = 1.0 - smoothstep(0.45 * radius, 0.96 * radius, edge_dist + edge_noise);
+    let dist_fade = 1.0 - smoothstep(0.42 * radius, 0.96 * radius, edge_dist + edge_noise);
     if (dist_fade <= 0.001) {
         return collapsed_vertex();
     }
     let h_wave = clamp(wave_macro * 0.55 + wave_mid * 0.35 + wave_micro * 0.10, 0.0, 1.0);
-    let height_mul = mix(0.42, 1.55, smoothstep(0.18, 0.82, h_wave));
+    let height_mul = mix(0.55, 1.32, smoothstep(0.18, 0.82, h_wave));
     let height_m = max(hd.z, 0.0) * height_mul * (0.72 + 0.35 * in.anchor.z) * dist_fade;
     // Width fades with sqrt(dist_fade) so distant blades shorten into low-profile turf instead of
     // turning into thin vertical hairs.
@@ -267,10 +261,10 @@ fn vs_main(in: VsIn) -> VsOut {
     let rnd_bright = fract(r3 * 7.13 + r4 * 5.77);
     let rnd_warm = fract(r2 * 11.11 + r3 * 9.37);
 
-    // Irregular local scatter inside the tussock footprint (radius 0.03..0.28 m) overlapping neighbours;
-    // slightly wider (up to 1.15x) across the LOD bands so 4- and 2-blade tussocks stay solid and seamless.
+    // Irregular local scatter inside the tussock footprint (radius 0.03..0.32 m) overlapping neighbours;
+    // slightly wider (up to 1.15x) across the LOD bands so 6- and 3-blade tussocks stay solid and seamless.
     let lod_t = clamp((cam_d2 - d_mid * d_mid) / max(d_far * d_far - d_mid * d_mid, 1e-4), 0.0, 1.0);
-    let blade_r = (0.03 + 0.25 * rnd_radius) * mix(1.0, 1.15, lod_t);
+    let blade_r = (0.03 + 0.29 * rnd_radius) * mix(1.0, 1.15, lod_t);
     let blade_ang = rnd_angle * 6.28318530718;
     let blade_off = vec2f(cos(blade_ang), sin(blade_ang));
     let blade_xz = wrapped + blade_off * blade_r;
@@ -279,8 +273,8 @@ fn vs_main(in: VsIn) -> VsOut {
     let swirl_ang = grass_value_noise(wrapped * 0.045 + vec2f(3.1, 7.7)) * 9.42477796077;
     let swirl = vec2f(cos(swirl_ang), sin(swirl_ang));
     let lean_dir = normalize(mix(blade_off, swirl, 0.30));
-    let outer = clamp(blade_r / 0.28, 0.0, 1.0);
-    let arch = mix(0.45, 1.20, clamp(0.55 * rnd_arch + 0.45 * outer, 0.0, 1.0));
+    let outer = clamp(blade_r / 0.32, 0.0, 1.0);
+    let arch = mix(0.38, 0.95, clamp(0.55 * rnd_arch + 0.45 * outer, 0.0, 1.0));
     let H = height_m * mix(0.42, 1.45, rnd_h);
 
     let wind_clump = 0.65 + 0.35 * grass_value_noise(blade_xz * 0.12 + vec2f(4.1, 1.7));
@@ -333,9 +327,9 @@ fn vs_main(in: VsIn) -> VsOut {
     let nl = length(n);
     n = select(vec3f(0.0, 1.0, 0.0), n / max(nl, 1e-4), nl > 1e-4);
 
-    // Fuller lush blade width tapering softly to a crisp tip.
-    let base_width = width_m * (1.55 + 0.65 * rnd_w) * width_lod;
-    let half_width = 0.5 * base_width * pow(max(1.0 - t, 0.0), 0.62);
+    // True slender meadow blade width (~1.4-2.3 cm at base near camera), tapering finely to a wispy tip.
+    let base_width = width_m * (0.85 + 0.45 * rnd_w) * width_lod;
+    let half_width = 0.5 * base_width * pow(max(1.0 - t, 0.0), 0.78);
     let lateral = side3 * (side_sign * half_width);
     let world_now = pos_now + lateral;
     let world_prev = pos_prev + lateral;
@@ -444,33 +438,37 @@ fn fs_main(in: FsIn) -> FsOut {
     if (dot(n, v) < 0.0) {
         n = -n;
     }
-    n = normalize(n + side3 * (in.side_sign * 0.18));
-    n = normalize(mix(n, vec3f(0.0, 1.0, 0.0), 0.22));
+    n = normalize(n + side3 * (in.side_sign * 0.15));
+    n = normalize(mix(n, vec3f(0.0, 1.0, 0.0), 0.72));
 
-    // Gently pull distant blades 35% toward the ground-matched base tone so the outer meadow
+    // Gently pull distant blades toward the ground-matched base tone so the outer meadow
     // dissolves seamlessly into the terrain.
     let radius = U.center_radius.z;
     let edge_dist = length(in.world.xz - U.center_radius.xy);
-    let far_blend = smoothstep(0.50 * radius, 0.94 * radius, edge_dist);
-    let albedo = mix(mix(in.base_rgb, in.tip_rgb, t), in.base_rgb * 1.25, far_blend * 0.35);
-    // Deep soil-crevice root AO with bright sunlit translucent tips.
-    let ao = mix(0.26, 1.0, pow(t, 0.65));
+    let far_blend = smoothstep(0.45 * radius, 0.95 * radius, edge_dist);
+    let albedo = mix(mix(in.base_rgb, in.tip_rgb, t), in.base_rgb * 1.18, far_blend);
+    // Soft root AO so the grass carpet stays close in value to the surrounding terrain at distance.
+    let ao = mix(0.50, 1.0, pow(t, 0.6));
 
     let sun_l = normalize(G.sun_dir.xyz);
     let view_depth = dot(in.world - G.camera_pos.xyz, G.camera_fwd.xyz);
     let sun_vis = grass_sun_shadow(in.world, n, view_depth, in.cloud_vis);
     let ndl = max(dot(n, sun_l), 0.0);
     let direct = albedo * (G.sun_illum.xyz / PI) * (ndl * sun_vis * ao);
+    // Subtle sunlit sheen on the upper blade tips.
+    let h_vec = normalize(sun_l + v);
+    let spec = pow(max(dot(n, h_vec), 0.0), 24.0) * 0.18 * t * sun_vis;
+    let sheen = G.sun_illum.xyz * spec * vec3f(1.0, 0.98, 0.84);
 
-    // Warm translucent backlight when the sun shines through the blade from behind.
-    let backlight = pow(clamp(dot(v, -sun_l), 0.0, 1.0), 3.0) * 0.35 * t;
-    let back = albedo * G.sun_illum.xyz * sun_vis * backlight * mix(vec3f(1.0), vec3f(1.0, 0.88, 0.62), 0.5);
+    // Soft warm translucent backlight when the sun shines through the blade from behind.
+    let backlight = pow(clamp(dot(v, -sun_l), 0.0, 1.0), 2.5) * 0.48 * t * max(sun_vis, 0.15);
+    let back = albedo * G.sun_illum.xyz * backlight * mix(vec3f(1.0), vec3f(1.0, 0.88, 0.62), 0.5);
 
     let n_amb = normalize(mix(n, vec3f(0.0, 1.0, 0.0), 0.35));
     let irradiance = grass_ambient_irradiance(n_amb);
     let ambient = albedo * (irradiance / PI) * ao;
 
-    let color = max(direct + back + ambient, vec3f(0.0)) * G.exposure.x;
+    let color = max(direct + sheen + back + ambient, vec3f(0.0)) * G.exposure.x;
     var o: FsOut;
     o.color = vec4f(color, 1.0);
     o.velocity = in.velocity;

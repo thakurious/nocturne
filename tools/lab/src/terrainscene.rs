@@ -25,14 +25,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const GRASS_RADIUS_M: f32 = 56.0;
-// 112 / 240 = 0.46 m centre spacing with +-0.75 cell warp keeps the near-field tussock carpet lush.
+const GRASS_RADIUS_M: f32 = 48.0;
+// 96 / 240 = 0.40 m centre spacing with +-0.75 cell warp keeps the near-field fine tussock carpet lush.
 const GRASS_GRID_N: u32 = 240;
 const GRASS_MAP_SIZE: u32 = 128;
-const GRASS_SPAN_M: f32 = 152.0;
-const GRASS_REBUILD_DIST_M: f64 = 16.0;
+const GRASS_SPAN_M: f32 = 136.0;
+const GRASS_REBUILD_DIST_M: f64 = 14.0;
 /// A soil/ground texture map needs only land-cover resolution; blade texture fields are separate.
-const GRASS_BLADES_PER_TUSSOCK: u32 = 7;
+const GRASS_BLADES_PER_TUSSOCK: u32 = 11;
 
 /// One named camera shot. `eye_xz`/`target_xz` are world metres; the heights are evaluated against
 /// `WorldTerrain::sample_height` each time so a camera never starts underground.
@@ -112,12 +112,12 @@ pub const VIEWS: &[TerrainView] = &[
     },
     TerrainView {
         name: "forest_floor",
-        // Heart of a lush oak & fern grove (Forest weight 1.0): the lens stands on a dense woodland
-        // grass carpet with overlapping sword fern beds, clustered foreground granite boulders, and
-        // oak trunks framing both sides 12-21 m ahead (none in the centre 2 m) under dappled canopy shade.
-        eye_xz: (82.0, -800.0),
+        // Heart of a lush oak, beech & birch grove (Forest weight 1.0): the lens stands on a dense low
+        // woodland grass carpet with overlapping sword fern beds, mossy fallen timber, craggy foreground
+        // Poly Haven boulders, and broadleaf trunks framing both sides toward the misty forest depth.
+        eye_xz: (80.7, -802.0),
         eye_dy: 2.2,
-        target_xz: (47.0, -785.0),
+        target_xz: (45.7, -787.0),
         target_dy: 3.0,
         fov_deg: 68.0,
     },
@@ -471,8 +471,8 @@ impl TerrainScene {
         let pool = GpuTerrainPool::new(terrain, stream_config(), initial_focus);
         let initial_origin = pool.shifter.origin();
 
-        // Multi-biome foliage assets: deduplicate shared GLBs (Granite Boulder), reserve the hero texture arrays
-        // once, then upload every part and bake one hemisphere impostor atlas for each tree species asset.
+        // Multi-biome foliage assets: deduplicate shared GLBs (craggy Poly Haven boulders), reserve the hero
+        // texture arrays once, then upload every part and bake one hemisphere impostor atlas for each tree asset.
         let blueprint = test_ground_foliage(42);
         let asset_root = workspace_asset_root();
         let mut unique_paths: Vec<String> = Vec::new();
@@ -826,7 +826,7 @@ impl TerrainScene {
         self.grass_rebuilds += 1;
     }
 
-    /// Rebuild the camera-centered grass data map only when the camera has left its 18 m patch radius, then sync
+    /// Rebuild the camera-centered grass data map only when the camera has left its 14 m patch radius, then sync
     /// `origin_xz` to the current render origin so the toroidal grass stays world-locked across origin snaps.
     fn update_grass(&mut self, cam_world: WorldPos, origin: WorldPos, cam_rel: Vec3) {
         let needs_rebuild = if !self.grass_patch_valid {
@@ -1061,6 +1061,16 @@ fn emit_foliage(
             // evergreen rather than rusty brown.
             if inst.species == SpeciesId(5) {
                 rgb = [rgb[0] * 0.78, rgb[1] * 1.08, rgb[2] * 0.84];
+            }
+            // Craggy Poly Haven boulders: cool mossy granite in the Forest, cool alpine slate on the Mountains,
+            // never pale pink potatoes.
+            let boulder_tint = match inst.species {
+                SpeciesId(4) | SpeciesId(16) => Some([0.54, 0.59, 0.50]),
+                SpeciesId(14) => Some([0.62, 0.64, 0.66]),
+                _ => None,
+            };
+            if let Some(t) = boulder_tint {
+                rgb = [rgb[0] * t[0], rgb[1] * t[1], rgb[2] * t[2]];
             }
             let rot_scale = Mat4::from_rotation_z(inst.tilt_z)
                 * Mat4::from_rotation_x(inst.tilt_x)
@@ -1486,6 +1496,49 @@ mod tests {
     }
 
     #[test]
+    fn close_up_view_lenses_are_clear_of_tree_trunks() {
+        use nocturne_foliage::{scatter_tile, test_ground_foliage, FoliageClass};
+        let terrain = WorldTerrain::new(TerrainConfig::default());
+        let bp = test_ground_foliage(42);
+        for name in ["forest_floor", "grassland_low", "desert_close", "mountain_pines"] {
+            let v = VIEWS.iter().find(|v| v.name == name).expect("close-up view present");
+            let cam = v.camera(&terrain);
+            let fwd = cam.forward();
+            let flen = (fwd.x * fwd.x + fwd.z * fwd.z).sqrt().max(1e-6);
+            let (fx, fz) = (fwd.x / flen, fwd.z / flen);
+            let tile_size = terrain.config().tile_size;
+            let eye_tile = WorldPos::new(v.eye_xz.0, 0.0, v.eye_xz.1).tile_coord(tile_size);
+            for tz in (eye_tile.tz - 1)..=(eye_tile.tz + 1) {
+                for tx in (eye_tile.tx - 1)..=(eye_tile.tx + 1) {
+                    let tile = scatter_tile(TileCoord::new(tx, tz), &terrain, &bp);
+                    for inst in &tile.instances {
+                        let Some(rule) = bp.species(inst.species) else { continue };
+                        if rule.class != FoliageClass::Tree {
+                            continue;
+                        }
+                        let dx = inst.world_pos.x - v.eye_xz.0;
+                        let dz = inst.world_pos.z - v.eye_xz.1;
+                        let dist = (dx * dx + dz * dz).sqrt();
+                        let along = dx * fx as f64 + dz * fz as f64;
+                        let lateral = (dx * fz as f64 - dz * fx as f64).abs();
+                        assert!(
+                            dist > 4.0,
+                            "{name}: {} tree at {:.1} m from lens",
+                            rule.name,
+                            dist
+                        );
+                        assert!(
+                            !(along > 0.0 && along < 28.0 && lateral < 2.2),
+                            "{name}: {} tree blocks lens centre at {along:.1} m ahead, lateral {lateral:.2} m",
+                            rule.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn view_cameras_stay_above_ground() {
         let terrain = WorldTerrain::new(TerrainConfig::default());
         for v in VIEWS {
@@ -1495,6 +1548,28 @@ mod tests {
             let target_dir = (v.target_xz.0 as f32, v.target_xz.1 as f32);
             assert!((target_dir.0 - cam.pos.x).abs() + (target_dir.1 - cam.pos.z).abs() > 1.0, "{} coincident eye/target", v.name);
             assert!(cam.forward().is_finite());
+        }
+    }
+
+    #[test]
+    fn exported_plant_glbs_load_with_nonzero_triangles_and_finite_bounds() {
+        let root = workspace_asset_root();
+        for rel in [
+            "assets/plants/european-beech/european-beech-53.glb",
+            "assets/plants/paper-birch/paper-birch-67.glb",
+            "assets/plants/douglas-fir/douglas-fir-79.glb",
+            "assets/plants/mossy-fallen-timber/mossy-fallen-timber-31.glb",
+            "assets/plants/oxeye-daisy/oxeye-daisy-19.glb",
+            "assets/plants/blue-agave/blue-agave-41.glb",
+        ] {
+            let path = root.join(rel);
+            let model = load_glb_file(&path).unwrap_or_else(|e| panic!("{} failed to load: {e}", path.display()));
+            let tris: usize = model.parts.iter().map(|p| p.mesh.triangle_count()).sum();
+            assert!(tris > 0, "{rel} has zero triangles");
+            let bounds = model_bounds(&model);
+            let finite = bounds.min.is_finite() && bounds.max.is_finite();
+            assert!(finite, "{rel} has non-finite bounds: {:?}", bounds);
+            println!("{rel}: {} parts, {} materials, {tris} tris, bounds {:?}..{:?}", model.parts.len(), model.materials.len(), bounds.min, bounds.max);
         }
     }
 
