@@ -12,8 +12,8 @@ pub mod roads;
 pub mod stream;
 
 pub use biomes::{
-    biome_weights, BiomeKind, BiomeSample, COMPOUND_CENTER, COMPOUND_RADIUS, LAKE_CENTER, LAKE_RADIUS,
-    LAKE_SURFACE_Y, MAP_HALF_EXTENT, MAP_SIZE, OASIS_BANK_RADIUS, OASIS_CENTER, OASIS_POND_RADIUS,
+    biome_weights, BiomeKind, BiomeSample, TerrainWaterBody, COMPOUND_CENTER, COMPOUND_RADIUS, LAKE_CENTER,
+    LAKE_RADIUS, LAKE_SURFACE_Y, MAP_HALF_EXTENT, MAP_SIZE, OASIS_BANK_RADIUS, OASIS_CENTER, OASIS_POND_RADIUS,
     OASIS_SURFACE_Y, PROVING_GROUND_HEIGHT, SEA_LEVEL, SNOW_LINE_HIGH, SNOW_LINE_LOW, TILE_SIZE,
     TILES_PER_SIDE,
 };
@@ -26,7 +26,7 @@ pub use stream::{StreamConfig, StreamStats, StreamStep, TerrainStreamer};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -516,6 +516,7 @@ mod tests {
             max_uploads_per_frame: 3,
             max_cached_tiles: 64,
             worker_threads: 2,
+            hysteresis_m: 24.0,
         };
         let mut streamer = TerrainStreamer::new(t.clone(), config.clone());
         let mut unloaded_total = 0usize;
@@ -555,7 +556,22 @@ mod tests {
                 seen_any += 1;
             }
             unloaded_total += st.unloaded.len();
-            let all_expected = expected.iter().all(|(c, lod)| seen.get(c).is_some_and(|seen_lod| *seen_lod <= *lod));
+            let all_expected = expected.iter().all(|(c, lod)| match seen.get(c) {
+                Some(&seen_lod) => {
+                    if seen_lod <= *lod {
+                        true
+                    } else {
+                        // A coarser interim tile may legally stay cached while the focus is still
+                        // outside the refinement threshold (hysteresis band).
+                        let ts = t.config().tile_size;
+                        let cx = (c.tx as f64 + 0.5) * ts;
+                        let cz = (c.tz as f64 + 0.5) * ts;
+                        let dist = ((final_focus.x - cx).powi(2) + (final_focus.z - cz).powi(2)).sqrt();
+                        dist > config.lod_distances[*lod as usize] - config.hysteresis_m
+                    }
+                }
+                None => false,
+            });
             if all_expected && st.stats.pending_jobs == 0 && st.stats.ready_backlog == 0 {
                 assert!(st.stats.active_tiles >= expected.len() && st.stats.active_tiles <= config.max_cached_tiles);
                 break;
@@ -588,5 +604,310 @@ mod tests {
         }
         println!("LOD 0 worst measured: {:.2} ms", worst);
         assert!(worst < 25.0, "LOD 0 tile generation {:.2} ms exceeds 25 ms", worst);
+    }
+
+    #[test]
+    fn cavity_ao_is_baked_on_flat_ground_and_mountain_valleys() {
+        let t = terrain();
+        // Flat desert compound pad must stay bright (alpha was previously moisture and went dark).
+        let flat = build_tile_mesh(&t, TileCoord::new(9, 2), 0);
+        let mut flat_min = 1.0f32;
+        for c in &flat.mesh.colors {
+            flat_min = flat_min.min(c[3]);
+        }
+        println!("flat desert tile AO min: {flat_min:.3}");
+        assert!(flat_min >= 0.90, "flat desert ground AO too dark: {flat_min}");
+        // Open desert dunes also keep flat/ridge vertices bright.
+        let dune = build_tile_mesh(&t, TileCoord::new(14, 4), 0);
+        let dune_max = dune.mesh.colors.iter().map(|c| c[3]).fold(0.0f32, f32::max);
+        assert!(dune_max >= 0.97, "desert ridge AO max {dune_max}");
+        // Mountain tile: concave valleys and erosion gullies darken below adjacent ridges.
+        let mtn = build_tile_mesh(&t, TileCoord::new(-12, -12), 0);
+        let mut ridge_ao = 0.0f32;
+        let mut valley_ao = 1.0f32;
+        for c in &mtn.mesh.colors {
+            ridge_ao = ridge_ao.max(c[3]);
+            valley_ao = valley_ao.min(c[3]);
+        }
+        println!("mountain tile AO ridge {ridge_ao:.3} valley {valley_ao:.3}");
+        assert!(ridge_ao >= 0.98, "ridge AO {ridge_ao}");
+        assert!(valley_ao < 0.95, "valley AO {valley_ao}");
+        assert!(ridge_ao > valley_ao + 0.05, "ridge {ridge_ao} vs valley {valley_ao}");
+    }
+
+    #[test]
+    fn erosion_is_deterministic_baked_and_fast() {
+        let start = Instant::now();
+        let a = WorldTerrain::new(TerrainConfig::default());
+        let new_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let b = WorldTerrain::new(TerrainConfig::default());
+        assert!(a.erosion_enabled());
+        assert_eq!(a.erosion_grid().len(), 257 * 257);
+        assert!(
+            a.erosion_grid().iter().zip(b.erosion_grid().iter()).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "same seed must produce bit-identical eroded grids"
+        );
+        for i in 0..50 {
+            let x = -2200.0 + i as f64 * 73.0;
+            let z = -2000.0 + i as f64 * 61.0;
+            assert_eq!(a.sample_height(x, z).to_bits(), b.sample_height(x, z).to_bits());
+        }
+        // Mountain region RMS erosion delta (grid nodes with x < -500, z < -500).
+        let mut sum_sq = 0.0f64;
+        let mut count = 0usize;
+        for iz in 0..100 {
+            for ix in 0..100 {
+                let d = a.erosion_grid()[iz * 257 + ix] as f64;
+                sum_sq += d * d;
+                count += 1;
+            }
+        }
+        let rms = (sum_sq / count as f64).sqrt();
+        println!("erosion mountain RMS delta: {rms:.3} m over {count} grid nodes");
+        assert!(rms > 0.3, "mountain erosion RMS {rms:.3} m <= 0.3 m");
+        // Proving ground stays dead flat after erosion.
+        for z in [620.0, 700.0, 850.0, 1080.0] {
+            for x in [-480.0, -200.0, 0.0, 200.0, 480.0] {
+                let h = a.sample_height(x, z);
+                assert!((h - 20.0).abs() <= 0.05, "proving ground not flat at ({x},{z}): {h}");
+            }
+        }
+        // Disabling erosion leaves the grid empty and changes the mountain terrain.
+        let plain = WorldTerrain::new(TerrainConfig { enable_erosion: false, ..TerrainConfig::default() });
+        assert!(plain.erosion_grid().is_empty());
+        assert_eq!(plain.erosion_delta_at(-1800.0, -1800.0), 0.0);
+        let mut differs = false;
+        for i in 0..20 {
+            let x = -2300.0 + i as f64 * 60.0;
+            let z = -2100.0 + i as f64 * 45.0;
+            if (plain.sample_height(x, z) - a.sample_height(x, z)).abs() > 0.05 {
+                differs = true;
+                break;
+            }
+        }
+        assert!(differs, "erosion should change mountain heights");
+        println!("WorldTerrain::new with erosion: {new_ms:.2} ms");
+        assert!(new_ms < 500.0, "WorldTerrain::new took {new_ms:.1} ms (limit 500 ms)");
+
+        // LOD 0 tile generation with eroded terrain must stay fast.
+        let tile_start = Instant::now();
+        let tile = build_tile_mesh(&a, TileCoord::new(-8, -8), 0);
+        let tile_ms = tile_start.elapsed().as_secs_f64() * 1000.0;
+        println!("LOD 0 tile (-8,-8) with erosion: {tile_ms:.2} ms ({} verts)", tile.mesh.vertex_count());
+        assert!(tile.mesh.is_consistent());
+        assert!(tile_ms < 6.0, "LOD 0 tile generation {tile_ms:.2} ms exceeds 6 ms");
+    }
+
+    #[test]
+    fn water_bodies_cover_sea_lake_and_oasis() {
+        let t = terrain();
+        let bodies = t.water_bodies();
+        assert_eq!(bodies.len(), 3);
+        let sea = bodies[0];
+        assert_eq!(sea.surface_y, 0.0);
+        assert!(sea.center_world.z > 2000.0);
+        assert!(t.sample_height(sea.center_world.x, sea.center_world.z) < sea.surface_y);
+        let lake = bodies[1];
+        assert_eq!(lake.surface_y, LAKE_SURFACE_Y);
+        assert!((lake.center_world.x - LAKE_CENTER.0).abs() < 1e-6);
+        assert!(t.sample_height(lake.center_world.x, lake.center_world.z) < lake.surface_y);
+        let oasis = bodies[2];
+        assert_eq!(oasis.surface_y, OASIS_SURFACE_Y);
+        assert!((oasis.center_world.x - OASIS_CENTER.0).abs() < 1e-6);
+        assert!(t.sample_height(oasis.center_world.x, oasis.center_world.z) < oasis.surface_y);
+        for body in &bodies {
+            assert!(body.half_extent[0] > 0.0 && body.half_extent[1] > 0.0);
+            assert!(body.depth > 0.0);
+        }
+    }
+
+    #[test]
+    fn streamer_accepts_interim_coarse_tile_then_upgrades_without_hole() {
+        let t = Arc::new(WorldTerrain::new(TerrainConfig { enable_erosion: false, ..TerrainConfig::default() }));
+        let config = StreamConfig {
+            lod_distances: [40.0, 50.0, 60.0, 70.0, 80.0],
+            unload_distance: 400.0,
+            max_uploads_per_frame: 4,
+            max_cached_tiles: 64,
+            worker_threads: 1,
+            hysteresis_m: 24.0,
+        };
+        let mut streamer = TerrainStreamer::new(t.clone(), config.clone());
+        let ts = t.config().tile_size;
+        let coord = TileCoord::new(0, 0);
+        let center = coord.world_center(ts);
+        // Request the tile from near the outer LOD ring (LOD 4), let the worker finish it, then
+        // move the focus right onto the tile (target LOD 0) before draining the completion.
+        let far_focus = WorldPos::new(center.x + 76.0, 0.0, center.z);
+        let st_far = streamer.update(far_focus);
+        assert!(st_far.ready_tiles.is_empty());
+        std::thread::sleep(Duration::from_millis(60));
+        let near_focus = WorldPos::new(center.x, 0.0, center.z);
+        let mut saw_coarse = false;
+        let mut saw_fine = false;
+        let mut saw_unloaded = false;
+        let mut first_lod: Option<u8> = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = streamer.update(near_focus);
+            for tile in &st.ready_tiles {
+                if tile.coord == coord {
+                    if first_lod.is_none() {
+                        first_lod = Some(tile.lod);
+                    }
+                    if tile.lod > 0 {
+                        saw_coarse = true;
+                    }
+                    if tile.lod == 0 {
+                        saw_fine = true;
+                    }
+                }
+            }
+            if st.unloaded.contains(&coord) {
+                saw_unloaded = true;
+            }
+            assert!(!saw_unloaded, "interim tile was dropped (hole)");
+            if saw_coarse && saw_fine && st.stats.pending_jobs == 0 && st.stats.ready_backlog == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "upgrade timed out: stats {:?}", st.stats);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        println!("zero-hole interim first LOD {:?}, then upgraded to LOD 0", first_lod);
+        assert_eq!(first_lod, Some(4), "expected coarser LOD 4 to be accepted first");
+        assert!(saw_coarse && saw_fine && !saw_unloaded);
+    }
+
+    #[test]
+    fn streamer_coarsens_on_retreat_and_has_zero_hysteresis_churn() {
+        let t = Arc::new(WorldTerrain::new(TerrainConfig { enable_erosion: false, ..TerrainConfig::default() }));
+        let config = StreamConfig {
+            lod_distances: [100.0, 200.0, 220.0, 240.0, 260.0],
+            unload_distance: 420.0,
+            max_uploads_per_frame: 8,
+            max_cached_tiles: 128,
+            worker_threads: 2,
+            hysteresis_m: 24.0,
+        };
+        let mut streamer = TerrainStreamer::new(t.clone(), config.clone());
+        let ts = t.config().tile_size;
+        let coord = TileCoord::new(-20, -20);
+        let center = coord.world_center(ts);
+        let focus0 = WorldPos::new(center.x, 0.0, center.z);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_lod0 = false;
+        loop {
+            let st = streamer.update(focus0);
+            if st.ready_tiles.iter().any(|x| x.coord == coord && x.lod == 0) {
+                saw_lod0 = true;
+            }
+            assert!(!st.unloaded.contains(&coord));
+            if saw_lod0 && st.stats.pending_jobs == 0 && st.stats.ready_backlog == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "initial LOD 0 load timed out: {:?}", st.stats);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Retreat beyond lod_distances[0] + hysteresis_m (100 + 24 = 124) to distance 132.
+        let retreat = WorldPos::new(center.x + 132.0, 0.0, center.z);
+        let mut saw_coarsened = false;
+        let mut saw_unloaded = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = streamer.update(retreat);
+            for tile in &st.ready_tiles {
+                if tile.coord == coord && tile.lod > 0 {
+                    saw_coarsened = true;
+                }
+            }
+            if st.unloaded.contains(&coord) {
+                saw_unloaded = true;
+            }
+            if saw_coarsened && st.stats.pending_jobs == 0 && st.stats.ready_backlog == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "coarsening timed out: {:?}", st.stats);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        println!("coarsened LOD 0 -> coarser on retreat without unload");
+        assert!(saw_coarsened && !saw_unloaded, "coarsening must swap atomically, never unload");
+
+        // Settle at distance 100 (inside the hysteresis band around lod_distances[0] = 100).
+        let mid = WorldPos::new(center.x + 100.0, 0.0, center.z);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = streamer.update(mid);
+            if st.stats.pending_jobs == 0 && st.stats.ready_backlog == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "mid settle timed out: {:?}", st.stats);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let generated_before = streamer.stats().total_generated;
+        for i in 0..24 {
+            // Oscillate within +/- hysteresis_m * 0.5 (12 m) around lod_distances[0] = 100.
+            let offset = if i % 2 == 0 { 88.0 } else { 112.0 };
+            let st = streamer.update(WorldPos::new(center.x + offset, 0.0, center.z));
+            assert!(
+                st.ready_tiles.is_empty(),
+                "hysteresis churn at step {i}: unexpected ready tiles {:?}",
+                st.ready_tiles.iter().map(|tile| (tile.coord, tile.lod)).collect::<Vec<_>>()
+            );
+            assert_eq!(st.stats.pending_jobs, 0, "hysteresis churn: pending jobs at step {i}");
+            assert_eq!(st.stats.ready_backlog, 0);
+            assert_eq!(st.stats.total_generated, generated_before, "hysteresis churn: generated jobs at step {i}");
+            assert!(!st.unloaded.contains(&coord));
+        }
+        println!("hysteresis oscillation: zero job churn over 24 updates");
+    }
+
+    #[test]
+    fn streamer_discards_stale_generation_completions_after_retreat() {
+        let t = Arc::new(WorldTerrain::new(TerrainConfig { enable_erosion: false, ..TerrainConfig::default() }));
+        let config = StreamConfig {
+            lod_distances: [100.0, 140.0, 180.0, 220.0, 260.0],
+            unload_distance: 200.0,
+            max_uploads_per_frame: 4,
+            max_cached_tiles: 64,
+            worker_threads: 2,
+            hysteresis_m: 24.0,
+        };
+        let mut streamer = TerrainStreamer::new(t.clone(), config.clone());
+        let ts = t.config().tile_size;
+        let near = WorldPos::new(64.0, 0.0, 64.0);
+        let mut old_coords: HashSet<TileCoord> = HashSet::new();
+        for tz in -20..20 {
+            for tx in -20..20 {
+                let coord = TileCoord::new(tx, tz);
+                let c = coord.world_center(ts);
+                let d = ((near.x - c.x).powi(2) + (near.z - c.z).powi(2)).sqrt();
+                if d <= config.lod_distances[4] {
+                    old_coords.insert(coord);
+                }
+            }
+        }
+        let st0 = streamer.update(near);
+        assert!(st0.ready_tiles.is_empty());
+        // Let workers complete jobs while completions sit undrained, then retreat far away.
+        std::thread::sleep(Duration::from_millis(120));
+        let far = WorldPos::new(1800.0, 0.0, 1800.0);
+        let st1 = streamer.update(far);
+        println!(
+            "stale retreat: skipped_stale={} ready={} active={} pending={}",
+            st1.stats.skipped_stale,
+            st1.ready_tiles.len(),
+            st1.stats.active_tiles,
+            st1.stats.pending_jobs
+        );
+        assert!(st1.stats.skipped_stale > 0, "expected stale completions to be discarded: {:?}", st1.stats);
+        assert!(st1.ready_tiles.is_empty(), "stale tiles must not be delivered after retreat");
+        assert_eq!(st1.stats.active_tiles, 0, "no old tiles may be re-inserted after retreat");
+        for _ in 0..20 {
+            let st = streamer.update(far);
+            for tile in &st.ready_tiles {
+                assert!(!old_coords.contains(&tile.coord), "stale tile {:?} resurrected", tile.coord);
+            }
+            std::thread::sleep(Duration::from_millis(3));
+        }
     }
 }

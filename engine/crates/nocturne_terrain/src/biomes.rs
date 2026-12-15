@@ -6,6 +6,8 @@
 
 use nocturne_core::SurfaceKind;
 
+use crate::coords::WorldPos;
+
 /// Half extent of the square map in metres (map spans `[-2560, 2560]` on X and Z).
 pub const MAP_HALF_EXTENT: f64 = 2560.0;
 /// Map side length in metres.
@@ -73,19 +75,37 @@ impl BiomeKind {
         self as usize
     }
 
-    /// Base vertex-colour tint (linear RGB) for splat/vertex-coloured rendering.
+    /// Base vertex-colour tint (grounded linear RGB albedo) for splat/vertex-coloured rendering.
+    /// The renderer multiplies these in linear light, so values stay in a realistic ground range
+    /// rather than bright sRGB-looking plastic.
     pub fn tint(self) -> [f32; 3] {
         match self {
-            BiomeKind::Mountains => [0.40, 0.39, 0.37],
-            BiomeKind::Forest => [0.15, 0.29, 0.11],
-            BiomeKind::Desert => [0.78, 0.64, 0.39],
-            BiomeKind::Grassland => [0.37, 0.47, 0.19],
-            BiomeKind::Coast => [0.80, 0.74, 0.56],
-            BiomeKind::RiverBed => [0.23, 0.21, 0.16],
-            BiomeKind::ProvingGround => [0.50, 0.50, 0.48],
-            BiomeKind::Oasis => [0.19, 0.39, 0.13],
+            BiomeKind::Mountains => [0.18, 0.17, 0.16],
+            BiomeKind::Forest => [0.10, 0.14, 0.07],
+            BiomeKind::Desert => [0.42, 0.31, 0.18],
+            BiomeKind::Grassland => [0.14, 0.22, 0.08],
+            BiomeKind::Coast => [0.36, 0.31, 0.21],
+            BiomeKind::RiverBed => [0.13, 0.11, 0.08],
+            BiomeKind::ProvingGround => [0.22, 0.22, 0.21],
+            BiomeKind::Oasis => [0.12, 0.20, 0.07],
         }
     }
+}
+
+/// A water plane the terrain is carved around (sea/coast, lake, oasis pond).
+///
+/// Exposed so renderers and scenes can place matching water volumes without hardcoding the
+/// test-ground layout constants.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TerrainWaterBody {
+    /// World-space centre of the water plane (XZ centre, Y = water surface height).
+    pub center_world: WorldPos,
+    /// Half extents on world X and Z in metres.
+    pub half_extent: [f32; 2],
+    /// Water surface height in metres.
+    pub surface_y: f32,
+    /// Maximum water depth below `surface_y` in metres.
+    pub depth: f32,
 }
 
 /// Blended biome and surface properties at one world point.

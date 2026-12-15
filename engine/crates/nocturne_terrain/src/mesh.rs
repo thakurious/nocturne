@@ -32,7 +32,7 @@ pub struct TileMeshData {
     pub heightfield: Option<Heightfield>,
 }
 
-fn vertex_color(sample: &BiomeSample) -> [f32; 4] {
+fn vertex_color(sample: &BiomeSample, cavity_ao: f32) -> [f32; 4] {
     let mut rgb = [0.0f32; 3];
     for i in 0..BiomeKind::COUNT {
         let w = sample.weights[i].max(0.0);
@@ -41,9 +41,11 @@ fn vertex_color(sample: &BiomeSample) -> [f32; 4] {
         rgb[1] += w * tint[1];
         rgb[2] += w * tint[2];
     }
-    let road = [0.10, 0.10, 0.11];
-    let dirt = [0.45, 0.35, 0.22];
-    let snow = [0.92, 0.94, 0.97];
+    // Grounded linear albedos: asphalt, dirt track and snow (the material shader multiplies these
+    // linearly and separately multiplies AO by alpha).
+    let road = [0.06, 0.06, 0.065];
+    let dirt = [0.20, 0.14, 0.08];
+    let snow = [0.78, 0.80, 0.84];
     for (c, v) in rgb.iter_mut().enumerate() {
         let mut out = *v;
         out += (road[c] - out) * sample.road_blend.clamp(0.0, 1.0);
@@ -55,7 +57,8 @@ fn vertex_color(sample: &BiomeSample) -> [f32; 4] {
         }
         *v = out.clamp(0.0, 1.0);
     }
-    [rgb[0], rgb[1], rgb[2], sample.moisture.clamp(0.0, 1.0)]
+    // Alpha is baked cavity AO (linear multiplier in the shader), never moisture.
+    [rgb[0], rgb[1], rgb[2], cavity_ao.clamp(0.60, 1.0)]
 }
 
 /// Build a tile mesh at `lod` (clamped to `0..=MAX_LOD`).
@@ -82,7 +85,6 @@ pub fn build_tile_mesh(terrain: &WorldTerrain, coord: TileCoord, lod: u8) -> Til
     let vw = cells + 1;
     let mut mesh = MeshData::default();
     let vert_count = vw * vw;
-    let skirt_depth = 2.0 * cell_f32;
     let border_len = 4 * cells;
     mesh.positions.reserve(vert_count + border_len);
     mesh.normals.reserve(vert_count + border_len);
@@ -110,7 +112,11 @@ pub fn build_tile_mesh(terrain: &WorldTerrain, coord: TileCoord, lod: u8) -> Til
             let xw = (base_ix + kx as i64) as f64 * cell_f64;
             let zw = (base_iz + kz as i64) as f64 * cell_f64;
             let sample = terrain.sample_biome_with_normal(xw, zw, h, normal.y);
-            let color = vertex_color(&sample);
+            // Baked cavity AO from 1-ring halo curvature: flat ground and ridges stay bright (~1.0),
+            // concave valleys and erosion gullies darken smoothly toward 0.60.
+            let curvature = (h - 0.25 * (hx0 + hx1 + hz0 + hz1)) / cell_f32;
+            let cavity_ao = (1.0 + 0.45 * curvature).clamp(0.60, 1.0);
+            let color = vertex_color(&sample, cavity_ao);
 
             mesh.positions.push([kx as f32 * cell_f32, h, kz as f32 * cell_f32]);
             mesh.normals.push(normal.to_array());
@@ -129,24 +135,32 @@ pub fn build_tile_mesh(terrain: &WorldTerrain, coord: TileCoord, lod: u8) -> Til
         }
     }
 
-    // Border loop clockwise from above, then drop a copy of it by skirt_depth using the edge normals.
-    let mut border: Vec<u32> = Vec::with_capacity(border_len);
+    // Border loop clockwise from above, then drop a copy of it using edge normals. The skirt is at
+    // least 2.5 cells deep (and deeper along steep cliff edges) so mixed LOD rings never show sky.
+    let mut border: Vec<(u32, f32)> = Vec::with_capacity(border_len);
+    let border_drop = |kx: usize, kz: usize| -> f32 {
+        let gi = (kz + 1) * gw + (kx + 1);
+        let slope = (grid[gi + 1] - grid[gi - 1])
+            .abs()
+            .max((grid[gi + gw] - grid[gi - gw]).abs());
+        (2.5 * cell_f32 + slope * 1.5).max(4.0)
+    };
     for kx in 0..=cells {
-        border.push(kx as u32);
+        border.push((kx as u32, border_drop(kx, 0)));
     }
     for kz in 1..=cells {
-        border.push((kz * vw + cells) as u32);
+        border.push(((kz * vw + cells) as u32, border_drop(cells, kz)));
     }
     for kx in (0..cells).rev() {
-        border.push((cells * vw + kx) as u32);
+        border.push(((cells * vw + kx) as u32, border_drop(kx, cells)));
     }
     for kz in (1..cells).rev() {
-        border.push((kz * vw) as u32);
+        border.push(((kz * vw) as u32, border_drop(0, kz)));
     }
     let base = mesh.positions.len() as u32;
-    for &b in &border {
+    for &(b, drop) in &border {
         let p = mesh.positions[b as usize];
-        mesh.positions.push([p[0], p[1] - skirt_depth, p[2]]);
+        mesh.positions.push([p[0], p[1] - drop, p[2]]);
         mesh.normals.push(mesh.normals[b as usize]);
         mesh.tangents.push(mesh.tangents[b as usize]);
         mesh.uvs.push(mesh.uvs[b as usize]);
@@ -154,8 +168,8 @@ pub fn build_tile_mesh(terrain: &WorldTerrain, coord: TileCoord, lod: u8) -> Til
     }
     let k = border.len() as u32;
     for j in 0..k {
-        let a = border[j as usize];
-        let b = border[((j + 1) % k) as usize];
+        let a = border[j as usize].0;
+        let b = border[((j + 1) % k) as usize].0;
         let ad = base + j;
         let bd = base + (j + 1) % k;
         mesh.indices.extend_from_slice(&[a, b, ad, b, bd, ad]);
