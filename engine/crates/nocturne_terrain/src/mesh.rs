@@ -32,15 +32,16 @@ pub struct TileMeshData {
     pub heightfield: Option<Heightfield>,
 }
 
-fn vertex_color(sample: &BiomeSample, cavity_ao: f32) -> [f32; 4] {
+fn vertex_color(terrain: &WorldTerrain, x: f64, z: f64, sample: &BiomeSample, cavity_ao: f32) -> [f32; 4] {
     let mut rgb = [0.0f32; 3];
     for i in 0..BiomeKind::COUNT {
         let w = sample.weights[i].max(0.0);
-        let tint = BiomeKind::ALL[i].tint();
+        let tint = terrain.biome_tint(BiomeKind::ALL[i]);
         rgb[0] += w * tint[0];
         rgb[1] += w * tint[1];
         rgb[2] += w * tint[2];
     }
+    terrain.blend_pad_tint(x, z, &mut rgb);
     // Grounded linear albedos: asphalt, dirt track and snow (the material shader multiplies these
     // linearly and separately multiplies AO by alpha).
     let road = [0.06, 0.06, 0.065];
@@ -115,8 +116,8 @@ pub fn build_tile_mesh(terrain: &WorldTerrain, coord: TileCoord, lod: u8) -> Til
             // Baked cavity AO from 1-ring halo curvature: flat ground and ridges stay bright (~1.0),
             // concave valleys and erosion gullies darken smoothly toward 0.60.
             let curvature = (h - 0.25 * (hx0 + hx1 + hz0 + hz1)) / cell_f32;
-            let cavity_ao = (1.0 + 0.45 * curvature).clamp(0.60, 1.0);
-            let color = vertex_color(&sample, cavity_ao);
+            let cavity_ao = (1.0 + 1.5 * curvature).clamp(0.60, 1.0);
+            let color = vertex_color(terrain, xw, zw, &sample, cavity_ao);
 
             mesh.positions.push([kx as f32 * cell_f32, h, kz as f32 * cell_f32]);
             mesh.normals.push(normal.to_array());

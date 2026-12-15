@@ -4,7 +4,7 @@
 //! evaluator carves/blends toward `target_y` along each spline so the centre-line grade stays driveable and
 //! road masks can be queried for material blending and future vehicles.
 
-use crate::biomes::{MAP_HALF_EXTENT, MAP_SIZE};
+use crate::biomes::MAP_HALF_EXTENT;
 
 /// One spline control point with its target road surface height.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,6 +72,7 @@ pub struct RoadSpline {
     pub blend_width: f32,
     samples: Vec<RoadSample>,
     length: f32,
+    closed: bool,
 }
 
 impl RoadSpline {
@@ -89,12 +90,12 @@ impl RoadSpline {
         let mut samples = Vec::new();
         let n = control_points.len();
         if n == 0 {
-            return Self { half_width: half_width.max(0.1), paved, blend_width: blend_width.max(0.0), samples, length: 0.0 };
+            return Self { half_width: half_width.max(0.1), paved, blend_width: blend_width.max(0.0), samples, length: 0.0, closed };
         }
         if n == 1 {
             let p = control_points[0];
             samples.push(RoadSample { x: p.x, z: p.z, y: p.y });
-            return Self { half_width: half_width.max(0.1), paved, blend_width: blend_width.max(0.0), samples, length: 0.0 };
+            return Self { half_width: half_width.max(0.1), paved, blend_width: blend_width.max(0.0), samples, length: 0.0, closed };
         }
         let span_count = if closed { n } else { n - 1 };
         for i in 0..span_count {
@@ -134,7 +135,17 @@ impl RoadSpline {
         for w in samples.windows(2) {
             length += ((w[1].x - w[0].x).powi(2) + (w[1].z - w[0].z).powi(2)).sqrt();
         }
-        Self { half_width: half_width.max(0.1), paved, blend_width: blend_width.max(0.0), samples, length: length as f32 }
+        Self { half_width: half_width.max(0.1), paved, blend_width: blend_width.max(0.0), samples, length: length as f32, closed }
+    }
+
+    /// True when the spline was built as a closed loop.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Empty placeholder spline (used when a blueprint has fewer road types).
+    pub fn empty(paved: bool) -> Self {
+        Self::new(&[], 1.0, 0.0, paved)
     }
 
     /// Total centre-line length in metres.
@@ -237,6 +248,7 @@ pub struct RoadNetwork {
     grid_min: f64,
     grid_cells: i32,
     cell: f64,
+    paved_length: f32,
 }
 
 impl RoadNetwork {
@@ -332,6 +344,41 @@ impl RoadNetwork {
             ),
         ];
 
+        let mut splines = vec![main_loop, mountain_road];
+        splines.extend(dirt_tracks);
+        Self::from_spline_list(splines)
+    }
+
+    /// Build a road network from an arbitrary list of splines; the first closed/paved spline becomes
+    /// `main_loop`, the next paved open road `mountain_road`, and every remaining spline a dirt track.
+    pub fn from_spline_list(splines: Vec<RoadSpline>) -> Self {
+        let mut main_loop = RoadSpline::empty(true);
+        let mut mountain_road = RoadSpline::empty(true);
+        let mut dirt_tracks = Vec::new();
+        let mut main_idx: Option<usize> = splines.iter().position(|s| s.closed);
+        if main_idx.is_none() {
+            main_idx = splines.iter().position(|s| s.paved && s.samples.len() >= 2);
+        }
+        if main_idx.is_none() {
+            main_idx = splines.iter().position(|s| s.samples.len() >= 2);
+        }
+        let mut mountain_idx: Option<usize> = None;
+        if let Some(mi) = main_idx {
+            mountain_idx = splines
+                .iter()
+                .enumerate()
+                .position(|(i, s)| i != mi && s.paved && s.samples.len() >= 2);
+        }
+        for (i, spline) in splines.iter().enumerate() {
+            if Some(i) == main_idx {
+                main_loop = spline.clone();
+            } else if Some(i) == mountain_idx {
+                mountain_road = spline.clone();
+            } else if spline.samples.len() >= 1 {
+                dirt_tracks.push(spline.clone());
+            }
+        }
+
         let mut segments = Vec::new();
         let mut add_spline = |spline: &RoadSpline| {
             for w in spline.samples().windows(2) {
@@ -348,15 +395,19 @@ impl RoadNetwork {
                 });
             }
         };
-        add_spline(&main_loop);
-        add_spline(&mountain_road);
-        for t in &dirt_tracks {
-            add_spline(t);
+        for spline in &splines {
+            add_spline(spline);
         }
 
+        let mut max_extent = MAP_HALF_EXTENT;
+        for s in &splines {
+            for p in &s.samples {
+                max_extent = max_extent.max(p.x.abs()).max(p.z.abs());
+            }
+        }
         let cell = 64.0;
-        let grid_min = -MAP_HALF_EXTENT;
-        let grid_cells = (MAP_SIZE / cell).ceil() as i32;
+        let grid_min = -max_extent;
+        let grid_cells = ((max_extent * 2.0) / cell).ceil().max(1.0) as i32;
         let mut cells = vec![Vec::new(); (grid_cells * grid_cells) as usize];
         for (i, s) in segments.iter().enumerate() {
             let reach = (s.half_width + s.blend_width) as f64 + 1.0;
@@ -364,7 +415,7 @@ impl RoadNetwork {
             let max_x = s.ax.max(s.bx) + reach;
             let min_z = s.az.min(s.bz) - reach;
             let max_z = s.az.max(s.bz) + reach;
-            if max_x < grid_min || max_z < grid_min || min_x > grid_min + MAP_SIZE || min_z > grid_min + MAP_SIZE {
+            if max_x < grid_min - max_extent || max_z < grid_min - max_extent {
                 continue;
             }
             let cx0 = (((min_x - grid_min) / cell).floor() as i32).clamp(0, grid_cells - 1);
@@ -377,7 +428,13 @@ impl RoadNetwork {
                 }
             }
         }
-        Self { main_loop, mountain_road, dirt_tracks, segments, cells, grid_min, grid_cells, cell }
+        let paved_length = splines.iter().filter(|s| s.paved).map(|s| s.length).sum();
+        Self { main_loop, mountain_road, dirt_tracks, segments, cells, grid_min, grid_cells, cell, paved_length }
+    }
+
+    /// Empty road network (no roads).
+    pub fn empty() -> Self {
+        Self::from_spline_list(Vec::new())
     }
 
     /// Nearest paved and dirt road distances/heights for a world point.
@@ -427,7 +484,7 @@ impl RoadNetwork {
 
     /// Total paved road length in metres.
     pub fn paved_length(&self) -> f32 {
-        self.main_loop.length() + self.mountain_road.length()
+        self.paved_length
     }
 }
 

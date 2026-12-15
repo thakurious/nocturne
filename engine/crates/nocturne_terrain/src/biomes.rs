@@ -1,11 +1,11 @@
-//! 5 x 5 km test-ground layout: biome regions, lake and river geometry, surface and tint mapping.
+//! Biome kinds, water/river geometry helpers and surface descriptors.
 //!
-//! Layout follows `docs/ROADMAP.md` section 11: mountains north-west, forest north/centre, desert with oasis
-//! east, grassland south-west, proving ground centre-south, coast south, and a river flowing from the NW
-//! mountains through a lake basin to the south coast.
+//! The test-ground layout numbers live here as public constants for tools/tests; the actual terrain shape is
+//! data in [`crate::blueprint::TerrainBlueprint`].
 
 use nocturne_core::SurfaceKind;
 
+use crate::blueprint::RiverSpec;
 use crate::coords::WorldPos;
 
 /// Half extent of the square map in metres (map spans `[-2560, 2560]` on X and Z).
@@ -39,9 +39,9 @@ pub const COMPOUND_CENTER: (f64, f64) = (1200.0, 300.0);
 /// Flat compound apron radius in metres.
 pub const COMPOUND_RADIUS: f64 = 140.0;
 /// Low snow-line elevation in metres.
-pub const SNOW_LINE_LOW: f32 = 165.0;
+pub const SNOW_LINE_LOW: f32 = 150.0;
 /// Full snow-line elevation in metres.
-pub const SNOW_LINE_HIGH: f32 = 215.0;
+pub const SNOW_LINE_HIGH: f32 = 185.0;
 
 /// The eight test-ground sections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -90,9 +90,18 @@ impl BiomeKind {
             BiomeKind::Oasis => [0.12, 0.20, 0.07],
         }
     }
+
+    /// Default surface kind for this biome when no profile overrides it.
+    pub fn default_surface(self) -> SurfaceKind {
+        match self {
+            BiomeKind::Mountains => SurfaceKind::Rock,
+            BiomeKind::ProvingGround => SurfaceKind::Concrete,
+            _ => SurfaceKind::Sand,
+        }
+    }
 }
 
-/// A water plane the terrain is carved around (sea/coast, lake, oasis pond).
+/// A water plane the terrain is carved around (sea/coast, lake, oasis pond, river patches).
 ///
 /// Exposed so renderers and scenes can place matching water volumes without hardcoding the
 /// test-ground layout constants.
@@ -174,94 +183,21 @@ pub(crate) fn rect_distance(x: f64, z: f64, cx: f64, cz: f64, half_x: f64, half_
     (ox * ox + oz * oz).sqrt()
 }
 
-#[inline]
-pub(crate) fn lake_distance(x: f64, z: f64) -> f64 {
-    let dx = x - LAKE_CENTER.0;
-    let dz = z - LAKE_CENTER.1;
-    (dx * dx + dz * dz).sqrt()
-}
-
-#[inline]
-pub(crate) fn oasis_distance(x: f64, z: f64) -> f64 {
-    let dx = x - OASIS_CENTER.0;
-    let dz = z - OASIS_CENTER.1;
-    (dx * dx + dz * dz).sqrt()
-}
-
-#[inline]
-pub(crate) fn compound_distance(x: f64, z: f64) -> f64 {
-    let dx = x - COMPOUND_CENTER.0;
-    let dz = z - COMPOUND_CENTER.1;
-    (dx * dx + dz * dz).sqrt()
-}
-
-/// Smooth biome weights from precomputed distance-to-feature values.
-pub(crate) fn layout_weights(x: f64, z: f64, river_dist: f64, lake_d: f64, oasis_d: f64) -> [f32; 8] {
-    let mut raw = [0.0f32; 8];
-
-    // Mountains: north-west (x < -300, z < -300) with a ~250 m edge blend.
-    let m_x = 1.0 - smoothstep64(-550.0, -300.0, x);
-    let m_z = 1.0 - smoothstep64(-550.0, -300.0, z);
-    raw[BiomeKind::Mountains.index()] = (m_x * m_z) as f32;
-
-    // Forest: north and centre foothills x in [-600, 900], z in [-2200, 200].
-    let f_x = smoothstep64(-850.0, -600.0, x) * (1.0 - smoothstep64(650.0, 900.0, x));
-    let f_z = smoothstep64(-2300.0, -2050.0, z) * (1.0 - smoothstep64(150.0, 400.0, z));
-    raw[BiomeKind::Forest.index()] = (f_x * f_z) as f32;
-
-    // Desert: east x > 700, z in [-1600, 1400].
-    let d_x = smoothstep64(700.0, 950.0, x);
-    let d_z = smoothstep64(-1650.0, -1400.0, z) * (1.0 - smoothstep64(1400.0, 1650.0, z));
-    raw[BiomeKind::Desert.index()] = (d_x * d_z) as f32;
-
-    // Grassland: south-west x < -400, z in [100, 1700].
-    let g_x = 1.0 - smoothstep64(-700.0, -400.0, x);
-    let g_z = smoothstep64(0.0, 250.0, z) * (1.0 - smoothstep64(1650.0, 1900.0, z));
-    raw[BiomeKind::Grassland.index()] = (g_x * g_z) as f32;
-
-    // Coast: south edge z > 1800.
-    raw[BiomeKind::Coast.index()] = smoothstep64(1800.0, 2050.0, z) as f32;
-
-    // Proving ground: centre-south rectangle x in [-500, 500], z in [600, 1100].
-    let pg_d = rect_distance(x, z, 0.0, 850.0, 500.0, 250.0);
-    raw[BiomeKind::ProvingGround.index()] = (1.0 - smoothstep64(0.0, 200.0, pg_d)) as f32;
-
-    // Oasis: pond and basin around (1600, -100).
-    raw[BiomeKind::Oasis.index()] = 1.4 * (1.0 - smoothstep64(120.0, 280.0, oasis_d)) as f32;
-
-    // River bed: channel, lake basin, and banks.
-    let river_mask = 1.0 - smoothstep64(14.0, 95.0, river_dist);
-    let lake_mask = 1.0 - smoothstep64(LAKE_RADIUS, LAKE_RADIUS + 100.0, lake_d);
-    raw[BiomeKind::RiverBed.index()] = 1.6 * river_mask.max(lake_mask) as f32;
-
-    // Where the listed regions leave a gap (the far north-east corner and small seams between region
-    // falloffs), fade in a forest background smoothly so weights always sum to one without overriding any
-    // region that owns its area.
-    let sum_raw: f32 = raw.iter().sum();
-    if sum_raw < 0.25 {
-        let fallback = 1.0 - smoothstep(0.0, 0.25, sum_raw);
-        raw[BiomeKind::Forest.index()] += fallback;
-    }
-    let total: f32 = raw.iter().sum::<f32>().max(1e-6);
-    let mut weights = [0.0f32; 8];
-    for (w, r) in weights.iter_mut().zip(raw.iter()) {
-        *w = (*r / total).max(0.0);
-    }
-    weights
-}
-
-/// Terrain part of a river sample: nearest centre-line distance, water surface height and channel half width.
+/// Terrain part of a river sample: nearest centre-line distance, water surface height and channel width.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RiverSample {
     pub dist: f64,
     pub water_y: f32,
     pub half_width: f64,
+    pub channel_depth: f32,
 }
 
 /// Downhill river centre-line with water surface heights and a coarse spatial index for fast nearest queries.
 #[derive(Clone, Debug)]
 pub(crate) struct RiverCourse {
     points: Vec<(f64, f64, f32)>,
+    half_width: f64,
+    channel_depth: f32,
     seg_min_x: Vec<f64>,
     seg_min_z: Vec<f64>,
     seg_max_x: Vec<f64>,
@@ -272,56 +208,51 @@ pub(crate) struct RiverCourse {
 }
 
 impl RiverCourse {
-    pub const CHANNEL_HALF_WIDTH: f64 = 11.0;
-    const INFLUENCE: f64 = 64.0;
+    const INFLUENCE: f64 = 450.0;
     const CELL: f64 = 64.0;
 
-    pub fn test_ground() -> Self {
-        // Water surface heights decrease monotonically from the NW headwaters through the lake to the coast.
-        let control: [(f64, f64, f32); 15] = [
-            (-1700.0, -1700.0, 140.0),
-            (-1380.0, -1320.0, 102.0),
-            (-1060.0, -960.0, 74.0),
-            (-760.0, -640.0, 52.0),
-            (-460.0, -360.0, 34.0),
-            (-240.0, -230.0, 25.5),
-            (-100.0, -150.0, LAKE_SURFACE_Y),
-            (120.0, -40.0, 21.0),
-            (330.0, 160.0, 19.5),
-            (530.0, 430.0, 18.0),
-            (660.0, 780.0, 16.0),
-            (650.0, 1100.0, 13.0),
-            (720.0, 1450.0, 8.0),
-            (830.0, 1800.0, 3.0),
-            (900.0, 2100.0, 0.0),
-        ];
+    /// Build a sampled river course from a blueprint river spec.
+    pub fn from_spec(spec: &RiverSpec, map_half_extent: f64) -> Self {
+        let control: Vec<(f64, f64, f32)> = spec
+            .control_points
+            .iter()
+            .filter(|p| p.iter().all(|v| v.is_finite()))
+            .map(|p| (p[0], p[1], p[2] as f32))
+            .collect();
+        let half_width = spec.half_width.max(0.1) as f64;
+        let channel_depth = spec.channel_depth.max(0.0);
         let subdiv = 8usize;
-        let n = control.len();
-        let mut points = Vec::with_capacity((n - 1) * subdiv + 1);
-        for i in 0..n - 1 {
-            let p0 = control[i.saturating_sub(1)];
-            let p1 = control[i];
-            let p2 = control[i + 1];
-            let p3 = control[(i + 2).min(n - 1)];
-            for s in 0..subdiv {
-                let t = s as f64 / subdiv as f64;
-                let x = catmull_rom(p0.0, p1.0, p2.0, p3.0, t);
-                let z = catmull_rom(p0.1, p1.1, p2.1, p3.1, t);
-                // Linear water surface interpolation per span keeps the profile monotonic (no overshoot).
-                let y = p1.2 + (p2.2 - p1.2) * t as f32;
-                points.push((x, z, y));
+        let mut points = Vec::new();
+        if control.len() == 1 {
+            points.push(control[0]);
+        } else if control.len() >= 2 {
+            let n = control.len();
+            for i in 0..n - 1 {
+                let p0 = control[i.saturating_sub(1)];
+                let p1 = control[i];
+                let p2 = control[i + 1];
+                let p3 = control[(i + 2).min(n - 1)];
+                for s in 0..subdiv {
+                    let t = s as f64 / subdiv as f64;
+                    let x = catmull_rom(p0.0, p1.0, p2.0, p3.0, t);
+                    let z = catmull_rom(p0.1, p1.1, p2.1, p3.1, t);
+                    // Linear water surface interpolation per span keeps the profile monotonic (no overshoot).
+                    let y = p1.2 + (p2.2 - p1.2) * t as f32;
+                    points.push((x, z, y));
+                }
             }
+            let last = control[n - 1];
+            points.push((last.0, last.1, last.2));
         }
-        let last = control[n - 1];
-        points.push((last.0, last.1, last.2));
 
-        let seg_count = points.len() - 1;
+        let seg_count = points.len().saturating_sub(1);
         let mut seg_min_x = Vec::with_capacity(seg_count);
         let mut seg_min_z = Vec::with_capacity(seg_count);
         let mut seg_max_x = Vec::with_capacity(seg_count);
         let mut seg_max_z = Vec::with_capacity(seg_count);
-        let grid_min = -MAP_HALF_EXTENT;
-        let grid_cells = (MAP_SIZE / Self::CELL).ceil() as i32;
+        let half = map_half_extent.max(1.0);
+        let grid_min = -half;
+        let grid_cells = ((half * 2.0) / Self::CELL).ceil().max(1.0) as i32;
         let mut cells = vec![Vec::new(); (grid_cells * grid_cells) as usize];
         for i in 0..seg_count {
             let (ax, az, _) = points[i];
@@ -344,10 +275,30 @@ impl RiverCourse {
                 }
             }
         }
-        Self { points, seg_min_x, seg_min_z, seg_max_x, seg_max_z, cells, grid_min, grid_cells }
+        Self {
+            points,
+            half_width,
+            channel_depth,
+            seg_min_x,
+            seg_min_z,
+            seg_max_x,
+            seg_max_z,
+            cells,
+            grid_min,
+            grid_cells,
+        }
     }
 
     pub fn query(&self, x: f64, z: f64) -> RiverSample {
+        let empty = RiverSample {
+            dist: f64::INFINITY,
+            water_y: 0.0,
+            half_width: self.half_width,
+            channel_depth: self.channel_depth,
+        };
+        if self.points.len() < 2 {
+            return empty;
+        }
         let cell = ((x - self.grid_min) / Self::CELL).floor() as i32;
         let cz = ((z - self.grid_min) / Self::CELL).floor() as i32;
         let inside = cell >= 0 && cz >= 0 && cell < self.grid_cells && cz < self.grid_cells;
@@ -381,9 +332,14 @@ impl RiverCourse {
             }
         }
         if best_dist2.is_finite() {
-            RiverSample { dist: best_dist2.sqrt(), water_y: best_y, half_width: Self::CHANNEL_HALF_WIDTH }
+            RiverSample {
+                dist: best_dist2.sqrt(),
+                water_y: best_y,
+                half_width: self.half_width,
+                channel_depth: self.channel_depth,
+            }
         } else {
-            RiverSample { dist: f64::INFINITY, water_y: 0.0, half_width: Self::CHANNEL_HALF_WIDTH }
+            empty
         }
     }
 
@@ -400,34 +356,19 @@ fn catmull_rom(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
     0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
 }
 
-/// Smooth biome weights across the whole map (river geometry included).
+/// Smooth biome weights across the whole map for the default test ground blueprint.
 pub fn biome_weights(x: f64, z: f64) -> [f32; 8] {
-    let river = RiverCourse::test_ground();
-    let rs = river.query(x, z);
-    layout_weights(x, z, rs.dist, lake_distance(x, z), oasis_distance(x, z))
+    use std::sync::OnceLock;
+    static TEST_GROUND: OnceLock<crate::field::WorldTerrain> = OnceLock::new();
+    let terrain = TEST_GROUND.get_or_init(|| {
+        crate::field::WorldTerrain::new(crate::field::TerrainConfig { enable_erosion: false, ..Default::default() })
+    });
+    terrain.sample_biome(x, z).weights
 }
 
 /// Snow fraction from elevation and surface normal-Y (cliffs keep less snow).
-pub(crate) fn snow_cover(height: f32, normal_y: f32) -> f32 {
-    let elev = smoothstep(SNOW_LINE_LOW, SNOW_LINE_HIGH, height);
-    let slope_factor = 0.55 + 0.45 * smoothstep(0.15, 0.65, normal_y);
+pub(crate) fn snow_cover(height: f32, normal_y: f32, snowline_low: f32, snowline_high: f32) -> f32 {
+    let elev = smoothstep(snowline_low, snowline_high, height);
+    let slope_factor = 0.45 + 0.55 * smoothstep(0.30, 0.62, normal_y);
     (elev * slope_factor).clamp(0.0, 1.0)
-}
-
-/// Map the dominant biome, slope, snow and road state to a physics/audio surface kind.
-pub(crate) fn map_surface(weights: &[f32; 8], dominant: BiomeKind, road_blend: f32, snow: f32, normal_y: f32) -> SurfaceKind {
-    if road_blend >= 0.5 {
-        return SurfaceKind::Concrete;
-    }
-    let mountain_w = weights[BiomeKind::Mountains.index()];
-    if snow >= 0.35 || (normal_y < 0.72 && mountain_w > 0.25) || (mountain_w > 0.5 && normal_y < 0.82) {
-        return SurfaceKind::Rock;
-    }
-    match dominant {
-        BiomeKind::ProvingGround => SurfaceKind::Concrete,
-        BiomeKind::Mountains => SurfaceKind::Rock,
-        BiomeKind::Forest | BiomeKind::Grassland | BiomeKind::Desert | BiomeKind::Coast | BiomeKind::RiverBed | BiomeKind::Oasis => {
-            SurfaceKind::Sand
-        }
-    }
 }

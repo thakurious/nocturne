@@ -5,6 +5,7 @@
 //! 128 m. See the crate `README.md` for the public API and limits.
 
 pub mod biomes;
+pub mod blueprint;
 pub mod coords;
 pub mod field;
 pub mod mesh;
@@ -16,6 +17,9 @@ pub use biomes::{
     LAKE_RADIUS, LAKE_SURFACE_Y, MAP_HALF_EXTENT, MAP_SIZE, OASIS_BANK_RADIUS, OASIS_CENTER, OASIS_POND_RADIUS,
     OASIS_SURFACE_Y, PROVING_GROUND_HEIGHT, SEA_LEVEL, SNOW_LINE_HIGH, SNOW_LINE_LOW, TILE_SIZE,
     TILES_PER_SIDE,
+};
+pub use blueprint::{
+    BiomeProfile, BiomeRegion, FlatPadSpec, LakeSpec, RegionShape, RiverSpec, RoadSpec, TerrainBlueprint,
 };
 pub use coords::{OriginShifter, TileCoord, WorldPos};
 pub use field::{TerrainConfig, WorldTerrain};
@@ -89,6 +93,7 @@ mod tests {
             }
             z += 50.0;
         }
+        println!("NW mountain peak: {:.1} m at ({:.0}, {:.0})", peak.0, peak.1, peak.2);
         assert!(peak.0 > 200.0, "NW mountain peak {} at ({}, {})", peak.0, peak.1, peak.2);
         let sample = t.sample_biome(peak.1, peak.2);
         assert!(sample.snow > 0.5, "snow {} at peak height {}", sample.snow, peak.0);
@@ -603,7 +608,7 @@ mod tests {
             worst = worst.max(ms);
         }
         println!("LOD 0 worst measured: {:.2} ms", worst);
-        assert!(worst < 25.0, "LOD 0 tile generation {:.2} ms exceeds 25 ms", worst);
+        assert!(worst < 6.0, "LOD 0 tile generation {:.2} ms exceeds 6 ms", worst);
     }
 
     #[test]
@@ -664,7 +669,10 @@ mod tests {
         }
         let rms = (sum_sq / count as f64).sqrt();
         println!("erosion mountain RMS delta: {rms:.3} m over {count} grid nodes");
-        assert!(rms > 0.3, "mountain erosion RMS {rms:.3} m <= 0.3 m");
+        assert!(
+            rms > 0.5 && rms < 6.0,
+            "mountain erosion RMS {rms:.3} m outside realistic 0.5..6.0 m range"
+        );
         // Proving ground stays dead flat after erosion.
         for z in [620.0, 700.0, 850.0, 1080.0] {
             for x in [-480.0, -200.0, 0.0, 200.0, 480.0] {
@@ -687,7 +695,7 @@ mod tests {
         }
         assert!(differs, "erosion should change mountain heights");
         println!("WorldTerrain::new with erosion: {new_ms:.2} ms");
-        assert!(new_ms < 500.0, "WorldTerrain::new took {new_ms:.1} ms (limit 500 ms)");
+        assert!(new_ms < 350.0, "WorldTerrain::new took {new_ms:.1} ms (limit 350 ms)");
 
         // LOD 0 tile generation with eroded terrain must stay fast.
         let tile_start = Instant::now();
@@ -701,8 +709,9 @@ mod tests {
     #[test]
     fn water_bodies_cover_sea_lake_and_oasis() {
         let t = terrain();
-        let bodies = t.water_bodies();
-        assert_eq!(bodies.len(), 3);
+        let all = t.water_bodies();
+        assert!(all.len() >= 3, "expected sea, lake, oasis and river water: {}", all.len());
+        let bodies = &all[..3];
         let sea = bodies[0];
         assert_eq!(sea.surface_y, 0.0);
         assert!(sea.center_world.z > 2000.0);
@@ -715,9 +724,19 @@ mod tests {
         assert_eq!(oasis.surface_y, OASIS_SURFACE_Y);
         assert!((oasis.center_world.x - OASIS_CENTER.0).abs() < 1e-6);
         assert!(t.sample_height(oasis.center_world.x, oasis.center_world.z) < oasis.surface_y);
-        for body in &bodies {
+        for body in bodies {
             assert!(body.half_extent[0] > 0.0 && body.half_extent[1] > 0.0);
             assert!(body.depth > 0.0);
+        }
+        let river = t.river_water_bodies();
+        println!("water bodies: {} total ({} river patches)", all.len(), river.len());
+        assert!(river.len() > 10, "expected river channel water patches, got {}", river.len());
+        assert!(river.len() < 900, "too many river water patches: {}", river.len());
+        for b in &river {
+            assert_eq!(all.iter().filter(|x| x.center_world == b.center_world && x.surface_y == b.surface_y).count() >= 1, true);
+            assert!(b.half_extent[0] > 0.0 && b.half_extent[1] > 0.0 && b.depth > 0.0);
+            assert!(b.center_world.y.is_finite() && b.surface_y.is_finite());
+            assert!(t.sample_height(b.center_world.x, b.center_world.z) < b.surface_y + 0.001);
         }
     }
 
@@ -909,5 +928,304 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(3));
         }
+    }
+
+    #[test]
+    fn mountains_no_stalagmite_slope_and_no_border_cliff() {
+        use std::f32::consts::PI;
+        let t = terrain();
+        // 2,000 deterministic samples across the mountains region.
+        let mut slopes = Vec::with_capacity(2000);
+        for i in 0..2000usize {
+            let fx = ((i * 7919 + 31) % 2003) as f64 / 2003.0;
+            let fz = ((i * 6271 + 97) % 2011) as f64 / 2011.0;
+            let x = -2560.0 + fx * 2000.0;
+            let z = -2560.0 + fz * 2000.0;
+            let e = 10.0f64;
+            let dx = (t.sample_height(x + e, z) - t.sample_height(x - e, z)) as f64 / (2.0 * e);
+            let dz = (t.sample_height(x, z + e) - t.sample_height(x, z - e)) as f64 / (2.0 * e);
+            let angle = (dx * dx + dz * dz).sqrt().atan() * 180.0 / PI as f64;
+            slopes.push(angle as f32);
+        }
+        slopes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p95 = slopes[(slopes.len() as f64 * 0.95) as usize];
+        // Max single-cell step on a 20 m macro grid over the mountains region.
+        let mut max_step = 0.0f32;
+        let mut max_at = (0.0f64, 0.0f64, 0.0f32, 0.0f32);
+        let mut prev_row: Vec<f32> = Vec::new();
+        let mut z = -2560.0f64;
+        while z <= -300.0 {
+            let mut prev = f32::NAN;
+            let mut row = Vec::new();
+            let mut x = -2560.0f64;
+            let mut idx = 0usize;
+            while x <= -300.0 {
+                let h = t.sample_height(x, z);
+                if prev.is_finite() && (h - prev).abs() > max_step {
+                    max_step = (h - prev).abs();
+                    max_at = (x, z, prev, h);
+                }
+                if let Some(&up) = prev_row.get(idx) {
+                    if (h - up).abs() > max_step {
+                        max_step = (h - up).abs();
+                        max_at = (x, z, up, h);
+                    }
+                }
+                row.push(h);
+                prev = h;
+                idx += 1;
+                x += 20.0;
+            }
+            prev_row = row;
+            z += 20.0;
+        }
+        // The erosion delta is faded to zero at the map border (no vertical wall).
+        for z in [-2500.0, -1500.0, -500.0, 0.0, 1000.0, 2500.0] {
+            assert_eq!(t.erosion_delta_at(-2560.0, z), 0.0);
+            assert_eq!(t.erosion_delta_at(2560.0, z), 0.0);
+        }
+        println!("mountains slope p95: {p95:.2} deg, max 20 m cell step: {max_step:.2} m at ({}, {}) {} -> {}", max_at.0, max_at.1, max_at.2, max_at.3);
+        assert!(p95 < 52.0, "mountain slope p95 {p95:.2} deg >= 52 deg");
+        assert!(max_step < 28.0, "mountain max 20 m single-cell step {max_step:.2} m >= 28 m");
+    }
+
+    #[test]
+    fn desert_dunes_are_smooth_not_sawtooth() {
+        use std::f32::consts::PI;
+        let t = terrain();
+        let mut slopes = Vec::with_capacity(1000);
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while count < 1000 && i < 20_000 {
+            i += 1;
+            let fx = ((i * 7919 + 113) % 2017) as f64 / 2017.0;
+            let fz = ((i * 6271 + 211) % 2029) as f64 / 2029.0;
+            let x = 1000.0 + fx * 1300.0;
+            let z = -1300.0 + fz * 2600.0;
+            let ox = x - OASIS_CENTER.0;
+            let oz = z - OASIS_CENTER.1;
+            if (ox * ox + oz * oz).sqrt() < 300.0 {
+                continue;
+            }
+            let e = 1.0f64;
+            let dx = (t.sample_height(x + e, z) - t.sample_height(x - e, z)) as f64 / (2.0 * e);
+            let dz = (t.sample_height(x, z + e) - t.sample_height(x, z - e)) as f64 / (2.0 * e);
+            slopes.push(((dx * dx + dz * dz).sqrt().atan() * 180.0 / PI as f64) as f32);
+            count += 1;
+        }
+        slopes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p95 = slopes[(slopes.len() as f64 * 0.95) as usize];
+        println!("desert slope p95: {p95:.2} deg over {} samples", slopes.len());
+        assert!(p95 < 26.0, "desert dune slope p95 {p95:.2} deg >= 26 deg");
+    }
+
+    #[test]
+    fn lake_shoreline_is_organic_coves_not_circle() {
+        let t = terrain();
+        let (cx, cz) = LAKE_CENTER;
+        let mut min_r = f64::INFINITY;
+        let mut max_r = 0.0f64;
+        for i in 0..16 {
+            let ang = i as f64 / 16.0 * std::f64::consts::TAU;
+            let (sx, sz) = (ang.cos(), ang.sin());
+            let mut lo = LAKE_RADIUS * 0.35;
+            let mut hi = LAKE_RADIUS * 1.65;
+            // Shoreline where terrain rises through the lake surface.
+            for _ in 0..32 {
+                let mid = 0.5 * (lo + hi);
+                let h = t.sample_height(cx + sx * mid, cz + sz * mid);
+                if h < LAKE_SURFACE_Y {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            min_r = min_r.min(lo);
+            max_r = max_r.max(lo);
+        }
+        let ratio = max_r / min_r;
+        println!("lake shoreline radius min {min_r:.1} m max {max_r:.1} m ratio {ratio:.3}");
+        assert!(ratio > 1.15, "lake shoreline is too circular: ratio {ratio:.3}");
+        // Water body extents stay tight around the warped basin.
+        let all = t.water_bodies();
+        let lake = all[1];
+        assert!(lake.half_extent[0] > LAKE_RADIUS as f32 * 0.9);
+        assert!(lake.half_extent[0] < LAKE_RADIUS as f32 * 1.45);
+    }
+
+    #[test]
+    fn mountain_peaks_show_snow_caps() {
+        let t = terrain();
+        let mut above = 0usize;
+        let mut snowy = 0usize;
+        let mut z = -2500.0f64;
+        while z <= -600.0 {
+            let mut x = -2500.0f64;
+            while x <= -600.0 {
+                let h = t.sample_height(x, z);
+                if h > 160.0 {
+                    let b = t.sample_biome(x, z);
+                    if b.dominant == BiomeKind::Mountains {
+                        above += 1;
+                        if b.snow > 0.4 {
+                            snowy += 1;
+                        }
+                    }
+                }
+                x += 50.0;
+            }
+            z += 50.0;
+        }
+        let frac = if above > 0 { snowy as f64 / above as f64 } else { 0.0 };
+        println!("mountain snow visibility: {snowy}/{above} samples above 160 m have snow > 0.4 ({:.1}%)", frac * 100.0);
+        assert!(above > 20, "too few mountain samples above 160 m: {above}");
+        assert!(frac >= 0.15, "snowy fraction {frac:.3} < 0.15");
+    }
+
+    #[test]
+    fn second_world_volcanic_island_blueprint_is_crack_free() {
+        use nocturne_core::SurfaceKind;
+        let mountain = BiomeProfile {
+            kind: BiomeKind::Mountains,
+            base_height: 40.0,
+            massif_amp: 120.0,
+            massif_scale: 420.0,
+            ridge_amp: 70.0,
+            ridge_scale: 260.0,
+            detail_amp: 2.0,
+            dune_amp: 0.0,
+            snowline_y: Some(130.0),
+            tint: [0.15, 0.12, 0.11],
+            surface: SurfaceKind::Rock,
+            erosion_weight: 0.8,
+        };
+        let coast = BiomeProfile {
+            kind: BiomeKind::Coast,
+            base_height: -12.0,
+            massif_amp: 7.0,
+            massif_scale: 190.0,
+            ridge_amp: 0.0,
+            ridge_scale: 180.0,
+            detail_amp: 0.6,
+            dune_amp: 0.0,
+            snowline_y: None,
+            tint: [0.30, 0.28, 0.22],
+            surface: SurfaceKind::Sand,
+            erosion_weight: 0.0,
+        };
+        let bp = TerrainBlueprint {
+            config: TerrainConfig {
+                seed: 0xC0FF_EE12,
+                tile_size: 128.0,
+                map_half_extent: 512.0,
+                sea_level: 0.0,
+                enable_erosion: true,
+            },
+            regions: vec![
+                BiomeRegion {
+                    name: "volcano".into(),
+                    profile: mountain,
+                    shape: RegionShape::Circle { center: [0.0, 0.0], radius: 260.0, blend: 220.0 },
+                    priority: 10,
+                    weight: 1.0,
+                },
+                BiomeRegion {
+                    name: "coastal_ring".into(),
+                    profile: coast,
+                    shape: RegionShape::GlobalBase,
+                    priority: 0,
+                    weight: 1.0,
+                },
+            ],
+            flat_pads: vec![FlatPadSpec {
+                name: "helipad".into(),
+                center: [180.0, -120.0],
+                half_extent: [25.0, 25.0],
+                blend_m: 35.0,
+                height_y: 30.0,
+                tint: [0.25, 0.25, 0.24],
+                surface: SurfaceKind::Concrete,
+            }],
+            lakes: Vec::new(),
+            rivers: Vec::new(),
+            roads: vec![RoadSpec {
+                name: "island_road".into(),
+                control_points: vec![
+                    [-200.0, 20.0],
+                    [-100.0, 150.0],
+                    [60.0, 170.0],
+                    [190.0, 40.0],
+                    [110.0, -120.0],
+                    [-80.0, -140.0],
+                ],
+                half_width: 4.0,
+                paved: true,
+                closed_loop: false,
+            }],
+        };
+        let start = Instant::now();
+        let t = WorldTerrain::from_blueprint(bp);
+        println!("second world built in {:.2} ms", start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(t.config().map_half_extent, 512.0);
+        // Helipad pad is flattened to its requested height and uses its surface.
+        for (dx, dz) in [(0.0, 0.0), (20.0, 0.0), (0.0, 20.0), (-15.0, 10.0)] {
+            let h = t.sample_height(180.0 + dx, -120.0 + dz);
+            assert!((h - 30.0).abs() <= 0.05, "helipad height {h} at offset ({dx},{dz})");
+        }
+        let bs = t.sample_biome(180.0, -120.0);
+        assert_eq!(bs.surface, SurfaceKind::Concrete);
+        // Mountain centre rises above the coastal ring and the ocean
+        let peak = t.sample_height(0.0, 0.0);
+        let sea = t.sample_height(480.0, 480.0);
+        println!("second world centre {peak:.1} m, edge {sea:.1} m");
+        assert!(peak > 60.0, "volcano centre {peak}");
+        assert!(sea < 0.0, "coastal ring edge {sea}");
+        // All 8 x 8 tiles at every LOD are valid, finite and skinned.
+        let mut tile_count = 0usize;
+        for tz in -4..4 {
+            for tx in -4..4 {
+                let coord = TileCoord::new(tx, tz);
+                for lod in 0..=MAX_LOD {
+                    let tile = build_tile_mesh(&t, coord, lod);
+                    let m = &tile.mesh;
+                    assert!(m.is_consistent(), "island mesh invalid at ({tx},{tz}) LOD {lod}");
+                    let cells = cells_for_lod(lod);
+                    assert_eq!(m.vertex_count(), (cells + 1) * (cells + 1) + 4 * cells);
+                    assert_eq!(m.triangle_count(), 2 * cells * cells + 8 * cells);
+                    assert!(m.positions.iter().all(|p| p.iter().all(|v| v.is_finite())));
+                    assert!(tile.local_aabb.is_valid());
+                    tile_count += 1;
+                }
+            }
+        }
+        // Exact bit-identical seams between every neighbouring pair of tiles.
+        for tz in -4..4 {
+            for tx in -4..4 {
+                let a = t.sample_heightfield_tile(TileCoord::new(tx, tz), 5);
+                let east = t.sample_heightfield_tile(TileCoord::new(tx + 1, tz), 5);
+                let south = t.sample_heightfield_tile(TileCoord::new(tx, tz + 1), 5);
+                for i in 0..5 {
+                    assert_eq!(a.heights[i * 5 + 4].to_bits(), east.heights[i * 5].to_bits());
+                    assert_eq!(a.heights[4 * 5 + i].to_bits(), south.heights[i].to_bits());
+                }
+            }
+        }
+        println!("second world validated {tile_count} LOD 0-4 tiles with exact seams");
+    }
+
+    #[test]
+    fn river_water_patches_follow_the_channel() {
+        let t = terrain();
+        let patches = t.river_water_bodies();
+        println!("river water patches: {}", patches.len());
+        assert!(patches.len() > 10);
+        assert!(patches.iter().any(|p| p.surface_y > 100.0));
+        assert!(patches.iter().any(|p| p.surface_y < 3.0));
+        for p in &patches {
+            assert!(t.sample_height(p.center_world.x, p.center_world.z) < p.surface_y + 0.001);
+        }
+        // River water bodies are included in `water_bodies()` after sea/lake/oasis.
+        let all = t.water_bodies();
+        assert_eq!(all.len(), 3 + patches.len());
     }
 }

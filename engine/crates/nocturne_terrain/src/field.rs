@@ -1,29 +1,26 @@
-//! Deterministic 5 x 5 km multi-biome terrain evaluator (`WorldTerrain`).
+//! Deterministic multi-biome terrain evaluator (`WorldTerrain`) driven by [`TerrainBlueprint`].
 //!
-//! Heights are a smooth blend of per-biome fields driven by the layout weights, then eroded with a
-//! deterministic seeded macro hydraulic pass, micro-detailed, and carved by the lake, river,
-//! proving-ground pad and roads. Every evaluation is a pure function of `(seed, x, z)` and is
+//! Heights blend per-biome profiles driven by region weights, are eroded with a deterministic seeded
+//! macro hydraulic pass evaluated in grid-cell units, micro-detailed, then shaped by flat pads, organic
+//! warped lakes, rivers and roads. Every evaluation is a pure function of `(seed, x, z)` and is
 //! identical bit-for-bit for identical f64 inputs, which is what makes tile seams exact.
 
 use glam::Vec3;
-use nocturne_core::{Heightfield, Rng};
+use nocturne_core::{Heightfield, Rng, SurfaceKind};
 use nocturne_procgen::noise::{fbm2, noise2, ridged2, warp2, WarpMode};
 
 use crate::biomes::{
-    compound_distance, lake_distance, layout_weights, map_surface, oasis_distance, rect_distance, snow_cover,
-    BiomeKind, BiomeSample, RiverCourse, RiverSample, TerrainWaterBody, COMPOUND_RADIUS, LAKE_CENTER, LAKE_RADIUS,
-    LAKE_SURFACE_Y, MAP_HALF_EXTENT, OASIS_BANK_RADIUS, OASIS_CENTER, OASIS_POND_RADIUS, OASIS_SURFACE_Y,
-    PROVING_GROUND_HEIGHT, TILE_SIZE,
+    rect_distance, smoothstep, smoothstep64, snow_cover, BiomeKind, BiomeSample, RiverCourse, RiverSample,
+    TerrainWaterBody, TILE_SIZE,
+};
+use crate::blueprint::{
+    warped_lake_distance, BiomeProfile, FlatPadSpec, LakeSpec, RegionShape, TerrainBlueprint,
 };
 use crate::coords::{TileCoord, WorldPos};
-use crate::roads::{RoadHit, RoadNetwork, RoadProximity};
+use crate::roads::{RoadControlPoint, RoadHit, RoadNetwork, RoadProximity, RoadSpline};
 
-/// Coarse erosion grid resolution (257 x 257 covers the 5 x 5 km map at 20 m spacing).
+/// Coarse erosion grid resolution (257 x 257 covers the map at a uniform cell spacing).
 const EROSION_GRID_N: usize = 257;
-/// Erosion grid half extent in metres (matches the map half extent).
-const EROSION_HALF_EXTENT: f64 = 2560.0;
-/// Erosion grid cell spacing in metres.
-const EROSION_CELL: f64 = 20.0;
 /// Seeded droplet count for the macro erosion pass.
 const EROSION_DROPLETS: usize = 35_000;
 /// Maximum simulation steps per droplet.
@@ -42,6 +39,11 @@ const EROSION_DEPOSIT: f32 = 0.3;
 const EROSION_ERODE: f32 = 0.3;
 /// Water lost per step (evaporate = 0.99 multiplier).
 const EROSION_EVAPORATE: f32 = 0.01;
+/// Converts the raw droplet delta into realistic macro relief (keeps gully shapes without 10+ m holes).
+const EROSION_OUTPUT_SCALE: f32 = 0.27;
+/// Soft erosion delta limits in metres (raise/lower).
+const EROSION_DELTA_LOW: f32 = -14.0;
+const EROSION_DELTA_HIGH: f32 = 8.0;
 
 /// Terrain generation settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,7 +61,7 @@ impl Default for TerrainConfig {
         Self {
             seed: 0x4E4F_4354_5552_4E45,
             tile_size: TILE_SIZE,
-            map_half_extent: MAP_HALF_EXTENT,
+            map_half_extent: crate::biomes::MAP_HALF_EXTENT,
             sea_level: 0.0,
             enable_erosion: true,
         }
@@ -70,8 +72,6 @@ impl Default for TerrainConfig {
 struct LayoutAt {
     weights: [f32; 8],
     river: RiverSample,
-    lake_d: f64,
-    oasis_d: f64,
     road: RoadProximity,
 }
 
@@ -80,27 +80,146 @@ struct LayoutAt {
 pub struct WorldTerrain {
     config: TerrainConfig,
     seed: u32,
+    blueprint: TerrainBlueprint,
+    profiles: [BiomeProfile; BiomeKind::COUNT],
+    fallback_profile: BiomeProfile,
+    rivers: Vec<RiverCourse>,
     roads: RoadNetwork,
-    river: RiverCourse,
     /// Baked macro erosion delta grid (`EROSION_GRID_N` x `EROSION_GRID_N`), empty when disabled.
     erosion: Vec<f32>,
+    erosion_cell: f64,
+}
+
+#[inline]
+fn default_profile(kind: BiomeKind) -> BiomeProfile {
+    BiomeProfile {
+        kind,
+        base_height: 0.0,
+        massif_amp: 0.0,
+        massif_scale: 600.0,
+        ridge_amp: 0.0,
+        ridge_scale: 300.0,
+        detail_amp: 0.0,
+        dune_amp: 0.0,
+        snowline_y: None,
+        tint: kind.tint(),
+        surface: kind.default_surface(),
+        erosion_weight: 0.0,
+    }
+}
+
+#[inline]
+fn kind_salt(kind: BiomeKind, channel: u32) -> u32 {
+    (kind.index() as u32 + 1).wrapping_mul(0x9E37_79B9) ^ channel.wrapping_mul(0x85EB_CA6B)
+}
+
+#[inline]
+fn lake_warp_seed(seed: u32, index: usize) -> u32 {
+    seed ^ 0x4C41_4B45u32.wrapping_mul(index as u32 + 1)
+}
+
+/// Soft limiter that is linear in `(lo + soft, hi - soft)` and saturates smoothly toward `lo`/`hi`.
+#[inline]
+fn soft_clamp(v: f32, lo: f32, hi: f32, soft: f32) -> f32 {
+    let s = soft.max(1e-3);
+    let lo_in = lo + s;
+    let hi_in = hi - s;
+    if v < lo_in {
+        lo + s * ((v - lo_in) / s).exp()
+    } else if v > hi_in {
+        hi - s * ((hi_in - v) / s).exp()
+    } else {
+        v
+    }
 }
 
 impl WorldTerrain {
+    /// Build the 5 x 5 km test ground from the data preset, overridden with `config`.
     pub fn new(config: TerrainConfig) -> Self {
+        Self::from_blueprint(TerrainBlueprint::test_ground(config.seed).with_config(config))
+    }
+
+    /// Build any world purely from a [`TerrainBlueprint`].
+    pub fn from_blueprint(blueprint: TerrainBlueprint) -> Self {
+        let config = blueprint.config;
         let seed = (config.seed as u32) ^ ((config.seed >> 32) as u32).rotate_left(13) ^ 0x9E37_79B9;
+        let mut profiles: [BiomeProfile; BiomeKind::COUNT] =
+            std::array::from_fn(|i| default_profile(BiomeKind::ALL[i]));
+        let mut priorities = [i32::MIN; BiomeKind::COUNT];
+        for region in &blueprint.regions {
+            let idx = region.profile.kind.index();
+            if region.priority > priorities[idx] {
+                priorities[idx] = region.priority;
+                profiles[idx] = region.profile.clone();
+            }
+        }
+        let fallback_profile = blueprint
+            .regions
+            .iter()
+            .find(|r| matches!(r.shape, RegionShape::GlobalBase))
+            .map(|r| r.profile.clone())
+            .or_else(|| {
+                blueprint
+                    .regions
+                    .iter()
+                    .find(|r| r.profile.kind.index() != BiomeKind::RiverBed.index() && r.profile.kind.index() != BiomeKind::ProvingGround.index())
+                    .map(|r| r.profile.clone())
+            })
+            .unwrap_or_else(|| profiles[BiomeKind::Forest.index()].clone());
+
+        let map_half = config.map_half_extent.max(1.0);
+        let rivers: Vec<RiverCourse> = blueprint
+            .rivers
+            .iter()
+            .map(|spec| RiverCourse::from_spec(spec, map_half))
+            .collect();
+        let erosion_cell = (map_half * 2.0) / (EROSION_GRID_N - 1) as f64;
         let mut terrain = Self {
             config,
             seed,
-            roads: RoadNetwork::test_ground(),
-            river: RiverCourse::test_ground(),
+            blueprint,
+            profiles,
+            fallback_profile,
+            rivers,
+            roads: RoadNetwork::empty(),
             erosion: Vec::new(),
+            erosion_cell,
         };
-        if config.enable_erosion {
-            let grid = terrain.build_erosion_grid();
-            terrain.erosion = grid;
+        if terrain.config.enable_erosion {
+            terrain.erosion = terrain.build_erosion_grid();
         }
+        let road_specs = terrain.blueprint.roads.clone();
+        terrain.roads = terrain.build_road_network(&road_specs);
         terrain
+    }
+
+    fn build_road_network(&self, specs: &[crate::blueprint::RoadSpec]) -> RoadNetwork {
+        if specs.is_empty() {
+            return RoadNetwork::empty();
+        }
+        let mut splines = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let mut control = Vec::with_capacity(spec.control_points.len());
+            for p in &spec.control_points {
+                if !p.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                let y = self.sample_height(p[0], p[1]);
+                control.push(RoadControlPoint::new(p[0], p[1], y));
+            }
+            if control.is_empty() {
+                continue;
+            }
+            let half_width = spec.half_width.max(0.1);
+            let blend_width = if spec.paved { half_width * 6.0 } else { half_width * 5.5 };
+            let spline = if spec.closed_loop {
+                RoadSpline::new_closed(&control, half_width, blend_width, spec.paved)
+            } else {
+                RoadSpline::new(&control, half_width, blend_width, spec.paved)
+            };
+            splines.push(spline);
+        }
+        RoadNetwork::from_spline_list(splines)
     }
 
     pub fn config(&self) -> &TerrainConfig {
@@ -111,9 +230,9 @@ impl WorldTerrain {
         &self.roads
     }
 
-    /// River centre-line samples `(x, z, water_y)`.
+    /// River centre-line samples `(x, z, water_y)` of the first river.
     pub fn river_points(&self) -> &[(f64, f64, f32)] {
-        self.river.points()
+        self.rivers.first().map(|r| r.points()).unwrap_or(&[])
     }
 
     /// Whether the macro erosion pass was baked into this terrain.
@@ -121,7 +240,7 @@ impl WorldTerrain {
         self.config.enable_erosion
     }
 
-    /// Baked macro erosion delta grid in metres (row-major `257 x 257`, 20 m spacing).
+    /// Baked macro erosion delta grid in metres (row-major `257 x 257`, uniform cell spacing).
     /// Empty when erosion is disabled.
     pub fn erosion_grid(&self) -> &[f32] {
         &self.erosion
@@ -132,38 +251,102 @@ impl WorldTerrain {
         self.sample_erosion_delta(x, z)
     }
 
-    /// Water volumes the terrain is carved around: south sea/coast, mountain lake and oasis pond.
-    pub fn water_bodies(&self) -> Vec<TerrainWaterBody> {
-        let sea = self.config.sea_level;
-        vec![
-            TerrainWaterBody {
-                center_world: WorldPos::new(0.0, sea as f64, 2290.0),
-                half_extent: [MAP_HALF_EXTENT as f32, 320.0],
-                surface_y: sea,
-                depth: 18.0,
-            },
-            TerrainWaterBody {
-                center_world: WorldPos::new(LAKE_CENTER.0, LAKE_SURFACE_Y as f64, LAKE_CENTER.1),
-                half_extent: [LAKE_RADIUS as f32, LAKE_RADIUS as f32],
-                surface_y: LAKE_SURFACE_Y,
-                depth: 3.72,
-            },
-            TerrainWaterBody {
-                center_world: WorldPos::new(OASIS_CENTER.0, OASIS_SURFACE_Y as f64, OASIS_CENTER.1),
-                half_extent: [OASIS_POND_RADIUS as f32, OASIS_POND_RADIUS as f32],
-                surface_y: OASIS_SURFACE_Y,
-                depth: 2.4,
-            },
-        ]
+    pub(crate) fn biome_tint(&self, kind: BiomeKind) -> [f32; 3] {
+        self.profiles[kind.index()].tint
+    }
+
+    /// Blend flat-pad surface tints over a base ground colour (used by the tile mesher).
+    pub(crate) fn blend_pad_tint(&self, x: f64, z: f64, rgb: &mut [f32; 3]) {
+        for pad in &self.blueprint.flat_pads {
+            let w = pad_weight(pad, x, z);
+            if w > 0.0 {
+                for c in 0..3 {
+                    rgb[c] += (pad.tint[c] - rgb[c]) * w;
+                }
+            }
+        }
+    }
+
+    fn lake_distance_at(&self, index: usize, x: f64, z: f64) -> f64 {
+        let lake = &self.blueprint.lakes[index];
+        warped_lake_distance(lake, lake_warp_seed(self.seed, index), x, z)
+    }
+
+    fn nearest_river(&self, x: f64, z: f64) -> RiverSample {
+        let mut best = RiverSample {
+            dist: f64::INFINITY,
+            water_y: 0.0,
+            half_width: 0.0,
+            channel_depth: 0.0,
+        };
+        for course in &self.rivers {
+            let s = course.query(x, z);
+            if s.dist < best.dist {
+                best = s;
+            }
+        }
+        best
+    }
+
+    fn compute_weights(&self, x: f64, z: f64, river: &RiverSample) -> [f32; 8] {
+        let mut raw = [0.0f32; 8];
+        let mut fallback_weight = 0.0f64;
+        for region in &self.blueprint.regions {
+            if matches!(region.shape, RegionShape::GlobalBase) {
+                fallback_weight += region.weight.max(0.0) as f64;
+                continue;
+            }
+            let w = region.shape.weight(x, z) * region.weight.max(0.0) as f64;
+            if w > 0.0 {
+                raw[region.profile.kind.index()] += w as f32;
+            }
+        }
+        for (i, lake) in self.blueprint.lakes.iter().enumerate() {
+            let d = self.lake_distance_at(i, x, z);
+            let mask = 1.0 - smoothstep64(lake.radius, lake.radius + lake.bank_width.max(80.0), d);
+            if mask > 0.0 {
+                raw[BiomeKind::RiverBed.index()] += 1.6 * mask as f32;
+            }
+        }
+        if river.dist.is_finite() && river.half_width > 0.0 {
+            let river_mask = 1.0
+                - smoothstep64(
+                    river.half_width + 3.0,
+                    river.half_width + 3.0 + 81.0,
+                    river.dist,
+                );
+            if river_mask > 0.0 {
+                raw[BiomeKind::RiverBed.index()] += 1.6 * river_mask as f32;
+            }
+        }
+        let sum_raw: f32 = raw.iter().sum();
+        if sum_raw < 1.0 {
+            // Wide falloff keeps the backdrop biome transition smooth instead of forming a cliff.
+            let fade = 1.0 - smoothstep(0.0, 1.0, sum_raw);
+            if fallback_weight > 0.0 {
+                let fill = fade / fallback_weight.max(1e-6) as f32;
+                for region in &self.blueprint.regions {
+                    if matches!(region.shape, RegionShape::GlobalBase) {
+                        raw[region.profile.kind.index()] += region.weight.max(0.0) * fill;
+                    }
+                }
+            } else {
+                raw[self.fallback_profile.kind.index()] += fade;
+            }
+        }
+        let total: f32 = raw.iter().sum::<f32>().max(1e-6);
+        let mut weights = [0.0f32; 8];
+        for (w, r) in weights.iter_mut().zip(raw.iter()) {
+            *w = (*r / total).max(0.0);
+        }
+        weights
     }
 
     fn layout(&self, x: f64, z: f64) -> LayoutAt {
-        let river = self.river.query(x, z);
-        let lake_d = lake_distance(x, z);
-        let oasis_d = oasis_distance(x, z);
-        let weights = layout_weights(x, z, river.dist, lake_d, oasis_d);
+        let river = self.nearest_river(x, z);
+        let weights = self.compute_weights(x, z, &river);
         let road = self.roads.sample_distance(x, z);
-        LayoutAt { weights, river, lake_d, oasis_d, road }
+        LayoutAt { weights, river, road }
     }
 
     /// Terrain height in metres. Finite, deterministic and continuous everywhere.
@@ -239,164 +422,134 @@ impl WorldTerrain {
             if w <= 1e-6 {
                 continue;
             }
-            sum_macro += w * self.biome_macro_height(x, z, i);
-            sum_micro += w * self.biome_micro_height(x, z, i);
+            let p = &self.profiles[i];
+            sum_macro += w * self.profile_macro_height(p, x, z);
+            sum_micro += w * self.profile_micro_height(p, x, z);
             sum_w += w;
         }
         let (mut h_macro, h_micro) = if sum_w > 1e-6 {
             (sum_macro / sum_w, sum_micro / sum_w)
         } else {
-            (self.forest_macro_height(x, z), self.forest_micro_height(x, z))
+            (
+                self.profile_macro_height(&self.fallback_profile, x, z),
+                self.profile_micro_height(&self.fallback_profile, x, z),
+            )
         };
 
-        // Erosion is baked into the macro terrain before micro-detail and surface carving.
+        // Erosion is baked into the macro terrain before micro-detail and surface shaping.
         h_macro += self.sample_erosion_delta(x, z);
         let mut h = h_macro + h_micro;
 
-        // Flat compound apron for the Kestrel Range compound (kept outside erosion).
-        let cd = compound_distance(x, z);
-        if cd < (COMPOUND_RADIUS + 90.0) {
-            let mask = (1.0 - smoothstep64(COMPOUND_RADIUS, COMPOUND_RADIUS + 90.0, cd)) as f32;
-            h = 20.0 + (h - 20.0) * (1.0 - mask);
-        }
-
-        // Oasis depression: bowl with a flat pond surface and smooth banks.
-        let od = oasis_distance(x, z);
-        if od < OASIS_BANK_RADIUS {
-            if od < OASIS_POND_RADIUS {
-                let t = (od / OASIS_POND_RADIUS) as f32;
-                h = OASIS_SURFACE_Y - 2.4 * (1.0 - t * t);
-            } else {
-                let t = ((od - OASIS_POND_RADIUS) / (OASIS_BANK_RADIUS - OASIS_POND_RADIUS)) as f32;
-                let bank = t * t * (3.0 - 2.0 * t);
-                h = OASIS_SURFACE_Y + (h - OASIS_SURFACE_Y) * bank;
+        for pad in &self.blueprint.flat_pads {
+            let m = pad_weight(pad, x, z);
+            if m > 0.0 {
+                h = pad.height_y + (h - pad.height_y) * (1.0 - m);
             }
         }
 
-        // Flatten the exact 1000 x 500 m proving-ground apron, blending smoothly outside its border.
-        let pg_d = rect_distance(x, z, 0.0, 850.0, 500.0, 250.0);
-        if pg_d < 160.0 {
-            let mask = (1.0 - smoothstep64(0.0, 160.0, pg_d)) as f32;
-            h = PROVING_GROUND_HEIGHT + (h - PROVING_GROUND_HEIGHT) * (1.0 - mask);
+        for (i, lake) in self.blueprint.lakes.iter().enumerate() {
+            let d = self.lake_distance_at(i, x, z);
+            h = carve_lake(h, lake, d);
         }
 
-        h = carve_lake(h, layout.lake_d);
         h = carve_river(h, &layout.river);
         h = carve_roads(h, &layout.road);
         h
     }
 
-    fn biome_macro_height(&self, x: f64, z: f64, biome_index: usize) -> f32 {
-        let kind = BiomeKind::ALL[biome_index];
-        match kind {
-            BiomeKind::Mountains => self.mountain_macro_height(x, z),
-            BiomeKind::Forest => self.forest_macro_height(x, z),
-            BiomeKind::Desert | BiomeKind::Oasis => self.desert_macro_height(x, z),
-            BiomeKind::Grassland => self.grassland_macro_height(x, z),
-            BiomeKind::Coast => self.coast_macro_height(x, z),
-            BiomeKind::RiverBed | BiomeKind::ProvingGround => PROVING_GROUND_HEIGHT,
-        }
-    }
-
-    fn biome_micro_height(&self, x: f64, z: f64, biome_index: usize) -> f32 {
-        let kind = BiomeKind::ALL[biome_index];
-        match kind {
-            BiomeKind::Mountains => self.mountain_micro_height(x, z),
-            BiomeKind::Forest => self.forest_micro_height(x, z),
-            BiomeKind::Grassland => self.grassland_micro_height(x, z),
-            BiomeKind::Desert | BiomeKind::Oasis | BiomeKind::Coast => 0.0,
-            BiomeKind::RiverBed | BiomeKind::ProvingGround => 0.0,
-        }
-    }
-
-    fn mountain_macro_height(&self, x: f64, z: f64) -> f32 {
+    fn profile_macro_height(&self, profile: &BiomeProfile, x: f64, z: f64) -> f32 {
         let xf = x as f32;
         let zf = z as f32;
         let s = self.seed;
-        let d = ((-x - 300.0).max(0.0)).min((-z - 300.0).max(0.0)) as f32;
-        let ridge = ridged2(xf / 380.0, zf / 380.0, s ^ 0x11, 5, 2.0, 0.52);
-        let detail = fbm2(xf / 95.0, zf / 95.0, s ^ 0x12, 4, 2.0, 0.5);
-        let h0 = 16.0 + 0.075 * d + 112.0 * ridge.powf(1.4) + 22.0 * detail;
-        // Cliff strata: terrace the mid-elevation profile while keeping stair transitions smooth.
-        let band = h0 / 42.0;
-        let b = band.floor();
-        let f = band - b;
-        let terr = (b + smoothstep(0.55, 0.85, f)) * 42.0;
-        h0 * 0.55 + terr * 0.45
-    }
+        let kind = profile.kind;
+        let mut h = profile.base_height;
 
-    fn mountain_micro_height(&self, x: f64, z: f64) -> f32 {
-        let xf = x as f32;
-        let zf = z as f32;
-        let s = self.seed;
-        4.0 * fbm2(xf / 28.0, zf / 28.0, s ^ 0x13, 2, 2.0, 0.5)
-    }
-
-    fn forest_macro_height(&self, x: f64, z: f64) -> f32 {
-        let xf = x as f32;
-        let zf = z as f32;
-        let s = self.seed;
-        let broad = fbm2(xf / 700.0, zf / 700.0, s ^ 0x21, 4, 2.0, 0.5);
-        let ridge = ridged2(xf / 420.0, zf / 420.0, s ^ 0x22, 3, 2.0, 0.5);
-        52.0 + 17.0 * broad + 15.0 * (ridge - 0.5)
-    }
-
-    fn forest_micro_height(&self, x: f64, z: f64) -> f32 {
-        let xf = x as f32;
-        let zf = z as f32;
-        let s = self.seed;
-        6.0 * fbm2(xf / 160.0, zf / 160.0, s ^ 0x23, 3, 2.0, 0.5)
-    }
-
-    fn grassland_macro_height(&self, x: f64, z: f64) -> f32 {
-        let xf = x as f32;
-        let zf = z as f32;
-        let s = self.seed;
-        let broad = fbm2(xf / 600.0, zf / 600.0, s ^ 0x31, 3, 2.0, 0.5);
-        let roll = ridged2(xf / 300.0, zf / 300.0, s ^ 0x33, 2, 2.0, 0.5);
-        26.0 + 8.5 * broad + 4.0 * (roll - 0.5)
-    }
-
-    fn grassland_micro_height(&self, x: f64, z: f64) -> f32 {
-        let xf = x as f32;
-        let zf = z as f32;
-        let s = self.seed;
-        4.0 * fbm2(xf / 190.0, zf / 190.0, s ^ 0x32, 2, 2.0, 0.5)
-    }
-
-    fn desert_macro_height(&self, x: f64, z: f64) -> f32 {
-        let xf = x as f32;
-        let zf = z as f32;
-        let s = self.seed;
-        let (wx, wz) = warp2(xf, zf, s ^ 0x41, 24.0, 1.0 / 190.0, 2, 0.5, 2.0, WarpMode::Progressive);
-        let (wind_x, wind_z) = (0.94f32, 0.34f32);
-        let along = wx * wind_x + wz * wind_z;
-        let across = -wx * wind_z + wz * wind_x;
-        let long = fbm2(along / 150.0, across / 95.0, s ^ 0x42, 3, 2.0, 0.5);
-        let crest = ridged2(along / 85.0, across / 38.0, s ^ 0x43, 3, 2.0, 0.5);
-        let ripple = 0.35 * noise2(along / 9.0, across / 9.0, s ^ 0x44);
-        29.0 + 9.0 * long + 12.0 * (crest - 0.35) + ripple
-    }
-
-    fn coast_macro_height(&self, x: f64, z: f64) -> f32 {
-        let xf = x as f32;
-        let zf = z as f32;
-        let sea = self.config.sea_level;
-        let base = if z <= 2050.0 {
-            sea + 22.0 * (1.0 - smoothstep(1750.0, 2050.0, zf))
+        if profile.dune_amp > 0.0 {
+            // Smooth sweeping transverse/barchan dunes along the prevailing wind.
+            let (wx, wz) = warp2(xf, zf, s ^ kind_salt(kind, 1), 28.0, 1.0 / 190.0, 2, 0.5, 2.0, WarpMode::Progressive);
+            let along = wx * 0.94 + wz * 0.34;
+            let across = -wx * 0.34 + wz * 0.94;
+            let phase = across / 55.0
+                + 1.7 * fbm2(along / 320.0, across / 320.0, s ^ kind_salt(kind, 2), 2, 2.0, 0.5);
+            let wave = (0.5 + 0.5 * phase.sin()).clamp(0.0, 1.0).powf(1.4);
+            let modul = 0.82 + 0.18 * fbm2(along / 320.0, across / 240.0, s ^ kind_salt(kind, 3), 2, 2.0, 0.5);
+            h += profile.dune_amp * modul * wave;
+            if profile.massif_amp != 0.0 && profile.massif_scale > 0.0 {
+                let m = fbm2(xf / profile.massif_scale, zf / profile.massif_scale, s ^ kind_salt(kind, 4), 3, 2.0, 0.48);
+                h += profile.massif_amp * (0.5 + 0.5 * m);
+            }
         } else {
-            let t = ((zf - 2050.0) / 510.0).clamp(0.0, 1.0);
-            sea - 18.0 * t * t * (3.0 - 2.0 * t)
-        };
-        let beach = 1.5 * fbm2(xf / 220.0, zf / 120.0, self.seed ^ 0x51, 2, 2.0, 0.5) * (1.0 - smoothstep(1950.0, 2060.0, zf));
-        base + beach
+            if profile.massif_amp != 0.0 && profile.massif_scale > 0.0 {
+                let m = fbm2(
+                    xf / profile.massif_scale,
+                    zf / profile.massif_scale,
+                    s ^ kind_salt(kind, 1),
+                    3,
+                    2.0,
+                    0.48,
+                );
+                h += profile.massif_amp * (0.5 + 0.5 * m);
+            }
+            if profile.ridge_amp != 0.0 && profile.ridge_scale > 0.0 {
+                let warp_amp = profile.ridge_scale * 0.176;
+                let warp_freq = 1.0 / (profile.ridge_scale * 0.956);
+                let (wx, wz) = warp2(
+                    xf,
+                    zf,
+                    s ^ kind_salt(kind, 2),
+                    warp_amp,
+                    warp_freq,
+                    2,
+                    0.5,
+                    2.0,
+                    WarpMode::Progressive,
+                );
+                let r = ridged2(
+                    wx / profile.ridge_scale,
+                    wz / profile.ridge_scale,
+                    s ^ kind_salt(kind, 3),
+                    4,
+                    2.0,
+                    0.46,
+                );
+                // Gentle shaped ridgeline: no powf spike amplification.
+                h += profile.ridge_amp * (0.7 * r + 0.3 * r * r);
+            }
+        }
+
+        if kind == BiomeKind::Mountains {
+            // Subtle strata terracing (15% blend) breaks up uniform slopes without harsh cliffs.
+            let band = h / 42.0;
+            let b = band.floor();
+            let f = band - b;
+            let terr = (b + smoothstep(0.0, 1.0, f)) * 42.0;
+            h = h * 0.85 + terr * 0.15;
+        }
+        h
+    }
+
+    fn profile_micro_height(&self, profile: &BiomeProfile, x: f64, z: f64) -> f32 {
+        let amp = profile.detail_amp;
+        if amp == 0.0 {
+            return 0.0;
+        }
+        let xf = x as f32;
+        let zf = z as f32;
+        let s = self.seed;
+        match profile.kind {
+            BiomeKind::Mountains => {
+                amp * fbm2(xf / 60.0, zf / 60.0, s ^ kind_salt(BiomeKind::Mountains, 7), 2, 2.0, 0.5)
+            }
+            BiomeKind::Desert | BiomeKind::Oasis => {
+                amp * noise2(xf / 14.0, zf / 14.0, s ^ kind_salt(profile.kind, 7))
+            }
+            _ => amp * fbm2(xf / 140.0, zf / 140.0, s ^ kind_salt(profile.kind, 7), 2, 2.0, 0.5),
+        }
     }
 
     fn raw_macro_and_mask(&self, x: f64, z: f64) -> (f32, f32) {
-        let river = self.river.query(x, z);
-        let lake_d = lake_distance(x, z);
-        let oasis_d = oasis_distance(x, z);
-        let weights = layout_weights(x, z, river.dist, lake_d, oasis_d);
+        let river = self.nearest_river(x, z);
+        let weights = self.compute_weights(x, z, &river);
         let mut sum_w = 0.0f32;
         let mut sum_h = 0.0f32;
         for i in 0..BiomeKind::COUNT {
@@ -407,33 +560,52 @@ impl WorldTerrain {
             if w <= 1e-6 {
                 continue;
             }
-            sum_h += w * self.biome_macro_height(x, z, i);
+            sum_h += w * self.profile_macro_height(&self.profiles[i], x, z);
             sum_w += w;
         }
-        let h = if sum_w > 1e-6 { sum_h / sum_w } else { self.forest_macro_height(x, z) };
-        let mask = erosion_mask(x, z, lake_d, oasis_d, &weights);
+        let h = if sum_w > 1e-6 {
+            sum_h / sum_w
+        } else {
+            self.profile_macro_height(&self.fallback_profile, x, z)
+        };
+        let mut mask = 0.0f32;
+        for i in 0..BiomeKind::COUNT {
+            mask += weights[i] * self.profiles[i].erosion_weight;
+        }
+        for pad in &self.blueprint.flat_pads {
+            mask *= pad_erosion_fade(pad, x, z) as f32;
+        }
+        for (i, lake) in self.blueprint.lakes.iter().enumerate() {
+            let d = self.lake_distance_at(i, x, z);
+            mask *= smoothstep64(lake.radius, lake.radius + lake.bank_width.max(80.0), d) as f32;
+        }
+        mask = mask.clamp(0.0, 1.0);
         (h, mask)
     }
 
-    /// Pre-bake the seeded macro hydraulic erosion delta grid (255 x 255 interior, 20 m cells).
+    /// Pre-bake the seeded macro hydraulic erosion delta grid.
     ///
-    /// Follows the SebLague hydraulic erosion rule: erode in terrain units and bake the resulting
-    /// heights before roads, collision and foliage are generated. We reverse the guide's downhill
-    /// speed sign so falling droplets accelerate (`sqrt(max(0, speed^2 - 4 * delta))`).
+    /// SebLague hydraulic erosion works in grid-cell height units (slopes ~O(0.1..2)), so heights are
+    /// divided by the cell spacing before droplet simulation and the resulting delta is converted back
+    /// to metres, soft-limited and faded smoothly to zero toward the grid border (no border cliff wall).
     fn build_erosion_grid(&self) -> Vec<f32> {
         let n = EROSION_GRID_N;
+        let cell = self.erosion_cell;
+        let half = self.config.map_half_extent.max(1.0);
         let mut base = vec![0.0f32; n * n];
         let mut mask = vec![0.0f32; n * n];
         for iz in 0..n {
-            let z = -EROSION_HALF_EXTENT + iz as f64 * EROSION_CELL;
+            let z = -half + iz as f64 * cell;
             for ix in 0..n {
-                let x = -EROSION_HALF_EXTENT + ix as f64 * EROSION_CELL;
+                let x = -half + ix as f64 * cell;
                 let (h, m) = self.raw_macro_and_mask(x, z);
                 base[iz * n + ix] = h;
                 mask[iz * n + ix] = m;
             }
         }
-        let mut height = base.clone();
+        let inv_cell = 1.0 / cell as f32;
+        let base_norm: Vec<f32> = base.iter().map(|h| h * inv_cell).collect();
+        let mut height = base_norm.clone();
 
         // Precompute the radius-3 normalized brush (weights proportional to 1 - dist / radius).
         let r = EROSION_RADIUS;
@@ -549,8 +721,6 @@ impl WorldTerrain {
                     }
                     sediment += eroded;
                 }
-                // Gravitational acceleration (guided deviation: reversed sign from the guide's
-                // `sqrt(max(0, speed^2 + 4 * delta))`, which slows downhill motion).
                 speed = (speed * speed - 4.0 * delta_h).max(0.0).sqrt();
                 water *= 1.0 - EROSION_EVAPORATE;
                 px = new_px;
@@ -559,9 +729,22 @@ impl WorldTerrain {
         }
 
         let mut delta = vec![0.0f32; n * n];
-        for i in 0..n * n {
-            let d = height[i] - base[i];
-            delta[i] = if d.is_finite() { d * mask[i] } else { 0.0 };
+        for iz in 0..n {
+            let z = -half + iz as f64 * cell;
+            for ix in 0..n {
+                let x = -half + ix as f64 * cell;
+                let i = iz * n + ix;
+                let d_norm = height[i] - base_norm[i];
+                let d_m = d_norm * cell as f32 * EROSION_OUTPUT_SCALE;
+                let d_soft = soft_clamp(d_m, EROSION_DELTA_LOW, EROSION_DELTA_HIGH, 2.0);
+                let edge = (half - x.abs()).min(half - z.abs());
+                let edge_fade = smoothstep64(0.0, 140.0, edge) as f32;
+                delta[i] = if d_soft.is_finite() && mask[i].is_finite() {
+                    d_soft * mask[i] * edge_fade
+                } else {
+                    0.0
+                };
+            }
         }
         delta
     }
@@ -572,9 +755,11 @@ impl WorldTerrain {
             return 0.0;
         }
         let n = EROSION_GRID_N;
+        let half = self.config.map_half_extent.max(1.0);
+        let cell = self.erosion_cell.max(1e-6);
         let max_coord = (n - 1) as f64;
-        let gx = ((x + EROSION_HALF_EXTENT) / EROSION_CELL).clamp(0.0, max_coord);
-        let gz = ((z + EROSION_HALF_EXTENT) / EROSION_CELL).clamp(0.0, max_coord);
+        let gx = ((x + half) / cell).clamp(0.0, max_coord);
+        let gz = ((z + half) / cell).clamp(0.0, max_coord);
         let ix = gx.floor() as i64;
         let iz = gz.floor() as i64;
         let fx = gx - ix as f64;
@@ -608,14 +793,16 @@ impl WorldTerrain {
         let road_blend = if layout.road.paved.dist <= layout.road.paved.half_width {
             1.0
         } else if layout.road.paved.dist.is_finite() {
-            (1.0 - smoothstep(layout.road.paved.half_width, layout.road.paved.half_width + 2.0, layout.road.paved.dist)).clamp(0.0, 1.0)
+            (1.0 - smoothstep(layout.road.paved.half_width, layout.road.paved.half_width + 2.0, layout.road.paved.dist))
+                .clamp(0.0, 1.0)
         } else {
             0.0
         };
         let dirt_track_blend = if layout.road.dirt.dist <= layout.road.dirt.half_width {
             1.0
         } else if layout.road.dirt.dist.is_finite() {
-            (1.0 - smoothstep(layout.road.dirt.half_width, layout.road.dirt.half_width + 1.5, layout.road.dirt.dist)).clamp(0.0, 1.0)
+            (1.0 - smoothstep(layout.road.dirt.half_width, layout.road.dirt.half_width + 1.5, layout.road.dirt.dist))
+                .clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -628,22 +815,33 @@ impl WorldTerrain {
                 water_surface_y = Some(surface);
             }
         };
-        if layout.lake_d < LAKE_RADIUS + 8.0 && h < LAKE_SURFACE_Y {
-            consider(LAKE_SURFACE_Y, LAKE_SURFACE_Y - h);
+        for (i, lake) in self.blueprint.lakes.iter().enumerate() {
+            let d = self.lake_distance_at(i, x, z);
+            if d < lake.radius + 12.0 && h < lake.surface_y {
+                consider(lake.surface_y, lake.surface_y - h);
+            }
         }
         if layout.river.dist < layout.river.half_width + 30.0 && h < layout.river.water_y {
             consider(layout.river.water_y, layout.river.water_y - h);
-        }
-        if layout.oasis_d < OASIS_POND_RADIUS + 8.0 && h < OASIS_SURFACE_Y {
-            consider(OASIS_SURFACE_Y, OASIS_SURFACE_Y - h);
         }
         let sea = self.config.sea_level;
         if weights[BiomeKind::Coast.index()] > 0.02 && h < sea {
             consider(sea, sea - h);
         }
 
-        let snow = snow_cover(h, normal_y);
-        let m = weights[BiomeKind::Forest.index()] * 0.78
+        let mut snow = 0.0f32;
+        for i in 0..BiomeKind::COUNT {
+            let w = weights[i];
+            if w <= 1e-6 {
+                continue;
+            }
+            if let Some(low) = self.profiles[i].snowline_y {
+                snow += w * snow_cover(h, normal_y, low, low + 35.0);
+            }
+        }
+        snow = snow.clamp(0.0, 1.0);
+
+        let mut m = weights[BiomeKind::Forest.index()] * 0.78
             + weights[BiomeKind::Grassland.index()] * 0.48
             + weights[BiomeKind::Desert.index()] * 0.10
             + weights[BiomeKind::Coast.index()] * 0.75
@@ -651,10 +849,235 @@ impl WorldTerrain {
             + weights[BiomeKind::ProvingGround.index()] * 0.25
             + weights[BiomeKind::Oasis.index()] * 0.88
             + weights[BiomeKind::Mountains.index()] * 0.35;
+        for (i, lake) in self.blueprint.lakes.iter().enumerate() {
+            if lake.oasis_green_ring {
+                let d = self.lake_distance_at(i, x, z);
+                let ring = 1.0
+                    - smoothstep64(lake.radius, lake.radius + lake.bank_width.max(120.0), d) as f32;
+                m += 0.45 * ring;
+            }
+        }
         let moisture = (m + (water_depth * 0.12).min(0.25)).clamp(0.0, 1.0);
-        let surface = map_surface(&weights, dominant, road_blend, snow, normal_y);
-        let _ = (x, z);
+
+        let mut surface = self.profiles[dominant.index()].surface;
+        if snow >= 0.35 {
+            surface = SurfaceKind::Rock;
+        }
+        let mut best_pad = 0.0f32;
+        let mut pad_surface = None;
+        for pad in &self.blueprint.flat_pads {
+            let w = pad_weight(pad, x, z);
+            if w > best_pad {
+                best_pad = w;
+                pad_surface = Some(pad.surface);
+            }
+        }
+        if best_pad >= 0.5 {
+            if let Some(s) = pad_surface {
+                surface = s;
+            }
+        }
+        if road_blend >= 0.5 {
+            surface = SurfaceKind::Concrete;
+        }
         BiomeSample { dominant, surface, weights, road_blend, dirt_track_blend, water_depth, water_surface_y, moisture, snow }
+    }
+
+    /// Water volumes the terrain is carved around: south sea/coast, every blueprint lake/oasis pond, and
+    /// river channel water patches flowing from the upper river through the lake outlet to the coast.
+    pub fn water_bodies(&self) -> Vec<TerrainWaterBody> {
+        let sea = self.config.sea_level;
+        let half = self.config.map_half_extent.max(1.0);
+        let mut out = Vec::new();
+        if half >= 2000.0 {
+            out.push(TerrainWaterBody {
+                center_world: WorldPos::new(0.0, sea as f64, 2290.0),
+                half_extent: [half as f32, 320.0],
+                surface_y: sea,
+                depth: 18.0,
+            });
+        } else {
+            out.push(TerrainWaterBody {
+                center_world: WorldPos::new(0.0, sea as f64, 0.0),
+                half_extent: [half as f32, half as f32],
+                surface_y: sea,
+                depth: 18.0,
+            });
+        }
+
+        for (i, lake) in self.blueprint.lakes.iter().enumerate() {
+            let mut max_x = 0.0f64;
+            let mut max_z = 0.0f64;
+            let seed = lake_warp_seed(self.seed, i);
+            let samples = 128usize;
+            for k in 0..samples {
+                let ang = k as f64 / samples as f64 * std::f64::consts::TAU;
+                let (sx, sz) = (ang.cos(), ang.sin());
+                let mut lo = lake.radius * 0.5;
+                let mut hi = lake.radius * 1.5;
+                for _ in 0..28 {
+                    let mid = 0.5 * (lo + hi);
+                    let d = warped_lake_distance(lake, seed, lake.center[0] + sx * mid, lake.center[1] + sz * mid);
+                    if d < lake.radius {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let r = lo.max(1.0);
+                max_x = max_x.max((sx * r).abs());
+                max_z = max_z.max((sz * r).abs());
+            }
+            let margin = 6.0;
+            out.push(TerrainWaterBody {
+                center_world: WorldPos::new(lake.center[0], lake.surface_y as f64, lake.center[1]),
+                half_extent: [(max_x + margin) as f32, (max_z + margin) as f32],
+                surface_y: lake.surface_y,
+                depth: lake.max_depth + 0.1,
+            });
+        }
+
+        out.extend(self.river_water_bodies());
+        out
+    }
+
+    /// Stepped water patches tucked inside every carved river channel (skipping lake basins and roads).
+    pub fn river_water_bodies(&self) -> Vec<TerrainWaterBody> {
+        let mut out = Vec::new();
+        let sea = self.config.sea_level;
+        for (ri, course) in self.rivers.iter().enumerate() {
+            let _ = ri;
+            let pts = course.points();
+            if pts.len() < 2 {
+                continue;
+            }
+            let w = course.query(pts[0].0, pts[0].1).half_width.max(0.5);
+            let depth = course.query(pts[0].0, pts[0].1).channel_depth.max(0.1);
+            let margin = 0.62 * w;
+            let max_corner = 0.95 * w;
+            for seg in pts.windows(2) {
+                let (ax, az, ay) = seg[0];
+                let (bx, bz, by) = seg[1];
+                emit_river_chunk(
+                    &mut out,
+                    self,
+                    (ax, az, ay),
+                    (bx, bz, by),
+                    w,
+                    margin,
+                    max_corner,
+                    depth,
+                    sea,
+                    0,
+                );
+            }
+        }
+        out
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_river_chunk(
+    out: &mut Vec<TerrainWaterBody>,
+    terrain: &WorldTerrain,
+    a: (f64, f64, f32),
+    b: (f64, f64, f32),
+    half_width: f64,
+    margin: f64,
+    _max_corner: f64,
+    depth: f32,
+    sea: f32,
+    recursion: u32,
+) {
+    let dx = b.0 - a.0;
+    let dz = b.1 - a.1;
+    let len = (dx * dx + dz * dz).sqrt();
+    let drop = (a.2 - b.2).abs();
+    let cx = 0.5 * (a.0 + b.0);
+    let cz = 0.5 * (a.1 + b.1);
+    let hx = dx.abs() * 0.5 + margin;
+    let hz = dz.abs() * 0.5 + margin;
+    let surface_y = a.2.min(b.2) - 0.05;
+    let mut needs_split = drop > 1.8 || len > 140.0;
+    if !needs_split && surface_y > sea {
+        let (ux, uz) = if len > 1e-9 { (dx / len, dz / len) } else { (0.0, 0.0) };
+        let boundary = [
+            (-1.0, -1.0),
+            (1.0, -1.0),
+            (-1.0, 1.0),
+            (1.0, 1.0),
+            (0.0, -1.0),
+            (0.0, 1.0),
+            (-1.0, 0.0),
+            (1.0, 0.0),
+        ];
+        for &(sx, sz) in &boundary {
+            let px = sx * hx;
+            let pz = sz * hz;
+            let proj = if len > 1e-9 { (px * ux + pz * uz).clamp(-0.5, 0.5) * len } else { 0.0 };
+            let qx = ux * proj;
+            let qz = uz * proj;
+            let dist = ((px - qx) * (px - qx) + (pz - qz) * (pz - qz)).sqrt();
+            if dist > half_width + 0.5 {
+                let wx = cx + px;
+                let wz = cz + pz;
+                if terrain.sample_height(wx, wz) < surface_y - 0.01 {
+                    needs_split = true;
+                    break;
+                }
+            }
+        }
+    }
+    if needs_split && recursion < 10 {
+        let mid = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1), 0.5 * (a.2 + b.2));
+        emit_river_chunk(out, terrain, a, mid, half_width, margin, _max_corner, depth, sea, recursion + 1);
+        emit_river_chunk(out, terrain, mid, b, half_width, margin, _max_corner, depth, sea, recursion + 1);
+        return;
+    }
+    if len < 1e-6 && a.2 == b.2 {
+        return;
+    }
+    if surface_y <= sea {
+        return;
+    }
+    // Skip stretches under a lake basin where the lake plane already provides the water surface.
+    for (i, lake) in terrain.blueprint.lakes.iter().enumerate() {
+        let d = terrain.lake_distance_at(i, cx, cz);
+        if d < lake.radius + 2.0 {
+            return;
+        }
+    }
+    // Skip road crossings where the carved roadbed sits at or above the river surface.
+    if terrain.sample_height(cx, cz) >= surface_y - 0.02 {
+        return;
+    }
+    out.push(TerrainWaterBody {
+        center_world: WorldPos::new(cx, surface_y as f64, cz),
+        half_extent: [hx.max(0.5) as f32, hz.max(0.5) as f32],
+        surface_y,
+        depth: depth.max(0.1),
+    });
+}
+
+#[inline]
+fn pad_weight(pad: &FlatPadSpec, x: f64, z: f64) -> f32 {
+    let d = rect_distance(x, z, pad.center[0], pad.center[1], pad.half_extent[0], pad.half_extent[1]);
+    if d <= 0.0 {
+        1.0
+    } else if pad.blend_m <= 1e-9 || d >= pad.blend_m {
+        0.0
+    } else {
+        (1.0 - smoothstep64(0.0, pad.blend_m, d)) as f32
+    }
+}
+
+#[inline]
+fn pad_erosion_fade(pad: &FlatPadSpec, x: f64, z: f64) -> f64 {
+    let d = rect_distance(x, z, pad.center[0], pad.center[1], pad.half_extent[0], pad.half_extent[1]);
+    if pad.blend_m <= 1e-6 {
+        if d <= 0.0 { 0.0 } else { 1.0 }
+    } else {
+        smoothstep64(pad.blend_m, pad.blend_m * 2.0, d)
     }
 }
 
@@ -670,58 +1093,18 @@ fn cubic_weights(t: f64) -> [f64; 4] {
     ]
 }
 
-/// Erosion mask: strongest on Mountain and Forest hills, lighter on Grassland/Desert, and zero inside
-/// the Proving Ground, oasis bank, compound apron, lake basin and coast sea floor.
-fn erosion_mask(x: f64, z: f64, lake_d: f64, oasis_d: f64, weights: &[f32; 8]) -> f32 {
-    let mut m = weights[BiomeKind::Mountains.index()] * 1.0
-        + weights[BiomeKind::Forest.index()] * 1.0
-        + weights[BiomeKind::Grassland.index()] * 0.40
-        + weights[BiomeKind::Desert.index()] * 0.12;
-    let pg_d = rect_distance(x, z, 0.0, 850.0, 500.0, 250.0);
-    m *= smoothstep64(140.0, 300.0, pg_d) as f32;
-    if oasis_d < OASIS_BANK_RADIUS + 120.0 {
-        m *= smoothstep64(OASIS_BANK_RADIUS, OASIS_BANK_RADIUS + 120.0, oasis_d) as f32;
-    }
-    let cd = compound_distance(x, z);
-    if cd < COMPOUND_RADIUS + 180.0 {
-        m *= smoothstep64(COMPOUND_RADIUS + 90.0, COMPOUND_RADIUS + 180.0, cd) as f32;
-    }
-    if lake_d < LAKE_RADIUS + 80.0 {
-        m *= smoothstep64(LAKE_RADIUS, LAKE_RADIUS + 80.0, lake_d) as f32;
-    }
-    m *= (1.0 - smoothstep64(1900.0, 2050.0, z)) as f32;
-    m.clamp(0.0, 1.0)
-}
-
-#[inline]
-fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    if (edge1 - edge0).abs() < 1e-12 {
-        return if x >= edge1 { 1.0 } else { 0.0 };
-    }
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-#[inline]
-fn smoothstep64(edge0: f64, edge1: f64, x: f64) -> f64 {
-    if (edge1 - edge0).abs() < 1e-12 {
-        return if x >= edge1 { 1.0 } else { 0.0 };
-    }
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-fn carve_lake(h: f32, lake_d: f64) -> f32 {
-    const BLEND: f64 = 80.0;
-    if lake_d < LAKE_RADIUS {
-        let t = (lake_d / LAKE_RADIUS) as f32;
-        let depth = 3.6 * (1.0 - t * t) + 0.12;
-        let bed = LAKE_SURFACE_Y - depth;
+fn carve_lake(h: f32, lake: &LakeSpec, warped_d: f64) -> f32 {
+    let r = lake.radius.max(1e-3);
+    let bank = lake.bank_width.max(20.0);
+    if warped_d < r {
+        let t = (warped_d / r).clamp(0.0, 1.0) as f32;
+        let depth = lake.max_depth.max(0.0) * (1.0 - t * t) + 0.1;
+        let bed = lake.surface_y - depth;
         h.min(bed)
-    } else if lake_d < LAKE_RADIUS + BLEND {
-        let t = ((lake_d - LAKE_RADIUS) / BLEND) as f32;
+    } else if warped_d < r + bank {
+        let t = ((warped_d - r) / bank) as f32;
         let s = t * t * (3.0 - 2.0 * t);
-        let edge = LAKE_SURFACE_Y - 0.12;
+        let edge = lake.surface_y - 0.1;
         edge + (h - edge) * s
     } else {
         h
@@ -729,19 +1112,28 @@ fn carve_lake(h: f32, lake_d: f64) -> f32 {
 }
 
 fn carve_river(h: f32, river: &RiverSample) -> f32 {
-    const BLEND: f64 = 50.0;
-    let w = river.half_width;
-    if river.dist >= w + BLEND {
+    if !river.dist.is_finite() || river.half_width <= 0.0 {
         return h;
     }
+    let w = river.half_width;
     let wy = river.water_y;
+    if river.dist >= w + 400.0 {
+        return h;
+    }
+    // Widen the bank blend on high valley walls so river canyons stay driveable instead of cliffs.
+    let diff = (h - wy).max(0.0) as f64;
+    let blend = 50.0f64.max(diff * 2.8).min(400.0);
+    if river.dist >= w + blend {
+        return h;
+    }
+    let max_depth = river.channel_depth.max(0.1);
     if river.dist < w {
-        let t = (river.dist / w) as f32;
-        let depth = 2.4 * (1.0 - t * t);
+        let t = (river.dist / w).clamp(0.0, 1.0) as f32;
+        let depth = max_depth * (1.0 - t * t);
         let bed = wy - depth;
         h.min(bed)
     } else {
-        let t = ((river.dist - w) / BLEND) as f32;
+        let t = ((river.dist - w) / blend) as f32;
         let s = t * t * (3.0 - 2.0 * t);
         if h < wy {
             h
