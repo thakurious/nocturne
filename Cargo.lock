@@ -778,6 +778,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "glam",
+ "kestrel_content",
  "kestrel_present",
  "kestrel_proto",
  "kestrel_sim",
@@ -788,6 +789,7 @@ dependencies = [
  "nocturne_core",
  "nocturne_gameplay",
  "nocturne_physics",
+ "nocturne_platform",
  "nocturne_procgen",
  "nocturne_render",
  "nocturne_trace",
@@ -798,10 +800,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kestrel_content"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "nocturne_core",
+ "nocturne_procgen",
+]
+
+[[package]]
 name = "kestrel_enemies"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "kestrel_content",
  "kestrel_proto",
  "nocturne_ai",
  "nocturne_core",
@@ -833,6 +845,7 @@ name = "kestrel_sim"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "kestrel_content",
  "kestrel_enemies",
  "kestrel_proto",
  "nocturne_ai",
@@ -1082,6 +1095,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nocturne_app"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "nocturne_core",
+ "nocturne_render",
+ "png",
+ "wgpu",
+]
+
+[[package]]
 name = "nocturne_asset"
 version = "0.1.0"
 dependencies = [
@@ -1134,9 +1158,11 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "glam",
+ "kestrel_content",
  "kestrel_present",
  "kestrel_proto",
  "nocturne_ai",
+ "nocturne_app",
  "nocturne_audio",
  "nocturne_core",
  "nocturne_physics",
@@ -1156,6 +1182,16 @@ dependencies = [
  "glam",
  "nocturne_core",
  "png",
+]
+
+[[package]]
+name = "nocturne_platform"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "nocturne_core",
+ "wgpu",
+ "winit",
 ]
 
 [[package]]

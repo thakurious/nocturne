@@ -8,5 +8,6 @@ license.workspace = true
 nocturne_core = { workspace = true }
 nocturne_ai = { workspace = true }
 nocturne_procgen = { workspace = true }
+kestrel_content = { workspace = true }
 kestrel_proto = { workspace = true }
 glam = { workspace = true }

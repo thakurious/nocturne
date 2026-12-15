@@ -1,0 +1,11 @@
+[package]
+name = "nocturne_platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam = { workspace = true }
+wgpu = { workspace = true }
+winit = { workspace = true }
+nocturne_core = { workspace = true }

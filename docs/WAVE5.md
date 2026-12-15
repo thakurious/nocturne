@@ -44,12 +44,13 @@ Backup bare repo: `/data/nocturne.git`. Tar snapshot before wave 5: `/data/kestr
 | W5-3e | Fix `shadows.rs` stale `WORLD_SLOT` shadows, full-horizon LOD4, ocean foam dots, crisp PBR material, engine `DynamicMeshPool`, `ENGINE_GUIDE` + sample | `docs/wave5/W5-3e-terrain-shadows-horizon-and-docs.md` | done (`ec5cfaf`, 134 render + 6 sample tests, full horizon, 96.6 FPS) |
 | W5-3f | Eliminate macro/micro terrain tiling patterns & domain-warp biome borders | `docs/wave5/W5-3f-terrain-tiling-and-borders.md` | done (86.14 FPS @ 1920×1200, p99 16.58 ms, all 8 captures verified) |
 
-### Batch 2 (Planned — after Batch 1 merges)
-| ID | Task | Notes |
-|---|---|---|
-| W5-4 | `nocturne_platform` + `nocturne_app` + cross-platform GPU (`Backends::PRIMARY`, Metal capability checks) | Move window/surface/input/loop/CLI modes out of `kestrel` & `nocturne_lab` |
-| W5-5 | `kestrel_content` extraction out of `nocturne_procgen` | Move `level/`, `texgen/recipes.rs`, `meshkit/kit/` into `games/kestrel/crates/kestrel_content` |
-| W5-6 | Temporal upscaling (High preset ~80% → 1920×1200) + pass-budget shrink (AO/clouds/post) | Measured with `--ab` bench + FLIP image comparison against native reference |
+### Batch 2 (Engine extraction — running in parallel, strictly disjoint files)
+| ID | Task | Spec | Status |
+|---|---|---|---|
+| W5-4 | `nocturne_platform` crate (surface, rebindable action input, paths) + `wgpu::Backends::PRIMARY` / `GpuCapabilities` (Linux/Windows/macOS) | `docs/wave5/W5-4-platform-and-backends.md` | running |
+| W5-5 | `nocturne_app` crate (fixed-step loop, deterministic PNG capture, unified `BenchRecorder`/`PacingController`, common CLI parsers; rewire `nocturne_lab`) | `docs/wave5/W5-5-app-crate.md` | running |
+| W5-6 | Separate `kestrel_content` out of `nocturne_procgen` (move `level/`, `texgen/recipes.rs`, `meshkit/kit/` to `games/kestrel/crates/kestrel_content/`) | `docs/wave5/W5-6-kestrel-content-split.md` | running |
+| Research | Foliage & rocks deep survey (Blueprint Bin vegetation guides, ProcThreeTree 1,444-species audit, SeedRock, Poly Haven, GPU Bézier grass, octahedral impostors) | `docs/wave5/RESEARCH-foliage-and-rocks.md` | ready for owner review |
 
 ### Batch 3 (Planned — 5×5 km testbed world, culling, nav, world & facade)
 | ID | Task | Notes |

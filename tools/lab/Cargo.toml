@@ -10,6 +10,8 @@ nocturne_physics = { workspace = true }
 nocturne_audio = { workspace = true }
 nocturne_procgen = { workspace = true }
 nocturne_terrain = { workspace = true }
+nocturne_app = { workspace = true }
+kestrel_content = { workspace = true }
 nocturne_ai = { workspace = true }
 nocturne_render = { workspace = true }
 kestrel_proto = { workspace = true }
