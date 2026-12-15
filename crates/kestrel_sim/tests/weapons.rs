@@ -108,7 +108,7 @@ fn rifle_hits_props_with_damage_impulse_and_events() {
     }
     assert!(h.log.iter().any(|e| matches!(e, GameEvent::WeaponFired { weapon: WeaponKind::PulseRifle, .. })));
     assert!(h.log.iter().any(|e| matches!(e, GameEvent::Tracer { kind: TracerKind::Pulse, hit: true, .. })));
-    assert!(h.log.iter().any(|e| matches!(e, GameEvent::Impact { kind: ImpactKind::Bullet, surface: kiln_core::SurfaceKind::Wood, .. })));
+    assert!(h.log.iter().any(|e| matches!(e, GameEvent::Impact { kind: ImpactKind::Bullet, surface: nocturne_core::SurfaceKind::Wood, .. })));
     // 5 hits kill a 60 hp crate (12 dmg each): three taps done, tap four more
     for _ in 0..4 {
         aim_at(&mut h, c.pos);

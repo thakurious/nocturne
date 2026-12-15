@@ -5,8 +5,8 @@
 //! and the rest are silent until one of the humming ones dies or walks out of range.
 
 use kestrel_proto::{EnemyKind, EntityId, Model, Snapshot};
-use kiln_audio::{Bus, SoundKind, VoiceHandle};
-use kiln_core::Vec3;
+use nocturne_audio::{Bus, SoundKind, VoiceHandle};
+use nocturne_core::Vec3;
 
 use crate::map::{Category, Prio, preset};
 
@@ -241,7 +241,7 @@ fn machine_vel(snap: &Snapshot, id: EntityId) -> Vec3 {
 }
 
 fn kestrel_proto_dt() -> f32 {
-    kiln_core::SIM_DT
+    nocturne_core::SIM_DT
 }
 
 /// Keep at most `MAX_PER_KIND` of each machine role, the ones nearest the listener.

@@ -4,7 +4,7 @@ use crate::core::*;
 use crate::util::*;
 use glam::{Quat, Vec3};
 use kestrel_proto::*;
-use kiln_core::SurfaceKind;
+use nocturne_core::SurfaceKind;
 
 /// Node expansions allowed for one machine path query. Measured on the real level: legitimate queries need at most
 /// ~1300 expansions (p99 1100), so 8000 is generous and a hopeless search costs well under 1 ms.
@@ -27,7 +27,7 @@ impl Core {
             normal: h.normal,
             surface: h.surface,
             entity: match h.collider {
-                kiln_physics::ColliderRef::Body(b) => self.ents.idx_of_body(b).and_then(|i| self.ents.get(i)).map_or(EntityId::NONE, |e| EntityId(e.id)),
+                nocturne_physics::ColliderRef::Body(b) => self.ents.idx_of_body(b).and_then(|i| self.ents.get(i)).map_or(EntityId::NONE, |e| EntityId(e.id)),
                 _ => EntityId::NONE,
             },
             is_player: false,
@@ -112,13 +112,13 @@ impl EnemyHost for Core {
     }
     fn ground_surface(&self, x: f32, z: f32) -> SurfaceKind {
         let top = self.ground_h(x, z) + 3.0;
-        match self.phys.raycast(kiln_core::Ray::new(Vec3::new(x, top, z), -Vec3::Y), 6.0, kiln_physics::QueryFilter::statics_only()) {
+        match self.phys.raycast(nocturne_core::Ray::new(Vec3::new(x, top, z), -Vec3::Y), 6.0, nocturne_physics::QueryFilter::statics_only()) {
             Some(h) => h.surface,
             None => SurfaceKind::Sand,
         }
     }
     fn find_path(&self, from: Vec3, to: Vec3, out: &mut Vec<Vec3>) -> bool {
-        use kiln_ai::nav::SearchStatus;
+        use nocturne_ai::nav::SearchStatus;
         let t = std::time::Instant::now();
         let key = ((to.x * 0.5).round() as i32, (to.z * 0.5).round() as i32);
         let cached_fail = self.path_fail.borrow().iter().any(|(k, until)| *k == key && *until > self.time);

@@ -3,7 +3,7 @@
 //! the view pose; clamp pitch so the right vector never flips).
 
 use glam::{Quat, Vec3};
-use kiln_render::Camera;
+use nocturne_render::Camera;
 
 pub struct FreeCam {
     pub pos: Vec3,

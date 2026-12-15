@@ -11,8 +11,8 @@ use crate::util::*;
 use glam::{Quat, Vec3};
 use kestrel_enemies::EnemySystem;
 use kestrel_proto::*;
-use kiln_core::SurfaceKind;
-use kiln_physics::{BodyHandle, ColliderRef, QueryFilter};
+use nocturne_core::SurfaceKind;
+use nocturne_physics::{BodyHandle, ColliderRef, QueryFilter};
 
 pub const MAX_HOLD_MASS: f32 = 130.0;
 pub const GRAB_RANGE: f32 = 7.0;
@@ -225,9 +225,9 @@ impl Core {
         };
         let (pos, rot, vel, angvel, radius) = (b.pos, b.rot, b.linvel, b.angvel, b.shape.bound_radius());
         let half_y = match b.shape {
-            kiln_physics::Shape::Box { half } => half.min_element(),
-            kiln_physics::Shape::Sphere { radius } => radius,
-            kiln_physics::Shape::Capsule { radius, .. } => radius,
+            nocturne_physics::Shape::Box { half } => half.min_element(),
+            nocturne_physics::Shape::Sphere { radius } => radius,
+            nocturne_physics::Shape::Capsule { radius, .. } => radius,
         };
         self.gauntlet.grab_time += dt;
         let eye = self.eye_pos();
@@ -237,7 +237,7 @@ impl Core {
         // hold point: scaled by object size, shortened by walls so the body is never driven through them
         let mut dist = self.gauntlet.hold_dist;
         let probe = QueryFilter { exclude_body: Some(handle), ..QueryFilter::default() };
-        if let Some(h) = self.phys.raycast(kiln_core::Ray::new(eye, fwd), dist + radius, probe) {
+        if let Some(h) = self.phys.raycast(nocturne_core::Ray::new(eye, fwd), dist + radius, probe) {
             dist = (h.t - radius).clamp(0.9, dist);
         }
         let mut target = eye + fwd * dist;
@@ -321,7 +321,7 @@ impl Core {
                 continue;
             }
             // line of sight (statics only: a wall stops the wave)
-            if self.phys.raycast(kiln_core::Ray::new(eye, to / d), d - b.shape.bound_radius(), QueryFilter::statics_only()).is_some() {
+            if self.phys.raycast(nocturne_core::Ray::new(eye, to / d), d - b.shape.bound_radius(), QueryFilter::statics_only()).is_some() {
                 continue;
             }
             let mass = b.mass.max(0.1);
@@ -358,7 +358,7 @@ impl Core {
         if l < 1e-3 {
             return true;
         }
-        self.phys.raycast(kiln_core::Ray::new(from, d / l), l - 0.05, QueryFilter::all()).is_none()
+        self.phys.raycast(nocturne_core::Ray::new(from, d / l), l - 0.05, QueryFilter::all()).is_none()
     }
 
     // ================================================================== freezing

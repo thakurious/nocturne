@@ -54,7 +54,7 @@ fn rifle_kills_a_machine_with_hit_confirms_and_debris() {
     assert_eq!(h.snap.hud.kills, 1);
     assert_eq!(h.snap.hud.enemies_alive, 0);
     assert!(h.log.iter().any(|e| matches!(e, GameEvent::EnemyDied { .. })));
-    assert!(h.log.iter().any(|e| matches!(e, GameEvent::Impact { surface: kiln_core::SurfaceKind::Machine, .. })));
+    assert!(h.log.iter().any(|e| matches!(e, GameEvent::Impact { surface: nocturne_core::SurfaceKind::Machine, .. })));
 }
 
 #[test]

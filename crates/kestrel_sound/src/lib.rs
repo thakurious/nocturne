@@ -3,8 +3,8 @@
 //! See docs/WAVE3.md section 3.
 //!
 //! The director never synthesises samples itself. Every voice is a seeded variant from
-//! `kiln_audio::SoundBank`, played through `AudioEngine` with spatial parameters, a priority and
-//! (for distant events) a propagation delay. Randomness comes only from `kiln_core::Rng` seeded at
+//! `nocturne_audio::SoundBank`, played through `AudioEngine` with spatial parameters, a priority and
+//! (for distant events) a propagation delay. Randomness comes only from `nocturne_core::Rng` seeded at
 //! construction, so the same seed and the same timeline render bit-identical audio.
 //!
 //! Informed by the Blueprint Bin sound-music guides (voice budget and variant selection from the

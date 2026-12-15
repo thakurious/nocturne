@@ -7,7 +7,7 @@
 //! ease back exponentially, so a steady fight holds the duck and a single shot only nudges it.
 
 use kestrel_proto::Snapshot;
-use kiln_audio::{AcousticEnv, Bus};
+use nocturne_audio::{AcousticEnv, Bus};
 
 /// How enclosed the listener is. 0 = open mesa, 1 = inside a container or bunker.
 #[derive(Clone, Copy, Debug, PartialEq)]

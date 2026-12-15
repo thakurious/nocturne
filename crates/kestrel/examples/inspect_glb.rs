@@ -1,4 +1,4 @@
-use kiln_asset::*;
+use nocturne_asset::*;
 fn main() {
     let path = std::env::args().nth(1).expect("path");
     let m = load_glb_file(std::path::Path::new(&path)).unwrap();
@@ -15,7 +15,7 @@ fn main() {
 }
 
 #[allow(dead_code)]
-fn components(m: &kiln_core::MeshData) -> Vec<(usize, glam::Vec3, glam::Vec3)> {
+fn components(m: &nocturne_core::MeshData) -> Vec<(usize, glam::Vec3, glam::Vec3)> {
     use std::collections::HashMap;
     let key = |p: [f32; 3]| ((p[0] * 1e4).round() as i64, (p[1] * 1e4).round() as i64, (p[2] * 1e4).round() as i64);
     let mut id: HashMap<(i64, i64, i64), usize> = HashMap::new();

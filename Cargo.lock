@@ -782,14 +782,14 @@ dependencies = [
  "kestrel_proto",
  "kestrel_sim",
  "kestrel_sound",
- "kiln_ai",
- "kiln_asset",
- "kiln_audio",
- "kiln_core",
- "kiln_physics",
- "kiln_procgen",
- "kiln_render",
- "kiln_trace",
+ "nocturne_ai",
+ "nocturne_asset",
+ "nocturne_audio",
+ "nocturne_core",
+ "nocturne_physics",
+ "nocturne_procgen",
+ "nocturne_render",
+ "nocturne_trace",
  "png",
  "pollster",
  "wgpu",
@@ -802,9 +802,9 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "kestrel_proto",
- "kiln_ai",
- "kiln_core",
- "kiln_procgen",
+ "nocturne_ai",
+ "nocturne_core",
+ "nocturne_procgen",
 ]
 
 [[package]]
@@ -813,9 +813,9 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "kestrel_proto",
- "kiln_core",
- "kiln_procgen",
- "kiln_render",
+ "nocturne_core",
+ "nocturne_procgen",
+ "nocturne_render",
 ]
 
 [[package]]
@@ -823,7 +823,7 @@ name = "kestrel_proto"
 version = "0.1.0"
 dependencies = [
  "glam",
- "kiln_core",
+ "nocturne_core",
 ]
 
 [[package]]
@@ -833,10 +833,10 @@ dependencies = [
  "glam",
  "kestrel_enemies",
  "kestrel_proto",
- "kiln_ai",
- "kiln_core",
- "kiln_physics",
- "kiln_procgen",
+ "nocturne_ai",
+ "nocturne_core",
+ "nocturne_physics",
+ "nocturne_procgen",
 ]
 
 [[package]]
@@ -845,8 +845,8 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "kestrel_proto",
- "kiln_audio",
- "kiln_core",
+ "nocturne_audio",
+ "nocturne_core",
 ]
 
 [[package]]
@@ -865,130 +865,6 @@ name = "khronos_api"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
-
-[[package]]
-name = "kiln_ai"
-version = "0.1.0"
-dependencies = [
- "glam",
- "kiln_core",
- "png",
-]
-
-[[package]]
-name = "kiln_asset"
-version = "0.1.0"
-dependencies = [
- "glam",
- "kiln_core",
- "meshopt",
- "png",
-]
-
-[[package]]
-name = "kiln_audio"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "glam",
- "kiln_core",
- "png",
-]
-
-[[package]]
-name = "kiln_core"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "glam",
-]
-
-[[package]]
-name = "kiln_fluid"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "glam",
- "kiln_core",
- "png",
-]
-
-[[package]]
-name = "kiln_lab"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "glam",
- "kestrel_present",
- "kestrel_proto",
- "kiln_ai",
- "kiln_audio",
- "kiln_core",
- "kiln_physics",
- "kiln_procgen",
- "kiln_render",
- "png",
- "pollster",
- "wgpu",
- "winit",
-]
-
-[[package]]
-name = "kiln_physics"
-version = "0.1.0"
-dependencies = [
- "glam",
- "kiln_core",
- "png",
-]
-
-[[package]]
-name = "kiln_procgen"
-version = "0.1.0"
-dependencies = [
- "glam",
- "kiln_core",
- "png",
-]
-
-[[package]]
-name = "kiln_render"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "glam",
- "kiln_core",
- "kiln_trace",
- "png",
- "pollster",
- "wgpu",
-]
-
-[[package]]
-name = "kiln_samples"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "glam",
- "kiln_ai",
- "kiln_asset",
- "kiln_audio",
- "kiln_core",
- "kiln_physics",
- "kiln_procgen",
- "kiln_render",
- "png",
- "pollster",
-]
-
-[[package]]
-name = "kiln_trace"
-version = "0.1.0"
-dependencies = [
- "glam",
- "kiln_core",
- "kiln_procgen",
-]
 
 [[package]]
 name = "libc"
@@ -1192,6 +1068,130 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee6cda3051665f1fb8d9e08fc35c96d5a244fb1be711a03b71118828afc9a873"
 dependencies = [
  "jni-sys 0.3.1",
+]
+
+[[package]]
+name = "nocturne_ai"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "nocturne_core",
+ "png",
+]
+
+[[package]]
+name = "nocturne_asset"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "meshopt",
+ "nocturne_core",
+ "png",
+]
+
+[[package]]
+name = "nocturne_audio"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "glam",
+ "nocturne_core",
+ "png",
+]
+
+[[package]]
+name = "nocturne_core"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+]
+
+[[package]]
+name = "nocturne_fluid"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "nocturne_core",
+ "png",
+]
+
+[[package]]
+name = "nocturne_lab"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "kestrel_present",
+ "kestrel_proto",
+ "nocturne_ai",
+ "nocturne_audio",
+ "nocturne_core",
+ "nocturne_physics",
+ "nocturne_procgen",
+ "nocturne_render",
+ "png",
+ "pollster",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
+name = "nocturne_physics"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "nocturne_core",
+ "png",
+]
+
+[[package]]
+name = "nocturne_procgen"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "nocturne_core",
+ "png",
+]
+
+[[package]]
+name = "nocturne_render"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "nocturne_core",
+ "nocturne_trace",
+ "png",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
+name = "nocturne_samples"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "nocturne_ai",
+ "nocturne_asset",
+ "nocturne_audio",
+ "nocturne_core",
+ "nocturne_physics",
+ "nocturne_procgen",
+ "nocturne_render",
+ "png",
+ "pollster",
+]
+
+[[package]]
+name = "nocturne_trace"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "nocturne_core",
+ "nocturne_procgen",
 ]
 
 [[package]]

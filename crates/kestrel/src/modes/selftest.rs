@@ -14,7 +14,7 @@ use crate::cli::Cli;
 use crate::game::Game;
 use crate::interp;
 use glam::Vec3;
-use kiln_render::*;
+use nocturne_render::*;
 use winit::keyboard::KeyCode;
 
 struct Regime {

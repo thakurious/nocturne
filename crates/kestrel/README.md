@@ -30,8 +30,8 @@ used to verify the build without a screen.
 | `Mode` | `pub enum Mode` | Selected mode: Play, Capture, Bench, HeadlessSim, ListViews, ListScripts, SelfTest. |
 | `parse` | `pub fn parse(args: &[String]) -> Result<Cli, String>` | Parse `std::env::args()` into a `Cli`; returns `Err` on bad flags. |
 | `USAGE` | `pub const USAGE: &str` | Help text printed by `--help` and on argument errors. |
-| `shell_defaults` | `pub fn shell_defaults(s: &mut kiln_render::RenderSettings)` | Apply game defaults (66 degree viewmodel FOV) on top of a quality preset. |
-| `apply_list` | `pub fn apply_list(list: &[(String, f32)], s: &mut kiln_render::RenderSettings)` | Apply `--set key=value` overrides to render settings. |
+| `shell_defaults` | `pub fn shell_defaults(s: &mut nocturne_render::RenderSettings)` | Apply game defaults (66 degree viewmodel FOV) on top of a quality preset. |
+| `apply_list` | `pub fn apply_list(list: &[(String, f32)], s: &mut nocturne_render::RenderSettings)` | Apply `--set key=value` overrides to render settings. |
 | `Script` | `pub struct Script` | Scripted input sequence state for captures/benches. |
 | `ScriptKind` | `pub enum ScriptKind` | Kind of scripted sequence (input/movement/firefight etc.). |
 | `list` | `pub fn list()` | Print available script names (`--list-scripts`). |

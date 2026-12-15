@@ -9,7 +9,7 @@ use crate::menu::{self, Catalog};
 use crate::text::{align_x, HAlign};
 use glam::Vec3;
 use kestrel_proto::{view_flags, FabItem, GameEvent, HudView, PlayerView, Snapshot, WeaponKind, WeaponPhase};
-use kiln_render::FrameStats;
+use nocturne_render::FrameStats;
 
 // ---- palette (muted, low-contrast; alpha keeps panels quiet over both a bright desert and a dark night scene)
 const TEXT: Rgba = rgba(225, 232, 236, 215);

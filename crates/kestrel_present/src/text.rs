@@ -1,6 +1,6 @@
 //! Text layout helpers built on `font::Font`: measure, align, wrap, clip. Used by `hud.rs` so HUD rows and menu
 //! labels line up on a grid instead of being hand-positioned per call site. `wrap`/`clip_to_width` are exercised
-//! by `kiln_lab`'s `--fx` demo and by unit tests below; not every HUD screen currently needs multi-line text.
+//! by `nocturne_lab`'s `--fx` demo and by unit tests below; not every HUD screen currently needs multi-line text.
 #![allow(dead_code)]
 
 use crate::font::Font;

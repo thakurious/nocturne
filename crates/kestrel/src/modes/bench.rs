@@ -11,7 +11,7 @@ use crate::cli::{apply_list, Cli};
 use crate::game::Game;
 use crate::script;
 use crate::scene::route_camera;
-use kiln_render::*;
+use nocturne_render::*;
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -175,7 +175,7 @@ pub fn run(cli: &Cli, seconds: f32) -> Result<(), String> {
         sc.observe(&game.events);
         let k = fi.saturating_sub(WARMUP_FRAMES);
         let cam = if k < PLAYER_VIEW_FRAMES { None } else { Some(route_camera(&route, (k - PLAYER_VIEW_FRAMES) as f32 / ((seconds * 60.0) - PLAYER_VIEW_FRAMES as f32).max(1.0), 75.0)) };
-        let frame = game.frame(&renderer, 1.0, kiln_core::SIM_DT, kiln_core::SIM_DT, cam, (w, h));
+        let frame = game.frame(&renderer, 1.0, nocturne_core::SIM_DT, nocturne_core::SIM_DT, cam, (w, h));
         let stats = renderer.render(&frame, &view);
         let ms = if pipelined {
             submitted += 1;

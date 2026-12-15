@@ -1,5 +1,5 @@
 //! The CPU particle / decal / transient-light simulation: turns `GameEvent`s into pooled, physically motivated
-//! effects. Deterministic from a seed (`kiln_core::Rng`, never wall-clock time): the same seed and the same event
+//! effects. Deterministic from a seed (`nocturne_core::Rng`, never wall-clock time): the same seed and the same event
 //! sequence always produce the same particle/decal/light arrays (see `tests::same_seed_same_events_is_deterministic`).
 //! Wind-aware: reads `Snapshot::wind`; smoke and dust drift with a wind that strengthens with height above the
 //! effect's origin (shear), so a column bends.
@@ -18,8 +18,8 @@
 
 use glam::{Vec2, Vec3};
 use kestrel_proto::{BeamKind, BeamView, EnemyKind, EntityId, GameEvent, ImpactKind, Model, ProjectileKind, Snapshot, TracerKind, WeaponKind};
-use kiln_core::{Rng, SurfaceKind};
-use kiln_render::{Decal, DecalKind, Light, ParticleKind, ParticleSprite};
+use nocturne_core::{Rng, SurfaceKind};
+use nocturne_render::{Decal, DecalKind, Light, ParticleKind, ParticleSprite};
 
 pub const MAX_PARTICLES: usize = 5000;
 pub const MAX_DECALS: usize = 300;

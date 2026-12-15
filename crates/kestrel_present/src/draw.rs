@@ -1,14 +1,14 @@
-//! Immediate-mode 2D drawing into a `kiln_render::UiDrawList`: shape primitives (thin lines, rounded rectangles,
+//! Immediate-mode 2D drawing into a `nocturne_render::UiDrawList`: shape primitives (thin lines, rounded rectangles,
 //! arcs, text) with a cheap vertex-alpha antialiasing feather (no MSAA, no shader change needed: the Solid quad's
 //! outer ring fades alpha 1 -> 0 across ~1 output pixel). Coordinates are OUTPUT pixels, +Y down, matching
-//! `UiVertex` (docs/kiln_render README section on `UiDrawList`).
+//! `UiVertex` (docs/nocturne_render README section on `UiDrawList`).
 //!
 //! A couple of primitives here (`circle`, `rounded_rect`) are not yet called by the current HUD screens but are
-//! part of the required primitive set (docs/WAVE3.md C) and are exercised by `kiln_lab`'s `--fx` demo.
+//! part of the required primitive set (docs/WAVE3.md C) and are exercised by `nocturne_lab`'s `--fx` demo.
 #![allow(dead_code)]
 
 use crate::font::Font;
-use kiln_render::{UiCmd, UiDrawList, UiTexture, UiVertex};
+use nocturne_render::{UiCmd, UiDrawList, UiTexture, UiVertex};
 
 pub type Rgba = [u8; 4];
 pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba {

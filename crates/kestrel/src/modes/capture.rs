@@ -15,7 +15,7 @@ use crate::script;
 use glam::{Mat4, Quat, Vec3};
 use glam::Vec2; // W4-W11
 use kestrel_proto::{Buttons, PlayerInput, SandboxCmd, WeaponKind, WeaponPhase};
-use kiln_render::*;
+use nocturne_render::*;
 use std::path::Path;
 
 pub fn write_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<(), String> {
@@ -47,7 +47,7 @@ pub fn step_tick(game: &mut Game, input: PlayerInput, cmds: Vec<SandboxCmd>) {
     game.cmds.extend(cmds);
     game.tick(input);
     let cam = game.player_camera(1.0, false).0;
-    game.presenter.update(kiln_core::SIM_DT, &cam, &game.snap);
+    game.presenter.update(nocturne_core::SIM_DT, &cam, &game.snap);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -95,7 +95,7 @@ fn level_camera(game: &Game, name: &str) -> Option<Camera> {
         return Some(Camera::look_at(eye, target, 65f32.to_radians())); // W4-W11
     } // W4-W11
     if name == "cam" {
-        if let Ok(v) = std::env::var("KILN_CAM") {
+        if let Ok(v) = std::env::var("NOCTURNE_CAM") {
             let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
             if n.len() >= 6 {
                 return Some(Camera::look_at(Vec3::new(n[0], n[1], n[2]), Vec3::new(n[3], n[4], n[5]), n.get(6).copied().unwrap_or(60.0).to_radians()));
@@ -182,7 +182,7 @@ fn capture_views(game: &mut Game, renderer: &mut Renderer, cli: &Cli, view_names
         // capture never shows a half-finished state (gives up after 60 s).
         let t_gi = std::time::Instant::now();
         while renderer.gi_pending() && t_gi.elapsed().as_secs_f32() < 60.0 {
-            let f = game.frame(renderer, 1.0, kiln_core::SIM_DT, 0.0, cam, (w, h));
+            let f = game.frame(renderer, 1.0, nocturne_core::SIM_DT, 0.0, cam, (w, h));
             let _ = renderer.render_to_rgba8(&f);
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -190,20 +190,20 @@ fn capture_views(game: &mut Game, renderer: &mut Renderer, cli: &Cli, view_names
         let mut transp_n = 0u32;
         let converge = cli.converge.max(1);
         for i in 0..converge {
-            let f = game.frame(renderer, 1.0, kiln_core::SIM_DT, 0.0, cam, (w, h));
+            let f = game.frame(renderer, 1.0, nocturne_core::SIM_DT, 0.0, cam, (w, h));
             let (_, st) = renderer.render_to_rgba8_with_stats(&f);
             if i >= 2 {
-                if let Some(ms) = st.passes.iter().find(|p| p.name == kiln_render::pass_names::TRANSPARENT).and_then(|p| p.gpu_ms) {
+                if let Some(ms) = st.passes.iter().find(|p| p.name == nocturne_render::pass_names::TRANSPARENT).and_then(|p| p.gpu_ms) {
                     transp_sum += ms;
                     transp_n += 1;
                 }
             }
         }
         let (px, st) = {
-            let f = game.frame(renderer, 1.0, kiln_core::SIM_DT, 0.0, cam, (w, h));
+            let f = game.frame(renderer, 1.0, nocturne_core::SIM_DT, 0.0, cam, (w, h));
             renderer.render_to_rgba8_with_stats(&f)
         };
-        let transp = st.passes.iter().find(|p| p.name == kiln_render::pass_names::TRANSPARENT).and_then(|p| p.gpu_ms);
+        let transp = st.passes.iter().find(|p| p.name == nocturne_render::pass_names::TRANSPARENT).and_then(|p| p.gpu_ms);
         println!(
             "  geometry {name}{suffix}: main view {:.3} M tris, all passes {:.2} M, {} draw calls, {} instances drawn / {} culled; particles {} decals {}; transparent {} ms gpu (last frame), {} ms mean of {} frames",
             st.triangles_main_view as f64 / 1e6,

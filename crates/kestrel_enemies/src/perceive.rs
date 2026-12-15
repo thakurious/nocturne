@@ -1,11 +1,11 @@
-//! Shared perception wiring on top of `kiln_ai::perception`: every machine owns one `Perceiver` tracking
+//! Shared perception wiring on top of `nocturne_ai::perception`: every machine owns one `Perceiver` tracking
 //! a single target id (the player). Sight uses `EnemyHost::line_clear` as its line-of-sight closure;
 //! hearing drains `EnemyHost::noises()` each tick. Tuning numbers (ranges, FOVs, rise/decay times) come
 //! from `docs/references/gameplay-ai-feel-level.md` section 4.2 (S13/S14), reconciled with
 //! `docs/WAVE3.md`'s machine health values; see `docs/guide-notes/wave3-machines.md`.
 
 use kestrel_proto::{EnemyHost, PlayerTarget, Vec3};
-use kiln_ai::perception::{AwarenessConfig, AwarenessState, HearingConfig, NoiseEvent, NoiseKind, Observer, Perceiver, SightConfig, SightTarget};
+use nocturne_ai::perception::{AwarenessConfig, AwarenessState, HearingConfig, NoiseEvent, NoiseKind, Observer, Perceiver, SightConfig, SightTarget};
 
 /// The only tracked id: every machine perceives exactly one target (the player).
 pub const PLAYER_ID: u32 = 1;

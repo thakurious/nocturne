@@ -6,8 +6,8 @@ use crate::ents::*;
 use glam::{Quat, Vec3};
 use kestrel_enemies::EnemySystem;
 use kestrel_proto::*;
-use kiln_core::{rng::splitmix64, Rng};
-use kiln_procgen::types::LevelDesc;
+use nocturne_core::{rng::splitmix64, Rng};
+use nocturne_procgen::types::LevelDesc;
 use std::time::Instant;
 
 pub struct World {

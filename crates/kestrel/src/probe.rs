@@ -7,7 +7,7 @@
 //! shell tests the level's static colliders (world-space boxes) and the terrain itself. Dynamic props are not probed.
 
 use glam::{Quat, Vec3};
-use kiln_core::{Heightfield, Obb};
+use nocturne_core::{Heightfield, Obb};
 
 pub struct StaticProbe {
     obbs: Vec<Obb>,
@@ -41,7 +41,7 @@ pub fn ray_obb(o: Vec3, d: Vec3, b: &Obb, max: f32) -> Option<f32> {
 }
 
 impl StaticProbe {
-    pub fn new(level: &kiln_procgen::LevelDesc) -> Self {
+    pub fn new(level: &nocturne_procgen::LevelDesc) -> Self {
         let obbs: Vec<Obb> = level.statics.iter().flat_map(|s| s.colliders.iter().copied()).collect();
         let radii = obbs.iter().map(|b| b.half.length()).collect();
         Self { obbs, radii, hf: level.heightfield.clone() }

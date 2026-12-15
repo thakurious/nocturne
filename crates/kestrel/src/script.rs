@@ -7,7 +7,7 @@
 
 use glam::{Vec2, Vec3};
 use kestrel_proto::{Buttons, EnemyKind, GameEvent, PlayerInput, SandboxCmd, Snapshot, WeaponKind, ENEMY_ID_BASE};
-use kiln_procgen::LevelDesc;
+use nocturne_procgen::LevelDesc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScriptKind {
@@ -161,17 +161,17 @@ impl Script {
         let mut ev = Vec::new();
         match self.kind {
             ScriptKind::FxExplosion if t % 300 == 6 => {
-                ev.push(GameEvent::Explosion { pos: ground(8.0, 0.0) + Vec3::Y * 0.12, radius: 5.0, strength: 1.0, surface: kiln_core::SurfaceKind::Concrete });
+                ev.push(GameEvent::Explosion { pos: ground(8.0, 0.0) + Vec3::Y * 0.12, radius: 5.0, strength: 1.0, surface: nocturne_core::SurfaceKind::Concrete });
             }
             ScriptKind::FxBarrel if t % 300 == 6 => {
-                ev.push(GameEvent::Explosion { pos: ground(8.0, 0.0) + Vec3::Y * 0.45, radius: 6.0, strength: 1.4, surface: kiln_core::SurfaceKind::Concrete });
+                ev.push(GameEvent::Explosion { pos: ground(8.0, 0.0) + Vec3::Y * 0.45, radius: 6.0, strength: 1.4, surface: nocturne_core::SurfaceKind::Concrete });
             }
             ScriptKind::FxSand if t >= 6 && (t - 6) % 4 == 0 && t < 40 => {
                 let r = (((t - 6) / 4) as f32 * 0.9 - 2.0).clamp(-2.5, 2.5);
-                ev.push(GameEvent::Impact { kind: kestrel_proto::ImpactKind::Bullet, pos: ground(7.0, r), normal: Vec3::Y, surface: kiln_core::SurfaceKind::Sand, target: kestrel_proto::EntityId::NONE, strength: 1.0 });
+                ev.push(GameEvent::Impact { kind: kestrel_proto::ImpactKind::Bullet, pos: ground(7.0, r), normal: Vec3::Y, surface: nocturne_core::SurfaceKind::Sand, target: kestrel_proto::EntityId::NONE, strength: 1.0 });
             }
             ScriptKind::FxDecals if t == 6 => {
-                use kiln_core::SurfaceKind as S;
+                use nocturne_core::SurfaceKind as S;
                 let rows = [(S::Concrete, kestrel_proto::ImpactKind::Bullet), (S::Metal, kestrel_proto::ImpactKind::Bullet), (S::Wood, kestrel_proto::ImpactKind::Bullet), (S::Sand, kestrel_proto::ImpactKind::Bullet), (S::Energy, kestrel_proto::ImpactKind::Plasma)];
                 for (i, (surface, kind)) in rows.iter().enumerate() {
                     eprintln!("[kestrel] fx_decals row {i} {:?} at {:?}", surface, ground(4.5, i as f32 * 0.7 - 1.4));
@@ -288,10 +288,10 @@ impl Script {
                 if t == 0 && self.kind == ScriptKind::Props && !self.spawned {
                     self.spawned = true;
                     // A stack in front of the player: crates, a barrel and an explosive barrel (prop kinds by index in prop_defs).
-                    let pick = |kinds: &[kiln_procgen::PropKind]| -> Vec<u16> {
+                    let pick = |kinds: &[nocturne_procgen::PropKind]| -> Vec<u16> {
                         kinds.iter().filter_map(|k| level.prop_defs.iter().position(|d| d.kind == *k).map(|i| i as u16)).collect()
                     };
-                    use kiln_procgen::PropKind as K;
+                    use nocturne_procgen::PropKind as K;
                     let kinds = pick(&[K::WoodCrate, K::MetalCrate, K::Barrel, K::ExplosiveBarrel, K::WoodCrate, K::ConcreteBlock, K::Pallet, K::WoodCrate]);
                     for (i, k) in kinds.iter().enumerate() {
                         let (row, col) = (i / 3, i % 3);
@@ -312,7 +312,7 @@ impl Script {
             ScriptKind::FxExplosion | ScriptKind::FxBarrel | ScriptKind::FxSand | ScriptKind::FxDecals => {}
             ScriptKind::FxConcrete | ScriptKind::FxMetal | ScriptKind::FxWood => {
                 if t == 0 && self.kind != ScriptKind::FxConcrete {
-                    let want = if self.kind == ScriptKind::FxMetal { kiln_procgen::PropKind::MetalCrate } else { kiln_procgen::PropKind::WoodCrate };
+                    let want = if self.kind == ScriptKind::FxMetal { nocturne_procgen::PropKind::MetalCrate } else { nocturne_procgen::PropKind::WoodCrate };
                     if let Some(k) = level.prop_defs.iter().position(|d| d.kind == want) {
                         cmds.push(SandboxCmd::SpawnProp { kind: k as u16, at: Some(at(8.0, 0.0) + Vec3::Y * 0.6) });
                     }
@@ -400,7 +400,7 @@ mod tests {
     /// W4-W3: the reload / fire scripts hit the rifle phases at deterministic ticks (used to place the review captures).
     #[test]
     fn rifle_scripts_hit_reload_and_shot_ticks() {
-        let level = kiln_procgen::generate_level(&kiln_procgen::LevelGenParams::fast());
+        let level = nocturne_procgen::generate_level(&nocturne_procgen::LevelGenParams::fast());
         let run = |name: &str, ticks: u64| -> (Option<(u64, u32)>, u64) {
             let mut s = parse(name).unwrap();
             let mut world = kestrel_sim::World::new(&level, 1);
@@ -444,7 +444,7 @@ mod tests {
 
     #[test]
     fn scripts_are_deterministic() {
-        let level = kiln_procgen::generate_level(&kiln_procgen::LevelGenParams::fast());
+        let level = nocturne_procgen::generate_level(&nocturne_procgen::LevelGenParams::fast());
         let snap = Snapshot::default();
         for info in SCRIPTS {
             let mut a = parse(info.name).unwrap();

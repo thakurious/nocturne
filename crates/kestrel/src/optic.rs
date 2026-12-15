@@ -6,7 +6,7 @@
 //! chosen eye position, drawn unlit and kept on the view axis so weapon sway cannot smear it.
 
 use glam::{Mat4, Vec3};
-use kiln_core::MeshData;
+use nocturne_core::MeshData;
 
 use crate::scene::VmAsset;
 
@@ -51,7 +51,7 @@ pub const AIM_HIDDEN_PART_NAME: &str = "vx9_aim_hidden";
 /// One loaded HX-2 optic with its sockets and optic-file data.
 #[derive(Clone, Debug)]
 pub struct OpticAsset {
-    pub model: kiln_asset::ImportedModel,
+    pub model: nocturne_asset::ImportedModel,
     pub mount: Vec3,
     pub ocular: Vec3,
     pub reticle: Vec3,
@@ -164,7 +164,7 @@ fn halton(mut i: u32, base: u32) -> f32 {
 }
 
 /// Sub-pixel TAA jitter in image pixels (x right, y down) for a native-resolution 8-frame sequence; mirrors
-/// `kiln_render::passes::taa::jitter_pixels` so the tiny reticle dot can cancel the jitter and stay sample-aligned.
+/// `nocturne_render::passes::taa::jitter_pixels` so the tiny reticle dot can cancel the jitter and stay sample-aligned.
 pub fn taa_jitter_pixels(frame_index: u32) -> glam::Vec2 {
     let i = frame_index % 8 + 1;
     glam::Vec2::new(halton(i, 2) - 0.5, halton(i, 3) - 0.5)
@@ -175,7 +175,7 @@ pub fn taa_jitter_pixels(frame_index: u32) -> glam::Vec2 {
 /// any of those files is missing or malformed so the caller can load the rifle without an optic.
 pub fn load_hx2(root: &std::path::Path) -> Result<OpticAsset, String> {
     let dir = root.join("weapons").join("vx9_attachments");
-    let mut model = kiln_asset::load_glb_file(&dir.join("hx2_low.glb")).map_err(|e| format!("hx2_low.glb: {e:?}"))?;
+    let mut model = nocturne_asset::load_glb_file(&dir.join("hx2_low.glb")).map_err(|e| format!("hx2_low.glb: {e:?}"))?;
     let sockets_text = std::fs::read_to_string(dir.join("attach_parts.json")).map_err(|e| format!("attach_parts.json: {e}"))?;
     let hx2 = object_after(&sockets_text, "hx2").map_err(|e| format!("attach_parts.json: {e}"))?;
     let sockets = object_after(hx2, "sockets").map_err(|e| format!("attach_parts.json hx2: {e}"))?;
@@ -200,7 +200,7 @@ pub fn load_hx2(root: &std::path::Path) -> Result<OpticAsset, String> {
     if !model.materials.iter().any(|m| m.name.contains("vx9_atlas")) {
         return Err("hx2_low.glb has no vx9_atlas material for its texture set".into());
     }
-    kiln_asset::attach_texture_set(&mut model, Some("vx9_atlas"), Some(albedo), Some(normal), Some(orm));
+    nocturne_asset::attach_texture_set(&mut model, Some("vx9_atlas"), Some(albedo), Some(normal), Some(orm));
 
     Ok(OpticAsset {
         model,

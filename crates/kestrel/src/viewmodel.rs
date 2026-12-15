@@ -17,7 +17,7 @@ use crate::spring::{smootherstep, Spring, Spring3};
 use crate::vx9_anim::{self, part_parent, rifle_part_poses, PartPose, ReloadKind, RifleAnimInput, RifleAnimPose, NO_SHOT};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use kestrel_proto::{GameEvent, PlayerView, Snapshot, WeaponKind, WeaponPhase};
-use kiln_render::{InstanceFlags, MeshInstance};
+use nocturne_render::{InstanceFlags, MeshInstance};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VmSettings {
@@ -1034,7 +1034,7 @@ mod tests {
         let parts = vx9_anim::PARTS
             .iter()
             .enumerate()
-            .map(|(i, p)| VmPart { name: format!("{VX9_PART_PREFIX}{}", p.name), mesh: kiln_render::MeshId(i as u32), material: kiln_render::MaterialId(0), local: Mat4::from_translation(p.pivot), emissive: 0.0, heats: false, hide_in_ads: false })
+            .map(|(i, p)| VmPart { name: format!("{VX9_PART_PREFIX}{}", p.name), mesh: nocturne_render::MeshId(i as u32), material: nocturne_render::MaterialId(0), local: Mat4::from_translation(p.pivot), emissive: 0.0, heats: false, hide_in_ads: false })
             .collect();
         VmAsset { parts, muzzle: Vec3::new(0.0, 0.0, -0.522), length: 0.962, scale: 1.0, sight_center: Vec3::new(0.0, 0.062, 0.021), ..Default::default() }
     }
@@ -1237,8 +1237,8 @@ mod tests {
         static MODEL: std::sync::OnceLock<W3bModel> = std::sync::OnceLock::new();
         MODEL.get_or_init(|| {
             let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/weapons/vx9_next");
-            let model = kiln_asset::load_glb_file(&dir.join("vx9_low.glb")).expect("load vx9_low.glb");
-            let spec = kiln_asset::parse_parts_pose_json(&std::fs::read_to_string(dir.join("vx9_parts.json")).expect("read vx9_parts.json")).expect("parse vx9_parts.json");
+            let model = nocturne_asset::load_glb_file(&dir.join("vx9_low.glb")).expect("load vx9_low.glb");
+            let spec = nocturne_asset::parse_parts_pose_json(&std::fs::read_to_string(dir.join("vx9_parts.json")).expect("read vx9_parts.json")).expect("parse vx9_parts.json");
             let mut parts = Vec::new();
             let mut bbox = std::collections::HashMap::new();
             for (i, p) in model.parts.iter().enumerate() {
@@ -1251,8 +1251,8 @@ mod tests {
                 bbox.insert(p.name.clone(), (lo, hi));
                 parts.push(VmPart {
                     name: format!("{VX9_PART_PREFIX}{}", p.name),
-                    mesh: kiln_render::MeshId(i as u32),
-                    material: kiln_render::MaterialId(0),
+                    mesh: nocturne_render::MeshId(i as u32),
+                    material: nocturne_render::MaterialId(0),
                     local: p.local.matrix(),
                     emissive: 0.0,
                     heats: false,
@@ -1478,7 +1478,7 @@ mod tests {
 
     struct W3cPart {
         name: String,
-        mesh: kiln_core::MeshData,
+        mesh: nocturne_core::MeshData,
         local: Mat4,
         hide_in_ads: bool,
     }
@@ -1508,8 +1508,8 @@ mod tests {
                 parts.push(W3cPart { name: d.name.clone(), mesh: d.mesh.clone(), local: d.local, hide_in_ads: d.hide_in_ads });
                 vparts.push(VmPart {
                     name: d.name.clone(),
-                    mesh: kiln_render::MeshId(i as u32),
-                    material: kiln_render::MaterialId(0),
+                    mesh: nocturne_render::MeshId(i as u32),
+                    material: nocturne_render::MaterialId(0),
                     local: d.local,
                     emissive: d.emissive,
                     heats: false,
@@ -1578,7 +1578,7 @@ mod tests {
         (root, out)
     }
 
-    fn w3c_visible_bvh(model: &W3cModel, vm: &Viewmodel, hip: &HipPose, pose: &VmPose, include_reticle: bool) -> (kiln_trace::MeshBvh, (Vec<Vec3>, Vec<Vec3>)) {
+    fn w3c_visible_bvh(model: &W3cModel, vm: &Viewmodel, hip: &HipPose, pose: &VmPose, include_reticle: bool) -> (nocturne_trace::MeshBvh, (Vec<Vec3>, Vec<Vec3>)) {
         let (_, mats) = w3c_view_parts(model, vm, hip, pose);
         let mut positions: Vec<[f32; 3]> = Vec::new();
         let mut indices: Vec<u32> = Vec::new();
@@ -1600,7 +1600,7 @@ mod tests {
                 indices.push(base + idx);
             }
         }
-        (kiln_trace::MeshBvh::build(&positions, &indices), (vec![lo], vec![hi]))
+        (nocturne_trace::MeshBvh::build(&positions, &indices), (vec![lo], vec![hi]))
     }
 
     fn w3c_screen_ray(x: f32, y: f32) -> Vec3 {
@@ -1696,7 +1696,7 @@ mod tests {
                         let Some(local) = w3c_part_local(model, &vm, &pose, pi) else { continue };
                         let m = root * local;
                         let pos: Vec<[f32; 3]> = part.mesh.positions.iter().map(|p| m.transform_point3(Vec3::from_array(*p)).to_array()).collect();
-                        let pb = kiln_trace::MeshBvh::build(&pos, &part.mesh.indices);
+                        let pb = nocturne_trace::MeshBvh::build(&pos, &part.mesh.indices);
                         if pb.intersect(Vec3::ZERO, dir, 1e-4, 5.0).is_some() { who = part.name.clone(); break; }
                     }
                     hits.push(format!("({ix},{iy}) at t={:.4} part {who}", hit.0.t));
@@ -1891,8 +1891,8 @@ mod tests {
         for (i, d) in draw.iter().enumerate() {
             vparts.push(VmPart {
                 name: d.name.clone(),
-                mesh: kiln_render::MeshId(i as u32),
-                material: kiln_render::MaterialId(0),
+                mesh: nocturne_render::MeshId(i as u32),
+                material: nocturne_render::MaterialId(0),
                 local: d.local,
                 emissive: d.emissive,
                 heats: false,
@@ -1954,16 +1954,16 @@ mod tests {
         };
         let rest = VmPose { mag_visible: true, ..Default::default() };
         let mut vm = Viewmodel::new();
-        assert!(out(&mut vm, &hip, &rest).iter().all(|i| i.mesh != kiln_render::MeshId(model.reticle_index as u32)), "reticle must be hidden at hip");
+        assert!(out(&mut vm, &hip, &rest).iter().all(|i| i.mesh != nocturne_render::MeshId(model.reticle_index as u32)), "reticle must be hidden at hip");
         // 0.6 is the gate: with the optic already on the axis, at or below it the reticle is not drawn.
         let mut centered = hip;
         centered.hip = centered.ads;
         vm.aim = Spring::new(0.6);
-        assert!(out(&mut vm, &centered, &rest).iter().all(|i| i.mesh != kiln_render::MeshId(model.reticle_index as u32)), "reticle hidden at aim_blend 0.6");
+        assert!(out(&mut vm, &centered, &rest).iter().all(|i| i.mesh != nocturne_render::MeshId(model.reticle_index as u32)), "reticle hidden at aim_blend 0.6");
         vm.aim = Spring::new(0.61);
         vm.render_frame = 0;
         let drawn = out(&mut vm, &centered, &rest);
-        let ret = drawn.iter().find(|i| i.mesh == kiln_render::MeshId(model.reticle_index as u32)).expect("reticle visible above 0.6");
+        let ret = drawn.iter().find(|i| i.mesh == nocturne_render::MeshId(model.reticle_index as u32)).expect("reticle visible above 0.6");
         assert!(ret.flags.contains(InstanceFlags::UNLIT), "reticle must be unlit");
         assert!(ret.emissive > 0.0, "reticle must be emissive");
         // Fixed on the view axis (within the sub-pixel TAA-jitter snap of one pixel).
@@ -1982,16 +1982,16 @@ mod tests {
         let mut small_sway = rest;
         small_sway.pos = Vec3::new(0.004, 0.0, 0.0);
         vm.render_frame = 0;
-        let ret_small = out(&mut vm, &hip, &small_sway).into_iter().find(|i| i.mesh == kiln_render::MeshId(model.reticle_index as u32)).expect("reticle visible within eye box");
+        let ret_small = out(&mut vm, &hip, &small_sway).into_iter().find(|i| i.mesh == nocturne_render::MeshId(model.reticle_index as u32)).expect("reticle visible within eye box");
         assert!(mat_diff(ret_small.transform, snapped) < 1e-5, "reticle unchanged by weapon sway");
         assert!((ret_small.emissive - crate::optic::RETICLE_BRIGHTNESS).abs() < 1e-3, "full brightness inside eye box");
         let mut big_sway = rest;
         big_sway.pos = Vec3::new(0.020, 0.0, 0.0);
-        assert!(out(&mut vm, &hip, &big_sway).iter().all(|i| i.mesh != kiln_render::MeshId(model.reticle_index as u32)), "reticle must fade out beyond the window radius");
+        assert!(out(&mut vm, &hip, &big_sway).iter().all(|i| i.mesh != nocturne_render::MeshId(model.reticle_index as u32)), "reticle must fade out beyond the window radius");
         // Brightness does not depend on scene lighting: emissive equals the part's fixed unlit value times opacity.
         let mut mid_sway = rest;
         mid_sway.pos = Vec3::new(0.0135, 0.0, 0.0);
-        let ret_mid = out(&mut vm, &hip, &mid_sway).into_iter().find(|i| i.mesh == kiln_render::MeshId(model.reticle_index as u32)).expect("reticle fading near the window edge");
+        let ret_mid = out(&mut vm, &hip, &mid_sway).into_iter().find(|i| i.mesh == nocturne_render::MeshId(model.reticle_index as u32)).expect("reticle fading near the window edge");
         assert!(ret_mid.emissive > 0.0 && ret_mid.emissive < ret_small.emissive, "reticle should fade toward the window edge: {}", ret_mid.emissive);
         let _ = (&s, &hip);
     }

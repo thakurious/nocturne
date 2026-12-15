@@ -7,7 +7,7 @@ use crate::util::finite3;
 use crate::world::World;
 use crate::HeadlessReport;
 use kestrel_proto::*;
-use kiln_procgen::types::LevelDesc;
+use nocturne_procgen::types::LevelDesc;
 use std::collections::BTreeMap;
 
 pub fn event_name(e: &GameEvent) -> &'static str {

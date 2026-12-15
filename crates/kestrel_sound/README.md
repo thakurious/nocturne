@@ -1,7 +1,7 @@
 # kestrel_sound
 
 Turns simulation events and snapshots into sound: one-shots, ambient loops, the listener pose, acoustic enclosure,
-combat-aware ducking and the adaptive music intensity. Built on `kiln_audio`; deterministic in the seed given to
+combat-aware ducking and the adaptive music intensity. Built on `nocturne_audio`; deterministic in the seed given to
 `SoundDirector::new` (variant selection, pitch, gain jitter and propagation delay all come from seeded RNG).
 
 ## Modules
@@ -22,7 +22,7 @@ combat-aware ducking and the adaptive music intensity. Built on `kiln_audio`; de
 | `SoundDirector::set_paused` | `pub fn set_paused(&mut self, paused: bool)` | Pause/resume the mix and loops. |
 | `SoundDirector::paused` | `pub fn paused(&self) -> bool` | Read whether the director is paused. |
 | `SoundDirector::engine` | `pub fn engine(&mut self) -> &mut AudioEngine` | Access the underlying engine (e.g. to render offline or stop voices). |
-| `SoundDirector::music` | `pub fn music(&mut self) -> &mut kiln_audio::MusicDirector` | Enable music and drive intensity/stingers (music starts disabled). |
+| `SoundDirector::music` | `pub fn music(&mut self) -> &mut nocturne_audio::MusicDirector` | Enable music and drive intensity/stingers (music starts disabled). |
 | `SoundDirector::set_enclosure` | `pub fn set_enclosure(&mut self, amount: Option<f32>)` | Override the 0..1 enclosure estimate (container/bunker vs open desert). |
 | `SoundDirector::combat` | `pub fn combat(&self) -> CombatState` | Read the combat-state machine that drives ducking and music intensity. |
 | `Category` | `pub enum Category` | Sound cue category (weapon, enemy shot, impact, footstep, prop, explosion...). |
@@ -41,7 +41,7 @@ combat-aware ducking and the adaptive music intensity. Built on `kiln_audio`; de
 - The event map, cue presets and layers cover the current `GameEvent` variants only; new events need entries in `map.rs`.
 - Enclosure is an estimate from the snapshot (prop counts) unless overridden; there is no room/portal system.
 - `SoundDirector::new` synthesises and registers the full bank (slow); do not call per frame or per world reset.
-- Maximum real voices is fixed by `kiln_audio::AudioConfig` (48 by default); the director caps ambient loops by kind.
+- Maximum real voices is fixed by `nocturne_audio::AudioConfig` (48 by default); the director caps ambient loops by kind.
 - No wall-clock time in the director; determinism requires passing the same seed and event timeline.
 
 ## Game-specific vs general

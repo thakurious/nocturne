@@ -32,9 +32,9 @@ import urllib.parse
 import urllib.request
 
 API = "https://api.polyhaven.com"
-USER_AGENT = "kiln-asset-fetch/0.1"
-# Downloads land here; set KILN_FETCH_RAW to keep another task's downloads apart.
-RAW_ROOT = os.environ.get("KILN_FETCH_RAW", "/data/kestrel-scratch/w4-W6/raw")
+USER_AGENT = "nocturne-asset-fetch/0.1"
+# Downloads land here; set NOCTURNE_FETCH_RAW to keep another task's downloads apart.
+RAW_ROOT = os.environ.get("NOCTURNE_FETCH_RAW", "/data/kestrel-scratch/w4-W6/raw")
 # R is the workspace root: tools/ lives directly under it.
 WORKSPACE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROPS_DIR = os.path.join(WORKSPACE, "assets", "props")

@@ -7,9 +7,9 @@ use std::time::Instant;
 
 use kestrel_proto::*;
 use kestrel_sound::{machine_part, SoundDirector};
-use kiln_audio::analysis::{self, report};
-use kiln_audio::{write_wav, AudioEngine};
-use kiln_core::Vec3;
+use nocturne_audio::analysis::{self, report};
+use nocturne_audio::{write_wav, AudioEngine};
+use nocturne_core::Vec3;
 
 const SR: u32 = 48_000;
 const DT: f32 = 1.0 / 60.0;

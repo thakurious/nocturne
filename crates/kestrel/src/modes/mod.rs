@@ -9,8 +9,8 @@ use crate::assets;
 use crate::cli::Cli;
 use crate::game::{Game, GameSettings};
 use kestrel_sound::SoundDirector;
-use kiln_procgen::{LevelDesc, LevelGenParams};
-use kiln_render::Renderer;
+use nocturne_procgen::{LevelDesc, LevelGenParams};
+use nocturne_render::Renderer;
 
 pub const DEFAULT_SEED: u64 = 0x4B45_5354;
 
@@ -20,7 +20,7 @@ pub fn generate_level(texture_size: u32, seed: Option<u64>) -> LevelDesc {
     if let Some(s) = seed {
         params.seed = s;
     }
-    let level = kiln_procgen::generate_level(&params);
+    let level = nocturne_procgen::generate_level(&params);
     eprintln!("[kestrel] generate_level: {:.2} s (seed {:#x}, textures {texture_size})", t0.elapsed().as_secs_f32(), level.seed);
     level
 }

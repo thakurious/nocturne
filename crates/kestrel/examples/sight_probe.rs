@@ -2,11 +2,11 @@
 //! along the bore, the opening in the rear sight, and the top centre of the front post. No GPU needed.
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
-use kiln_asset::{load_glb_file, parse_parts_pose_json};
-use kiln_trace::MeshBvh;
+use nocturne_asset::{load_glb_file, parse_parts_pose_json};
+use nocturne_trace::MeshBvh;
 use std::path::PathBuf;
 
-fn posed_positions(p: &kiln_asset::ImportedPart, delta: &Mat4) -> Vec<[f32; 3]> {
+fn posed_positions(p: &nocturne_asset::ImportedPart, delta: &Mat4) -> Vec<[f32; 3]> {
     let m = *delta * p.local.matrix();
     p.mesh.positions.iter().map(|q| m.transform_point3(Vec3::from_array(*q)).to_array()).collect()
 }

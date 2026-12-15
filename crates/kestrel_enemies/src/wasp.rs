@@ -1,4 +1,4 @@
-//! Wasp (hover drone). Flight model: `kiln_ai::steering::Vehicle3` (thrust-limited accel, turn-rate
+//! Wasp (hover drone). Flight model: `nocturne_ai::steering::Vehicle3` (thrust-limited accel, turn-rate
 //! limited heading) plus whisker obstacle probes and separation from other Wasps; banking/bob/altitude
 //! band from `docs/references/gameplay-ai-feel-level.md` Brief 3.5. States: Patrol -> Investigate ->
 //! Engage (strafe + burst fire) -> Reposition (break LOS when hurt) -> dies into debris immediately
@@ -8,9 +8,9 @@ use crate::geom::{compose, look_rotation, Spring1};
 use crate::parts::PartTables;
 use crate::perceive::{self, PLAYER_ID};
 use kestrel_proto::{EnemyHost, EnemyKind, EntityId, EntityView, GameEvent, LightView, ProjectileKind, Vec3};
-use kiln_ai::perception::{AwarenessState, Perceiver};
-use kiln_ai::steering::{predictive_avoid, pursue, Arbiter, Neighbor, Strafe, StrafeParams, Vehicle3, WhiskerParams, Whiskers};
-use kiln_core::{Quat, Rng, Transform};
+use nocturne_ai::perception::{AwarenessState, Perceiver};
+use nocturne_ai::steering::{predictive_avoid, pursue, Arbiter, Neighbor, Strafe, StrafeParams, Vehicle3, WhiskerParams, Whiskers};
+use nocturne_core::{Quat, Rng, Transform};
 
 pub const MAX_HEALTH: f32 = 40.0;
 const CRUISE_SPEED: f32 = 7.0;
@@ -92,7 +92,7 @@ impl Wasp {
             yaw: 0.0,
             roll: Spring1::default(),
             pitch: Spring1::default(),
-            bob_phase: kiln_core::rng::hash01(id.0, 0, 0xB0B) * std::f32::consts::TAU,
+            bob_phase: nocturne_core::rng::hash01(id.0, 0, 0xB0B) * std::f32::consts::TAU,
             eye_yaw: 0.0,
             eye_pitch: 0.0,
             state: State::Patrol,
@@ -222,18 +222,18 @@ impl Wasp {
                 } else {
                     let p = flat(pts[self.patrol_idx % pts.len()]);
                     if (self.pos - p).length() < 3.0 {
-                        kiln_ai::steering::seek(self.pos, p, move_speed * 0.5)
+                        nocturne_ai::steering::seek(self.pos, p, move_speed * 0.5)
                     } else {
-                        kiln_ai::steering::seek(self.pos, p, move_speed)
+                        nocturne_ai::steering::seek(self.pos, p, move_speed)
                     }
                 }
             }
             State::Investigate => {
                 let p = flat(perceive::search_point(&self.perceiver).unwrap_or(target.pos));
-                kiln_ai::steering::arrive(self.pos, p, move_speed, 6.0, dt)
+                nocturne_ai::steering::arrive(self.pos, p, move_speed, 6.0, dt)
             }
             State::Engage => self.strafe.desired(self.pos, target.pos, &StrafeParams { min_range: 12.0, max_range: 28.0, speed: STRAFE_SPEED, switch_min: 1.5, switch_max: 3.0 }, dt),
-            State::Reposition => kiln_ai::steering::flee(self.pos, flat(target.pos), CRUISE_SPEED),
+            State::Reposition => nocturne_ai::steering::flee(self.pos, flat(target.pos), CRUISE_SPEED),
         };
         arb.add(1, 1.0, goal_h);
 
@@ -252,7 +252,7 @@ impl Wasp {
             band *= 1.3; // climb to break line of sight when hurt
         }
         let target_y = ground + band + self.hover_bob();
-        let vy = kiln_ai::steering::hover_altitude(self.pos.y, target_y, 3.0, 6.0);
+        let vy = nocturne_ai::steering::hover_altitude(self.pos.y, target_y, 3.0, 6.0);
         Vec3::new(resolved.x, vy, resolved.z)
     }
 

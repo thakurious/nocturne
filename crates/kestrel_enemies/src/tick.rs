@@ -1,4 +1,4 @@
-//! Tick (hexapod walker). Body follows the nav grid via `kiln_ai::nav::PathFollower`; the six legs are
+//! Tick (hexapod walker). Body follows the nav grid via `nocturne_ai::nav::PathFollower`; the six legs are
 //! placed procedurally: predictive, velocity-adjusted foot "homes" (Blueprint Bin
 //! `animate-characters/procedural-animation`, PhilS94 spider-IK: schedule a step when a planted foot
 //! drifts too far from a moving home point) raycast onto the real ground, alternating tripod gait
@@ -10,9 +10,9 @@ use crate::geom::{compose, two_bone_ik, Spring1, SpringAngle};
 use crate::parts::PartTables;
 use crate::perceive::{self, PLAYER_ID};
 use kestrel_proto::{EnemyHost, EnemyKind, EntityId, EntityView, GameEvent, TracerKind, Vec3};
-use kiln_ai::nav::{FollowParams, PathFollower};
-use kiln_ai::perception::{AwarenessState, Perceiver};
-use kiln_core::{Quat, Rng, Transform};
+use nocturne_ai::nav::{FollowParams, PathFollower};
+use nocturne_ai::perception::{AwarenessState, Perceiver};
+use nocturne_core::{Quat, Rng, Transform};
 
 pub const MAX_HEALTH: f32 = 90.0;
 const WALK_SPEED: f32 = 3.0;
@@ -43,7 +43,7 @@ const CONTACT_RADIUS: f32 = 1.3;
 const POUNCE_DAMAGE: f32 = 22.0;
 const BURST_DAMAGE: f32 = 6.0;
 
-/// hip0..hip5 go FL, ML, BL, BR, MR, FR (see `kiln_procgen::meshkit::kit::machines::walker`'s doc
+/// hip0..hip5 go FL, ML, BL, BR, MR, FR (see `nocturne_procgen::meshkit::kit::machines::walker`'s doc
 /// comment); the alternating tripod groups are the two sets that form a stable triangle each.
 const GROUP_A: [usize; 3] = [0, 4, 2]; // front-left, middle-right, back-left
 const GROUP_B: [usize; 3] = [5, 1, 3]; // front-right, middle-left, back-right
@@ -228,7 +228,7 @@ impl Tick {
         self.decide(host, aw, gain > 0.0, &target, passive, dt);
         let mut desired_xz = self.locomote(host, dt);
         if desired_xz != Vec3::ZERO && !neighbours.is_empty() {
-            let sep = kiln_ai::steering::separation(self.pos, neighbours.iter().copied(), 1.6, self.current_speed());
+            let sep = nocturne_ai::steering::separation(self.pos, neighbours.iter().copied(), 1.6, self.current_speed());
             desired_xz = (desired_xz + sep).clamp_length_max(self.current_speed());
         }
         self.integrate_body(host, parts, desired_xz, dt);
@@ -307,10 +307,10 @@ impl Tick {
         }
         let speed = self.current_speed() ;
         let out = self.follower.update(None, self.pos, speed, dt);
-        if out.status == kiln_ai::nav::FollowStatus::Idle || out.status == kiln_ai::nav::FollowStatus::Arrived {
+        if out.status == nocturne_ai::nav::FollowStatus::Idle || out.status == nocturne_ai::nav::FollowStatus::Arrived {
             return Vec3::ZERO;
         }
-        kiln_ai::steering::follow_path(self.pos, &out, speed, 4.0, dt)
+        nocturne_ai::steering::follow_path(self.pos, &out, speed, 4.0, dt)
     }
 
     fn current_speed(&self) -> f32 {

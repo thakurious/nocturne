@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-kiln_core = { workspace = true }
-kiln_audio = { workspace = true }
+nocturne_core = { workspace = true }
+nocturne_audio = { workspace = true }
 kestrel_proto = { workspace = true }
 glam = { workspace = true }

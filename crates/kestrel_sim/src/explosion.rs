@@ -8,8 +8,8 @@ use crate::util::*;
 use glam::Vec3;
 use kestrel_enemies::EnemySystem;
 use kestrel_proto::*;
-use kiln_core::SurfaceKind;
-use kiln_physics::{ColliderRef, QueryFilter};
+use nocturne_core::SurfaceKind;
+use nocturne_physics::{ColliderRef, QueryFilter};
 
 const MAX_BODIES_PER_BLAST: usize = 64;
 
@@ -38,7 +38,7 @@ impl Core {
                 clear += 1;
                 continue;
             }
-            if self.phys.raycast(kiln_core::Ray::new(centre, d / l), l - 0.05, QueryFilter::statics_only()).is_none() {
+            if self.phys.raycast(nocturne_core::Ray::new(centre, d / l), l - 0.05, QueryFilter::statics_only()).is_none() {
                 clear += 1;
             }
         }
@@ -47,7 +47,7 @@ impl Core {
 
     pub fn explode_now(&mut self, enemies: &mut EnemySystem, pos: Vec3, radius: f32, strength: f32, by_player: bool, owner: EntityId) {
         self.stats.explosions += 1;
-        let surface = match self.phys.raycast(kiln_core::Ray::new(pos + Vec3::Y * 0.3, -Vec3::Y), 2.5, QueryFilter::all()) {
+        let surface = match self.phys.raycast(nocturne_core::Ray::new(pos + Vec3::Y * 0.3, -Vec3::Y), 2.5, QueryFilter::all()) {
             Some(h) => h.surface,
             None => SurfaceKind::Sand,
         };
@@ -59,7 +59,7 @@ impl Core {
         // ---- rigid bodies
         let mut found = Vec::new();
         self.phys.overlap_sphere(pos, radius, QueryFilter::bodies_only(), &mut found);
-        let mut cand: Vec<(f32, kiln_physics::BodyHandle)> = Vec::new();
+        let mut cand: Vec<(f32, nocturne_physics::BodyHandle)> = Vec::new();
         for c in found {
             let ColliderRef::Body(h) = c else { continue };
             let Some(b) = self.phys.body(h) else { continue };

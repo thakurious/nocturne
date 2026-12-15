@@ -10,8 +10,8 @@
 use glam::{Quat, Vec3};
 use kestrel_enemies::EnemySystem;
 use kestrel_proto::{EnemyHost, EnemyKind, EntityId, GameEvent, HostHit, Model, Noise, PlayerTarget, ProjectileKind, SurfaceKind, TracerKind};
-use kiln_core::Heightfield;
-use kiln_procgen::level::builder::{build_parts, Builder};
+use nocturne_core::Heightfield;
+use nocturne_procgen::level::builder::{build_parts, Builder};
 use std::collections::HashMap;
 
 struct FlatHost {
@@ -82,7 +82,7 @@ impl EnemyHost for FlatHost {
     fn emit(&mut self, _ev: GameEvent) {}
 }
 
-fn real_part_library() -> kiln_procgen::types::PartLibrary {
+fn real_part_library() -> nocturne_procgen::types::PartLibrary {
     let mut b = Builder {
         hf: Heightfield::new_flat(3, 3, 1.0, Vec3::ZERO),
         mats: Vec::new(),
@@ -105,7 +105,7 @@ fn main() {
     let foot_part = parts.assemblies["walker"].iter().position(|p| p.name == "foot").unwrap() as u16;
     let body_part = parts.assemblies["walker"].iter().position(|p| p.name == "body").unwrap() as u16;
     // Resolved by name, never assumed positional order: the asset authors the rotors *before*
-    // pod/frame/eye/gun inside `kiln_procgen::meshkit::kit::machines::drone()` (a rotor loop runs ahead
+    // pod/frame/eye/gun inside `nocturne_procgen::meshkit::kit::machines::drone()` (a rotor loop runs ahead
     // of the body parts), so "pod" is NOT part index 0 in the real library. `kestrel_enemies` itself
     // never assumes this (every lookup goes through `PartTables`/`Assembly::model` by name); this
     // example's first draft got it wrong by hardcoding `part == 0`, which actually matched "rotor0" and

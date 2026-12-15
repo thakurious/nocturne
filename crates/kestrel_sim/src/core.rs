@@ -10,12 +10,12 @@ use crate::weapons::Weapons;
 use glam::{Quat, Vec2, Vec3};
 use kestrel_enemies::EnemySystem;
 use kestrel_proto::*;
-use kiln_ai::nav::{NavGrid, NavParams};
-use kiln_core::{Obb, Rng, SurfaceKind};
-use kiln_physics::*;
-use kiln_procgen::types::{self as pg, LevelDesc, PropKind, PropShape};
+use nocturne_ai::nav::{NavGrid, NavParams};
+use nocturne_core::{Obb, Rng, SurfaceKind};
+use nocturne_physics::*;
+use nocturne_procgen::types::{self as pg, LevelDesc, PropKind, PropShape};
 
-pub const TICK_DT: f32 = kiln_core::SIM_DT;
+pub const TICK_DT: f32 = nocturne_core::SIM_DT;
 pub const MAX_PROPS: u32 = 400;
 pub const MAX_DEBRIS: usize = 260;
 pub const MAX_BODIES: usize = 1200;
@@ -151,7 +151,7 @@ pub struct Core {
     pub nav_stats: std::cell::Cell<(u32, u32, f32, f32)>,
     /// Node expansions left for machine path queries this tick.
     pub path_pool: std::cell::Cell<u32>,
-    pub path_search: std::cell::RefCell<kiln_ai::nav::PathSearch>,
+    pub path_search: std::cell::RefCell<nocturne_ai::nav::PathSearch>,
     /// Goal cells (2 m buckets) whose search failed or ran out of budget recently, with their expiry time.
     pub path_fail: std::cell::RefCell<Vec<((i32, i32), f32)>>,
     /// Used by `load`: the next allocated id is this one (restores saved entity ids).
@@ -312,7 +312,7 @@ impl Core {
             prof: [0.0; 8],
             nav_stats: std::cell::Cell::new((0, 0, 0.0, 0.0)),
             path_pool: std::cell::Cell::new(0),
-            path_search: std::cell::RefCell::new(kiln_ai::nav::PathSearch::new()),
+            path_search: std::cell::RefCell::new(nocturne_ai::nav::PathSearch::new()),
             path_fail: std::cell::RefCell::new(Vec::new()),
             force_id: None,
         };
@@ -496,7 +496,7 @@ impl Core {
     // ------------------------------------------------------------------ queries
 
     pub fn ray_world(&self, from: Vec3, dir: Vec3, max_t: f32) -> Option<RayHit> {
-        self.phys.raycast(kiln_core::Ray::new(from, dir), max_t, QueryFilter::all())
+        self.phys.raycast(nocturne_core::Ray::new(from, dir), max_t, QueryFilter::all())
     }
 
     /// Nearest of world geometry, props and machines along a player shot (with a small near-miss allowance for

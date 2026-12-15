@@ -1,23 +1,23 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/kiln_core",
-    "crates/kiln_physics",
-    "crates/kiln_audio",
-    "crates/kiln_procgen",
-    "crates/kiln_ai",
-    "crates/kiln_render",
+    "crates/nocturne_core",
+    "crates/nocturne_physics",
+    "crates/nocturne_audio",
+    "crates/nocturne_procgen",
+    "crates/nocturne_ai",
+    "crates/nocturne_render",
     "crates/kestrel",
-    "crates/kiln_lab",
-    "crates/kiln_asset",
+    "crates/nocturne_lab",
+    "crates/nocturne_asset",
     "crates/kestrel_proto",
     "crates/kestrel_enemies",
     "crates/kestrel_sim",
     "crates/kestrel_present",
     "crates/kestrel_sound",
-    "crates/kiln_fluid",
-    "crates/kiln_samples",
-    "crates/kiln_trace",
+    "crates/nocturne_fluid",
+    "crates/nocturne_samples",
+    "crates/nocturne_trace",
 ]
 
 [workspace.package]
@@ -29,7 +29,7 @@ license = "MIT"
 # Allowed third-party crates are platform plumbing only (window, GPU API, audio device, vector math, PNG encode).
 # Do NOT add physics / audio-engine / noise / ECS / UI / font / asset crates.
 # Since wave 4 (docs/ROADMAP.md section 2) established libraries may be adopted where listed there; each one is
-# added to the crate that needs it, behind an engine interface (first: meshopt in kiln_asset for detail levels).
+# added to the crate that needs it, behind an engine interface (first: meshopt in nocturne_asset for detail levels).
 # (`png` is also used to DECODE textures of imported models since wave 3; JSON and glTF parsing are our own code.)
 [workspace.dependencies]
 glam = { version = "0.34", features = ["bytemuck"] }
@@ -39,20 +39,20 @@ winit = "0.30"
 cpal = "0.18"
 pollster = "1"
 png = "0.18"
-kiln_core = { path = "crates/kiln_core" }
-kiln_physics = { path = "crates/kiln_physics" }
-kiln_audio = { path = "crates/kiln_audio" }
-kiln_procgen = { path = "crates/kiln_procgen" }
-kiln_ai = { path = "crates/kiln_ai" }
-kiln_render = { path = "crates/kiln_render" }
-kiln_asset = { path = "crates/kiln_asset" }
+nocturne_core = { path = "crates/nocturne_core" }
+nocturne_physics = { path = "crates/nocturne_physics" }
+nocturne_audio = { path = "crates/nocturne_audio" }
+nocturne_procgen = { path = "crates/nocturne_procgen" }
+nocturne_ai = { path = "crates/nocturne_ai" }
+nocturne_render = { path = "crates/nocturne_render" }
+nocturne_asset = { path = "crates/nocturne_asset" }
 kestrel_proto = { path = "crates/kestrel_proto" }
 kestrel_enemies = { path = "crates/kestrel_enemies" }
 kestrel_sim = { path = "crates/kestrel_sim" }
 kestrel_present = { path = "crates/kestrel_present" }
 kestrel_sound = { path = "crates/kestrel_sound" }
-kiln_fluid = { path = "crates/kiln_fluid" }
-kiln_trace = { path = "crates/kiln_trace" }
+nocturne_fluid = { path = "crates/nocturne_fluid" }
+nocturne_trace = { path = "crates/nocturne_trace" }
 
 # One profile for everything: always build/test/run with --release.
 [profile.release]

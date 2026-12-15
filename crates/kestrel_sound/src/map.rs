@@ -7,10 +7,10 @@
 //! explosions and player damage outrank footsteps, prop clatter and distant loops.
 
 use kestrel_proto::{EnemyKind, ImpactKind, ProjectileKind, WeaponKind};
-use kiln_audio::{Bus, SoundKind};
-use kiln_core::SurfaceKind;
+use nocturne_audio::{Bus, SoundKind};
+use nocturne_core::SurfaceKind;
 
-/// Speed of sound used for propagation delay. Matches `kiln_audio::voice::SPEED_OF_SOUND`.
+/// Speed of sound used for propagation delay. Matches `nocturne_audio::voice::SPEED_OF_SOUND`.
 pub const SPEED_OF_SOUND: f32 = 343.0;
 
 /// Priority bands. Each category lives inside one band so a burst of one kind cannot bury another.

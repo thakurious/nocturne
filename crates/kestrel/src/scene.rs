@@ -1,6 +1,6 @@
 //! The GPU side of the level: meshes, materials, static instances, scatter, level lights (with lamp flicker), named
 //! views and the bench route, plus the lookup tables that turn the simulation's `Model` into mesh and material ids.
-//! Ported from `kiln_lab/src/levelscene.rs` (which stays the render lab's copy); the differences are that dynamic props
+//! Ported from `nocturne_lab/src/levelscene.rs` (which stays the render lab's copy); the differences are that dynamic props
 //! and machines are no longer placed here (the sim's snapshot drives them) and that weapon viewmodels are assembled
 //! for all five weapons.
 //!
@@ -9,17 +9,17 @@
 
 use glam::{Mat4, Vec3};
 use kestrel_proto::{Model, WeaponKind};
-use kiln_procgen::{LevelDesc, PartDef};
-use kiln_render::*;
+use nocturne_procgen::{LevelDesc, PartDef};
+use nocturne_render::*;
 use std::collections::HashMap;
 
-// ---- lighting unit conversion (mirrors kiln_lab::levelscene, OWNER: lighting; docs/WAVE2.md section 4) ----
+// ---- lighting unit conversion (mirrors nocturne_lab::levelscene, OWNER: lighting; docs/WAVE2.md section 4) ----
 /// The level authors lamp strength in abstract units (3 to 26). One unit = this many kilocandela.
 pub const LIGHT_KCD_PER_UNIT: f32 = 0.085;
 /// Luminance of an emissive surface at material emissive 1.0 x instance emissive 1.0, in kilonits (a lamp lens).
 pub const EMISSIVE_KNIT: f32 = 8.0;
 
-/// Full-range parallax relief of a material in METRES; see `kiln_lab::levelscene::relief_depth_m` for the rationale.
+/// Full-range parallax relief of a material in METRES; see `nocturne_lab::levelscene::relief_depth_m` for the rationale.
 pub fn relief_depth_m(material: &str) -> f32 {
     match material {
         "sand" => 0.05,
@@ -113,7 +113,7 @@ fn xf(p: &PartDef) -> Mat4 {
 }
 
 /// Centre of a mesh's bounding box after a transform (None for an empty mesh).
-fn mesh_center(m: &kiln_core::MeshData, t: &Mat4) -> Option<Vec3> {
+fn mesh_center(m: &nocturne_core::MeshData, t: &Mat4) -> Option<Vec3> {
     if m.positions.is_empty() {
         return None;
     }
@@ -544,7 +544,7 @@ fn cluster_centre(points: &[Vec3]) -> Option<(Vec3, f32)> {
 }
 
 /// Close camera on a group `radius` metres across, standing on the ground 1.6 m up.
-fn close_view(name: &str, hf: &kiln_core::Heightfield, centre: Vec3, radius: f32, fov_deg: f32) -> LevelView {
+fn close_view(name: &str, hf: &nocturne_core::Heightfield, centre: Vec3, radius: f32, fov_deg: f32) -> LevelView {
     // Stand between the group and the level centre, where the ground is open (the yard, the basin).
     let toward = Vec3::new(-centre.x, 0.0, -centre.z);
     let dir = if toward.length() > 1.0 { toward.normalize() } else { Vec3::X };
@@ -555,8 +555,8 @@ fn close_view(name: &str, hf: &kiln_core::Heightfield, centre: Vec3, radius: f32
 }
 
 /// Three close review views: the densest wooden crate stack, the densest barrel group, and the largest static boulder.
-fn prop_views(level: &LevelDesc, hf: &kiln_core::Heightfield) -> Vec<LevelView> {
-    use kiln_procgen::PropKind;
+fn prop_views(level: &LevelDesc, hf: &nocturne_core::Heightfield) -> Vec<LevelView> {
+    use nocturne_procgen::PropKind;
     let mut out = Vec::new();
     let crates: Vec<Vec3> = level.dynamics.iter().filter(|d| d.kind == PropKind::WoodCrate).map(|d| d.transform.pos).collect();
     if let Some((c, r)) = cluster_centre(&crates) {
@@ -637,8 +637,8 @@ mod tests {
     /// every corner of the boulder's box) must project inside the picture and in front of the camera.
     #[test]
     fn w10_prop_views_frame_their_props() {
-        use kiln_procgen::{LevelGenParams, PropKind};
-        let level = kiln_procgen::generate_level(&LevelGenParams::fast());
+        use nocturne_procgen::{LevelGenParams, PropKind};
+        let level = nocturne_procgen::generate_level(&LevelGenParams::fast());
         let views = prop_views(&level, &level.heightfield);
         let names: Vec<&str> = views.iter().map(|v| v.name.as_str()).collect();
         assert_eq!(names, ["props_crates", "props_barrels", "props_boulder"], "one view per review subject");

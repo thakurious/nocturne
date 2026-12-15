@@ -7,7 +7,7 @@ use crate::core::*;
 use crate::world::World;
 use glam::{Vec2, Vec3};
 use kestrel_proto::*;
-use kiln_core::Rng;
+use nocturne_core::Rng;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Act {

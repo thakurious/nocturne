@@ -475,7 +475,7 @@ mod tests {
     fn parts_table_matches_vx9_parts_json() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/weapons/vx9_next/vx9_parts.json");
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        let map = kiln_asset::parse_parts_pose_json(&text).expect("parse vx9_parts.json");
+        let map = nocturne_asset::parse_parts_pose_json(&text).expect("parse vx9_parts.json");
         assert_eq!(map.parts.len(), PART_COUNT, "the table must cover every named part");
         // Ejection socket and direction agree with the file too.
         assert!((map.socket("Ejection").unwrap() - EJECTION_SOCKET).length() < 1e-6, "EJECTION_SOCKET {:?} vs json {:?}", EJECTION_SOCKET, map.socket("Ejection"));
@@ -494,7 +494,7 @@ mod tests {
     fn moment_constants_match_events_json() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/weapons/vx9_next/events.json");
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        let events = kiln_asset::parse_events_json(&text).expect("parse events.json");
+        let events = nocturne_asset::parse_events_json(&text).expect("parse events.json");
         for (clip, moment, want) in REQUIRED_EVENTS {
             let got = events.moment(clip, moment).unwrap_or_else(|| panic!("events.json lacks {clip}/{moment}"));
             assert!((got - want).abs() < 1e-6, "{clip}/{moment}: events.json {got}, constant {want}");

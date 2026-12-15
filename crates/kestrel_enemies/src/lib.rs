@@ -1,10 +1,10 @@
-//! kestrel_enemies: the range's machines (Wasp drone, Tick walker, Sentry turret) on top of kiln_ai.
+//! kestrel_enemies: the range's machines (Wasp drone, Tick walker, Sentry turret) on top of nocturne_ai.
 //! OWNER (wave 3): machines agent. The machines see and act on the world only through
 //! `kestrel_proto::EnemyHost` (docs/WAVE3.md section 3): pure CPU, deterministic
-//! (`kiln_core::Rng` only, no wall clock, no `HashMap` iteration order), no physics crate of our own.
+//! (`nocturne_core::Rng` only, no wall clock, no `HashMap` iteration order), no physics crate of our own.
 //!
 //! Architecture: each machine kind (`wasp`, `tick`, `sentry`) is an explicit state machine built on
-//! `kiln_ai::{nav, perception, steering}` rather than `kiln_ai::bt`'s generic `Node<C>` runtime — that
+//! `nocturne_ai::{nav, perception, steering}` rather than `nocturne_ai::bt`'s generic `Node<C>` runtime — that
 //! runtime requires its context type `C` to be `'static` (leaf closures are `'static`), which does not
 //! fit a context that borrows `&mut dyn EnemyHost` fresh every tick; WAVE3.md explicitly allows "an
 //! equivalent clear state structure", so each machine keeps a small `enum State` plus timers instead.
@@ -19,8 +19,8 @@ mod tick;
 mod wasp;
 
 use kestrel_proto::{BeamView, EnemyHost, EnemyKind, EnemyRayHit, EnemyVolume, EntityId, EntityView, GameEvent, LightView, Vec3};
-use kiln_core::Rng;
-use kiln_procgen::types::PartLibrary;
+use nocturne_core::Rng;
+use nocturne_procgen::types::PartLibrary;
 use parts::PartTables;
 
 pub struct EnemySystem {
@@ -213,10 +213,10 @@ impl EnemySystem {
     pub fn volumes(&self, out: &mut Vec<EnemyVolume>) {
         out.clear();
         for w in &self.wasps {
-            out.push(EnemyVolume { id: w.id, kind: EnemyKind::Wasp, center: w.pos, radius: 0.65, vel: (w.pos - w.prev_pos) / kiln_core::SIM_DT });
+            out.push(EnemyVolume { id: w.id, kind: EnemyKind::Wasp, center: w.pos, radius: 0.65, vel: (w.pos - w.prev_pos) / nocturne_core::SIM_DT });
         }
         for t in &self.ticks {
-            out.push(EnemyVolume { id: t.id, kind: EnemyKind::Tick, center: t.pos + Vec3::Y * 0.3, radius: 0.75, vel: (t.pos - t.prev_pos) / kiln_core::SIM_DT });
+            out.push(EnemyVolume { id: t.id, kind: EnemyKind::Tick, center: t.pos + Vec3::Y * 0.3, radius: 0.75, vel: (t.pos - t.prev_pos) / nocturne_core::SIM_DT });
         }
         for s in &self.sentries {
             out.push(EnemyVolume { id: s.id, kind: EnemyKind::Sentry, center: s.pos + Vec3::Y * 0.8, radius: 0.9, vel: Vec3::ZERO });
@@ -318,13 +318,13 @@ impl EnemySystem {
 /// `ev.time` is not read by `Perceiver::hear` for its awareness/decay math (it uses its own internal
 /// clock, advanced by `tick(dt)`); the field exists only for the caller-visible `Heard` it returns, so
 /// 0.0 here is harmless.
-fn alert_chirp(perceiver: &mut kiln_ai::perception::Perceiver, listener: Vec3, source: Vec3, radius: f32) {
-    let ev = kiln_ai::perception::NoiseEvent { pos: source, loudness: radius, kind: kiln_ai::perception::NoiseKind::Voice, time: 0.0 };
+fn alert_chirp(perceiver: &mut nocturne_ai::perception::Perceiver, listener: Vec3, source: Vec3, radius: f32) {
+    let ev = nocturne_ai::perception::NoiseEvent { pos: source, loudness: radius, kind: nocturne_ai::perception::NoiseKind::Voice, time: 0.0 };
     perceiver.hear(listener, &ev, None, None);
 }
 
 fn wasp_volumes(parts: &PartTables, w: &wasp::Wasp) -> [(geom::RaySphere, bool); 2] {
-    let eye = geom::compose(kiln_core::Transform::from_pos_rot(w.pos, w.rot), parts.drone.socket("eye"));
+    let eye = geom::compose(nocturne_core::Transform::from_pos_rot(w.pos, w.rot), parts.drone.socket("eye"));
     [(geom::RaySphere { center: w.pos, radius: 0.5 }, false), (geom::RaySphere { center: eye.pos, radius: 0.1 }, true)]
 }
 
@@ -336,7 +336,7 @@ fn tick_volumes(t: &tick::Tick) -> [(geom::RaySphere, bool); 2] {
 }
 
 fn sentry_volumes(parts: &PartTables, s: &sentry::Sentry) -> [(geom::RaySphere, bool); 3] {
-    let yaw_root = kiln_core::Transform::from_pos_rot(s.pos, kiln_core::Quat::from_rotation_y(s.yaw_now()));
+    let yaw_root = nocturne_core::Transform::from_pos_rot(s.pos, nocturne_core::Quat::from_rotation_y(s.yaw_now()));
     let pitch = geom::compose(yaw_root, parts.turret.socket("pitch_pivot"));
     [
         (geom::RaySphere { center: s.pos + Vec3::Y * 0.55, radius: 0.5 }, false),

@@ -1,7 +1,7 @@
 //! Command line (no external crates). Modes: play, `--capture`, `--bench`, `--headless-sim`, `--list-views`
 //! (docs/ARCHITECTURE.md section 5.6). Everything except play and `--bench --windowed` runs without a window.
 
-use kiln_render::{DebugView, QualityPreset};
+use nocturne_render::{DebugView, QualityPreset};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -176,7 +176,7 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
 /// Shell defaults on top of a preset (before `--set` overrides): the weapon is drawn with a 66 degree field of view, wider than the
 /// renderer's 60 so the first-person rifle sits further back and smaller on screen (docs/references/gameplay-ai-feel-level.md 3.2:
 /// "too large, too close").
-pub fn shell_defaults(s: &mut kiln_render::RenderSettings) {
+pub fn shell_defaults(s: &mut nocturne_render::RenderSettings) {
     s.viewmodel_fov_deg = 66.0;
 }
 
@@ -188,8 +188,8 @@ impl Cli { // W4-W10
 } // W4-W10
 
 /// Apply `--set` style overrides (scale, lights, parallax, aniso, lod, taa, bloom, ao, shadows, ...) to the settings.
-pub fn apply_list(list: &[(String, f32)], s: &mut kiln_render::RenderSettings) {
-    use kiln_render::Level;
+pub fn apply_list(list: &[(String, f32)], s: &mut nocturne_render::RenderSettings) {
+    use nocturne_render::Level;
     let lvl = |v: f32| [Level::Off, Level::Low, Level::Medium, Level::High][(v as usize).min(3)];
     for (k, v) in list {
         match k.as_str() {
@@ -265,7 +265,7 @@ mod tests {
     }
     #[test]
     fn overrides_apply() {
-        let mut s = kiln_render::RenderSettings::preset(QualityPreset::High);
+        let mut s = nocturne_render::RenderSettings::preset(QualityPreset::High);
         apply_list(&[("scale".into(), 0.7), ("taa".into(), 0.0), ("vm_fov".into(), 55.0)], &mut s);
         assert!((s.render_scale - 0.7).abs() < 1e-6 && !s.taa && s.viewmodel_fov_deg == 55.0);
     }

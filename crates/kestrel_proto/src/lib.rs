@@ -14,7 +14,7 @@
 //! Units and axes: metres, seconds, radians, +Y up, -Z forward (docs/ARCHITECTURE.md section 3).
 
 pub use glam::{Quat, Vec2, Vec3};
-pub use kiln_core::SurfaceKind;
+pub use nocturne_core::SurfaceKind;
 
 // ------------------------------------------------------------------------------------------------ identities
 
@@ -482,7 +482,7 @@ pub trait EnemyHost {
     fn ground_height(&self, x: f32, z: f32) -> f32;
     fn ground_normal(&self, x: f32, z: f32) -> Vec3;
     fn ground_surface(&self, x: f32, z: f32) -> SurfaceKind;
-    /// Nav grid queries (the sim owns the `kiln_ai::nav::NavGrid` and keeps it current as props move).
+    /// Nav grid queries (the sim owns the `nocturne_ai::nav::NavGrid` and keeps it current as props move).
     fn find_path(&self, from: Vec3, to: Vec3, out: &mut Vec<Vec3>) -> bool;
     fn nearest_walkable(&self, p: Vec3, max_radius: f32) -> Option<Vec3>;
     fn walkable_line(&self, from: Vec3, to: Vec3) -> bool;

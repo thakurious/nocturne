@@ -3,7 +3,7 @@
 //! This is a visual replacement only. The level description, its hash, the collision shapes and the physics keep the
 //! code-built meshes' boxes: this module decides which mesh and material the renderer draws for a prop, and nothing
 //! else. `assets/props` holds the eleven photo-scanned Poly Haven models converted in W6; the ones used here are loaded
-//! once, given detail levels with `kiln_asset::build_lods`, and substituted where the scanned shape fits the space of
+//! once, given detail levels with `nocturne_asset::build_lods`, and substituted where the scanned shape fits the space of
 //! the code-built mesh it replaces (`fit_prop`). A prop that does not fit is never stretched: the code-built mesh stays
 //! and the rejection is logged and listed in the report.
 //!
@@ -13,10 +13,10 @@
 //! dynamic prop and within 30 percent for a rock.
 
 use glam::{Mat4, Quat, Vec3};
-use kiln_asset::{build_lods, load_glb_file, LodSettings};
-use kiln_core::{MeshData, TextureData, TextureKind};
-use kiln_procgen::{LevelDesc, PropKind};
-use kiln_render::{ImportedMaterialDesc, MaterialId, MeshId, Renderer};
+use nocturne_asset::{build_lods, load_glb_file, LodSettings};
+use nocturne_core::{MeshData, TextureData, TextureKind};
+use nocturne_procgen::{LevelDesc, PropKind};
+use nocturne_render::{ImportedMaterialDesc, MaterialId, MeshId, Renderer};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
@@ -155,7 +155,7 @@ fn load_one(path: &Path, id: &str) -> Result<PropAsset, String> {
 }
 
 /// Take the maps of the first material that has an albedo map; flat maps stand in for a missing normal or ORM.
-fn pick_maps(model: &mut kiln_asset::ImportedModel, id: &str) -> Result<(TextureData, TextureData, TextureData), String> {
+fn pick_maps(model: &mut nocturne_asset::ImportedModel, id: &str) -> Result<(TextureData, TextureData, TextureData), String> {
     for mat in model.materials.iter_mut() {
         if mat.albedo.is_some() {
             let albedo = mat.albedo.take().unwrap();
@@ -398,7 +398,7 @@ mod tests {
     }
 
     fn fast_level() -> LevelDesc {
-        kiln_procgen::generate_level(&kiln_procgen::LevelGenParams::fast())
+        nocturne_procgen::generate_level(&nocturne_procgen::LevelGenParams::fast())
     }
 
     /// A1: every mapping in use passes the fit check; the measured ratios are printed. The table of every candidate is

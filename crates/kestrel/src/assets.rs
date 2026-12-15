@@ -6,9 +6,9 @@
 
 use crate::scene::{VmAsset, VmPart, EMISSIVE_KNIT};
 use glam::{Mat4, Quat, Vec3};
-use kiln_asset::{ImportedModel, PartsPoseMap, WeaponMeta};
-use kiln_core::{TextureData, TextureKind};
-use kiln_render::{ImportedMaterialDesc, Renderer};
+use nocturne_asset::{ImportedModel, PartsPoseMap, WeaponMeta};
+use nocturne_core::{TextureData, TextureKind};
+use nocturne_render::{ImportedMaterialDesc, Renderer};
 use std::path::{Path, PathBuf};
 
 /// Prefix of every `VmPart.name` that belongs to the 32-part vx9_next rifle. The viewmodel keys its per-part
@@ -21,7 +21,7 @@ pub const VX9_PART_PREFIX: &str = "vx9n:";
 pub const HIDDEN_IN_FIRST_PERSON: &[&str] = &["magazine_spare"];
 
 /// Longest edge the renderer stores for an imported ("hero") texture set: `MaterialTable::add_hero_layer` in
-/// `crates/kiln_render/src/resources.rs` allocates the hero arrays with `.clamp(16, 2048)`. Larger source maps are
+/// `crates/nocturne_render/src/resources.rs` allocates the hero arrays with `.clamp(16, 2048)`. Larger source maps are
 /// downsampled once at load, before upload, so the VRAM stays the same as the old 2048 px rifle set.
 pub const HERO_TEXTURE_MAX_PX: u32 = 2048;
 
@@ -82,7 +82,7 @@ fn linear_to_srgb(l: f32) -> u8 {
 
 /// Load one texture of a hero set and shrink it to `HERO_TEXTURE_MAX_PX` when the source is larger.
 pub(crate) fn load_hero_texture(path: &Path, srgb: bool, normal_map: bool) -> Result<TextureData, String> { // W4-W3c: optic loader shares this
-    let src = kiln_asset::load_png_file(path, srgb).map_err(|e| format!("{}: {e:?}", path.display()))?;
+    let src = nocturne_asset::load_png_file(path, srgb).map_err(|e| format!("{}: {e:?}", path.display()))?;
     let longest = src.width.max(src.height);
     if longest <= HERO_TEXTURE_MAX_PX {
         return Ok(src);
@@ -92,7 +92,7 @@ pub(crate) fn load_hero_texture(path: &Path, srgb: bool, normal_map: bool) -> Re
     if src.width == w * 2 && src.height == h * 2 {
         Ok(downsample_2x2(&src, normal_map))
     } else {
-        Ok(kiln_asset::resize_texture(&src, w, h))
+        Ok(nocturne_asset::resize_texture(&src, w, h))
     }
 }
 
@@ -144,17 +144,17 @@ pub fn load_vx9(root: &Path) -> Result<ImportedRifle, String> {
 /// the part-motion map and the animation events. Fails if any file is missing, unreadable or inconsistent.
 pub fn load_vx9_next(root: &Path) -> Result<ImportedRifle, String> {
     let dir = root.join("weapons").join("vx9_next");
-    let mut model = kiln_asset::load_glb_file(&dir.join("vx9_low.glb")).map_err(|e| format!("vx9_low.glb: {e:?}"))?;
+    let mut model = nocturne_asset::load_glb_file(&dir.join("vx9_low.glb")).map_err(|e| format!("vx9_low.glb: {e:?}"))?;
     let tex = dir.join("tex");
     let albedo = load_hero_texture(&tex.join("vx9_albedo.png"), true, false)?;
     let normal = load_hero_texture(&tex.join("vx9_normal.png"), false, true)?;
     let orm = load_hero_texture(&tex.join("vx9_orm.png"), false, false)?;
     // One atlas texture set for the whole rifle: every material of the model takes it unless it carries its own.
-    kiln_asset::attach_texture_set(&mut model, None, Some(albedo), Some(normal), Some(orm));
+    nocturne_asset::attach_texture_set(&mut model, None, Some(albedo), Some(normal), Some(orm));
     let parts_text = std::fs::read_to_string(dir.join("vx9_parts.json")).map_err(|e| format!("vx9_parts.json: {e}"))?;
-    let parts_pose = kiln_asset::parse_parts_pose_json(&parts_text).map_err(|e| format!("vx9_parts.json: {e:?}"))?;
+    let parts_pose = nocturne_asset::parse_parts_pose_json(&parts_text).map_err(|e| format!("vx9_parts.json: {e:?}"))?;
     let events_text = std::fs::read_to_string(dir.join("events.json")).map_err(|e| format!("events.json: {e}"))?;
-    let events = kiln_asset::parse_events_json(&events_text).map_err(|e| format!("events.json: {e:?}"))?;
+    let events = nocturne_asset::parse_events_json(&events_text).map_err(|e| format!("events.json: {e:?}"))?;
     // The model and its sidecars must agree, or the animation would drive parts that are not there.
     for p in &model.parts {
         if parts_pose.part(&p.name).is_none() {
@@ -204,20 +204,20 @@ pub fn load_vx9_next(root: &Path) -> Result<ImportedRifle, String> {
 /// Load the older fused `weapons/vx9/vx9.glb`, attach its 2048 px texture set and read the marker file.
 fn load_vx9_legacy(root: &Path) -> Result<ImportedRifle, String> {
     let dir = root.join("weapons").join("vx9");
-    let mut model = kiln_asset::load_glb_file(&dir.join("vx9.glb")).map_err(|e| format!("vx9.glb: {e:?}"))?;
+    let mut model = nocturne_asset::load_glb_file(&dir.join("vx9.glb")).map_err(|e| format!("vx9.glb: {e:?}"))?;
     // Only the body material ("vx9") takes the texture set; the lens materials stay factor-only.
     let tex = dir.join("textures");
-    let load = |name: &str, srgb: bool| kiln_asset::load_png_file(&tex.join(name), srgb).map_err(|e| format!("vx9 textures {name}: {e:?}"));
-    kiln_asset::attach_texture_set(&mut model, Some("vx9"), Some(load("vx9_albedo.png", true)?), Some(load("vx9_normal.png", false)?), Some(load("vx9_orm.png", false)?));
+    let load = |name: &str, srgb: bool| nocturne_asset::load_png_file(&tex.join(name), srgb).map_err(|e| format!("vx9 textures {name}: {e:?}"));
+    nocturne_asset::attach_texture_set(&mut model, Some("vx9"), Some(load("vx9_albedo.png", true)?), Some(load("vx9_normal.png", false)?), Some(load("vx9_orm.png", false)?));
     let meta = std::fs::read_to_string(dir.join("materials.json"))
         .map_err(|e| format!("materials.json: {e}"))
-        .and_then(|t| kiln_asset::parse_materials_json(&t).map_err(|e| format!("materials.json: {e:?}")))?;
+        .and_then(|t| nocturne_asset::parse_materials_json(&t).map_err(|e| format!("materials.json: {e:?}")))?;
     Ok(ImportedRifle { model, meta, parts_pose: None, optic: None })
 }
 
 /// Split a mesh into its connected components (vertices welded by position to 0.1 mm) and return the triangle index lists with
 /// their bounding boxes. Used to find parts of the imported rifle that should not be drawn first-person.
-pub fn connected_components(m: &kiln_core::MeshData) -> Vec<(Vec<u32>, Vec3, Vec3)> {
+pub fn connected_components(m: &nocturne_core::MeshData) -> Vec<(Vec<u32>, Vec3, Vec3)> {
     use std::collections::HashMap;
     let key = |p: [f32; 3]| ((p[0] * 1e4).round() as i64, (p[1] * 1e4).round() as i64, (p[2] * 1e4).round() as i64);
     let mut ids: HashMap<(i64, i64, i64), usize> = HashMap::new();
@@ -264,7 +264,7 @@ pub fn connected_components(m: &kiln_core::MeshData) -> Vec<(Vec<u32>, Vec3, Vec
 
 /// The vx9 body mesh carries a sling that hangs in free air in first person (and a closed loop looks wrong under the gun):
 /// drop thin components longer than 0.6 m.
-pub fn without_sling(m: &kiln_core::MeshData) -> kiln_core::MeshData {
+pub fn without_sling(m: &nocturne_core::MeshData) -> nocturne_core::MeshData {
     let mut out = m.clone();
     let drop: Vec<u32> = connected_components(m)
         .into_iter()
@@ -281,7 +281,7 @@ pub fn without_sling(m: &kiln_core::MeshData) -> kiln_core::MeshData {
 
 /// Split the optic (tube, bells, turrets: components above the rail, between the mounts, in model space) from the rest of the
 /// body. The engine has no transparency, so the optic is hidden while aiming (`hide_in_ads`).
-pub fn split_scope(m: &kiln_core::MeshData) -> (kiln_core::MeshData, kiln_core::MeshData) {
+pub fn split_scope(m: &nocturne_core::MeshData) -> (nocturne_core::MeshData, nocturne_core::MeshData) {
     let comps = connected_components(m);
     let mut scope_idx: Vec<u32> = Vec::new();
     let mut body_idx: Vec<u32> = Vec::new();
@@ -349,7 +349,7 @@ pub enum Vx9MaterialSource { // W4-W3c
 #[derive(Clone, Debug)]
 pub struct Vx9DrawPart { // W4-W3c
     pub name: String, // W4-W3c
-    pub mesh: kiln_core::MeshData, // W4-W3c
+    pub mesh: nocturne_core::MeshData, // W4-W3c
     pub material: Vx9MaterialSource, // W4-W3c
     pub local: Mat4, // W4-W3c
     pub emissive: f32, // W4-W3c
@@ -358,13 +358,13 @@ pub struct Vx9DrawPart { // W4-W3c
 
 struct Vx9MeshPart {
     name: String,
-    mesh: kiln_core::MeshData,
+    mesh: nocturne_core::MeshData,
     material: usize,
     local: Mat4,
     hide_in_ads: bool,
 }
 
-fn append_transformed(dst: &mut kiln_core::MeshData, src: &kiln_core::MeshData, m: &Mat4) {
+fn append_transformed(dst: &mut nocturne_core::MeshData, src: &nocturne_core::MeshData, m: &Mat4) {
     let mut tmp = src.clone();
     tmp.fill_missing();
     dst.append(&tmp, m);
@@ -373,7 +373,7 @@ fn append_transformed(dst: &mut kiln_core::MeshData, src: &kiln_core::MeshData, 
 /// Turn the 32-part model into the first-person draw pieces: one merged static body in the common rifle frame, plus
 /// one piece for each part the animation moves or hides.
 fn vx9_next_mesh_parts(model: &ImportedModel) -> Result<Vec<Vx9MeshPart>, String> {
-    let mut body = kiln_core::MeshData::default();
+    let mut body = nocturne_core::MeshData::default();
     let mut body_mat = None;
     let mut separate: Vec<Vx9MeshPart> = Vec::new();
     for p in &model.parts {
@@ -408,9 +408,9 @@ fn vx9_next_mesh_parts(model: &ImportedModel) -> Result<Vec<Vx9MeshPart>, String
 /// W4-W3c: with an optic mounted the rear sight never flips up (it is folded for good), the stock pieces and front
 /// sight post are pulled out into one mesh hidden while aiming, and the rifle still draws with 14 pieces at rest.
 fn vx9_next_mesh_parts_optic(model: &ImportedModel) -> Result<Vec<Vx9MeshPart>, String> { // W4-W3c
-    let mut body = kiln_core::MeshData::default(); // W4-W3c
+    let mut body = nocturne_core::MeshData::default(); // W4-W3c
     let mut body_mat = None; // W4-W3c
-    let mut aim_hidden = kiln_core::MeshData::default(); // W4-W3c
+    let mut aim_hidden = nocturne_core::MeshData::default(); // W4-W3c
     let mut aim_mat = None; // W4-W3c
     let mut separate: Vec<Vx9MeshPart> = Vec::new(); // W4-W3c
     for p in &model.parts { // W4-W3c
@@ -513,9 +513,9 @@ pub fn vx9_draw_parts(rifle: &ImportedRifle) -> Result<Vec<Vx9DrawPart>, String>
 fn build_vx9_next(r: &mut Renderer, rifle: &ImportedRifle, spec: &PartsPoseMap) -> Result<VmAsset, String> {
     // One hero layer for the rifle's atlas and, when the HX-2 loaded, a second for its own attachment texture set.
     r.reserve_hero_materials(if rifle.optic.is_some() { 2 } else { 1 }); // W4-W3c
-    let mut mats: Vec<Option<(kiln_render::MaterialId, f32)>> = vec![None; rifle.model.materials.len()];
-    let mut optic_mats: Vec<Option<(kiln_render::MaterialId, f32)>> = vec![None; rifle.optic.as_ref().map_or(0, |o| o.model.materials.len())]; // W4-W3c
-    let mut reticle_mat: Option<kiln_render::MaterialId> = None; // W4-W3c
+    let mut mats: Vec<Option<(nocturne_render::MaterialId, f32)>> = vec![None; rifle.model.materials.len()];
+    let mut optic_mats: Vec<Option<(nocturne_render::MaterialId, f32)>> = vec![None; rifle.optic.as_ref().map_or(0, |o| o.model.materials.len())]; // W4-W3c
+    let mut reticle_mat: Option<nocturne_render::MaterialId> = None; // W4-W3c
     let mut parts: Vec<VmPart> = Vec::new();
     let mut triangles = 0usize;
     let hidden = rifle.model.parts.iter().filter(|p| !p.mesh.indices.is_empty() && HIDDEN_IN_FIRST_PERSON.contains(&p.name.as_str())).count();
@@ -581,7 +581,7 @@ fn build_vx9_next(r: &mut Renderer, rifle: &ImportedRifle, spec: &PartsPoseMap) 
 }
 
 /// W4-W3c: turn one imported glTF material into the renderer's imported-material description.
-fn imported_material_desc(mat: &kiln_asset::ImportedMaterial) -> ImportedMaterialDesc<'_> { // W4-W3c
+fn imported_material_desc(mat: &nocturne_asset::ImportedMaterial) -> ImportedMaterialDesc<'_> { // W4-W3c
     if mat.albedo.is_some() || mat.normal.is_some() || mat.orm.is_some() { // W4-W3c
         // Textured: the atlas carries colour and surface response, so the glTF grey factors must not scale it. // W4-W3c
         let mut d = ImportedMaterialDesc::factors([1.0, 1.0, 1.0, 1.0], 1.0, if mat.orm.is_some() { 1.0 } else { mat.metallic }); // W4-W3c
@@ -625,7 +625,7 @@ fn build_vx9_legacy(r: &mut Renderer, rifle: &ImportedRifle) -> Result<VmAsset, 
     let rot = Mat4::from_quat(model_to_weapon());
     r.reserve_hero_materials(1);
     // One engine material per imported material that a drawn part uses.
-    let mut mats: Vec<Option<(kiln_render::MaterialId, f32)>> = vec![None; rifle.model.materials.len()];
+    let mut mats: Vec<Option<(nocturne_render::MaterialId, f32)>> = vec![None; rifle.model.materials.len()];
     let mut parts: Vec<VmPart> = Vec::new();
     let mut sight = None;
     for p in &rifle.model.parts {
@@ -703,7 +703,7 @@ mod tests {
 
     #[test]
     fn sling_component_is_dropped_but_compact_parts_stay() {
-        let mut m = kiln_core::MeshData::default();
+        let mut m = nocturne_core::MeshData::default();
         let mut tri = |a: [f32; 3], b: [f32; 3], c: [f32; 3]| {
             let base = m.positions.len() as u32;
             m.positions.extend([a, b, c]);
@@ -736,10 +736,10 @@ mod tests {
     fn c6_loader_finds_32_parts_with_pivots_in_bounds_and_animation_parts_exist() {
         let root = workspace_assets();
         let dir = root.join("weapons/vx9_next");
-        let model = kiln_asset::load_glb_file(&dir.join("vx9_low.glb")).expect("load vx9_low.glb");
+        let model = nocturne_asset::load_glb_file(&dir.join("vx9_low.glb")).expect("load vx9_low.glb");
         let parts_text = std::fs::read_to_string(dir.join("vx9_parts.json")).unwrap();
-        let spec = kiln_asset::parse_parts_pose_json(&parts_text).expect("parse vx9_parts.json");
-        let events = kiln_asset::parse_events_json(&std::fs::read_to_string(dir.join("events.json")).unwrap()).unwrap();
+        let spec = nocturne_asset::parse_parts_pose_json(&parts_text).expect("parse vx9_parts.json");
+        let events = nocturne_asset::parse_events_json(&std::fs::read_to_string(dir.join("events.json")).unwrap()).unwrap();
         assert_eq!(model.parts.len(), 32, "the glb must carry 32 named parts");
         assert_eq!(spec.parts.len(), 32, "vx9_parts.json must describe 32 named parts");
         assert_eq!(crate::vx9_anim::PART_COUNT, 32);
@@ -782,7 +782,7 @@ mod tests {
     /// Criterion 7: total triangles drawn for the rifle in first person are below 34,000.
     #[test]
     fn c7_first_person_rifle_triangles_below_34000() {
-        let model = kiln_asset::load_glb_file(&workspace_assets().join("weapons/vx9_next/vx9_low.glb")).unwrap();
+        let model = nocturne_asset::load_glb_file(&workspace_assets().join("weapons/vx9_next/vx9_low.glb")).unwrap();
         let mut drawn = 0usize;
         let mut hidden = 0usize;
         for p in &model.parts {

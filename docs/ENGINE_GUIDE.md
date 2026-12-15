@@ -1,16 +1,16 @@
-# Kiln engine guide: how to build a game with Kiln
+# Nocturne engine guide: how to build a game with Nocturne
 
 Workspace root: `R = /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
-Kiln is the `kiln_*` engine crates; Kestrel Range (`kestrel*`) is the first game built on it. Every API name below
-exists in the source; every executable example is copied from `crates/kiln_samples/`, where it compiles and runs.
+Nocturne is the `nocturne_*` engine crates; Kestrel Range (`kestrel*`) is the first game built on it. Every API name below
+exists in the source; every executable example is copied from `crates/nocturne_samples/`, where it compiles and runs.
 Run every cargo command from `R`, always with `--release` and `nice -n 10`; wrap GPU commands in the GPU lock
 (see `AGENTS.md`). Engine-wide conventions are right-handed, +Y up, -Z forward, metres, seconds, kilograms, radians,
-column vectors (`glam`), fixed 60 Hz simulation, deterministic `kiln_core::Rng`. Water, fluid and the rifle's newer
+column vectors (`glam`), fixed 60 Hz simulation, deterministic `nocturne_core::Rng`. Water, fluid and the rifle's newer
 part animation are in progress (`docs/WAVE4.md`) and are not documented here.
 
 ---
 
-## kiln_core
+## nocturne_core
 
 ### What it does
 
@@ -50,7 +50,7 @@ It defines the types those crates exchange and the units/axes every other crate 
     let params = NavParams { cell_size: 0.5, ..NavParams::default() };
     let nav = NavGrid::build(&hf, &[wall], &params);
 ```
-Source: crates/kiln_samples/src/nav_path.rs
+Source: crates/nocturne_samples/src/nav_path.rs
 
 ### Units and conventions
 
@@ -67,23 +67,23 @@ Source: crates/kiln_samples/src/nav_path.rs
 ### Costs
 
 - `FixedStep` holds time in integer nanoseconds: 60 Hz step, 100 ms delta clamp, at most 6 catch-up ticks per frame
-  (`crates/kiln_core/src/time.rs`).
-- Profiler history is 240 frames × at most 64 named scopes per thread (`crates/kiln_core/src/profiler.rs`).
-- Tests: 14 passed in about 0.1 s (`nice -n 10 cargo test --release -p kiln_core`).
+  (`crates/nocturne_core/src/time.rs`).
+- Profiler history is 240 frames × at most 64 named scopes per thread (`crates/nocturne_core/src/profiler.rs`).
+- Tests: 14 passed in about 0.1 s (`nice -n 10 cargo test --release -p nocturne_core`).
 
 ### Mistakes that fail silently
 
 - Building `MeshData` by hand without filling all attribute arrays: the renderer expects equal-length arrays; call
-  `MeshData::fill_missing()` or `is_consistent()` (`crates/kiln_core/src/mesh.rs`).
+  `MeshData::fill_missing()` or `is_consistent()` (`crates/nocturne_core/src/mesh.rs`).
 - Using the wrong `TextureKind`: albedo uploaded as `Linear` looks too dark, data maps uploaded as `Srgb` are decoded
-  wrongly (`crates/kiln_core/src/mesh.rs`).
-- Forgetting that heightfield rows are indexed `[iz * nx + ix]` produces transposed terrain (`crates/kiln_core/src/geom.rs`).
+  wrongly (`crates/nocturne_core/src/mesh.rs`).
+- Forgetting that heightfield rows are indexed `[iz * nx + ix]` produces transposed terrain (`crates/nocturne_core/src/geom.rs`).
 - Reading wall-clock time or iterating a `HashMap` in deterministic code breaks same-seed reproducibility
-  (`crates/kiln_core/src/rng.rs`, `docs/ARCHITECTURE.md` section 3).
+  (`crates/nocturne_core/src/rng.rs`, `docs/ARCHITECTURE.md` section 3).
 
 ---
 
-## kiln_render
+## nocturne_render
 
 ### What it does
 
@@ -114,7 +114,7 @@ pass is in progress, `docs/WAVE4.md`).
 | `RenderSettings` | `pub struct RenderSettings` | Quality knobs: render scale, shadows, GTAO, TAA, bloom, fog, SSR, LOD bias, material knobs, post, DRS. |
 | `RenderSettings::preset` | `pub fn preset(p: QualityPreset) -> Self` | Start from `Low`, `Medium`, `High` or `Ultra` defaults. |
 | `Camera` | `pub struct Camera` | View pose and lens; `Camera::look_at(eye, target, fov_y)` and `Camera::new(pos, rot, fov_y)`. |
-| `MaterialDesc::standard` | `pub fn standard(albedo: &'a kiln_core::TextureData, normal: &'a kiln_core::TextureData, orm: &'a kiln_core::TextureData) -> Self` | Standard opaque PBR material descriptor from three textures. |
+| `MaterialDesc::standard` | `pub fn standard(albedo: &'a nocturne_core::TextureData, normal: &'a nocturne_core::TextureData, orm: &'a nocturne_core::TextureData) -> Self` | Standard opaque PBR material descriptor from three textures. |
 
 ### Minimal working example
 
@@ -130,7 +130,7 @@ pass is in progress, `docs/WAVE4.md`).
     );
 
     // One mesh (a 1 m bevel box centred on the origin) reused for the floor and the three objects.
-    let mesh: MeshData = kiln_procgen::meshkit::bevel_box(Vec3::splat(0.5), 0.04, 2);
+    let mesh: MeshData = nocturne_procgen::meshkit::bevel_box(Vec3::splat(0.5), 0.04, 2);
     if !mesh.is_consistent() {
         return Err("bevel_box mesh is not consistent".into());
     }
@@ -142,7 +142,7 @@ pass is in progress, `docs/WAVE4.md`).
     let orm = TextureData::solid(16, 16, TextureKind::Linear, [255, 170, 20, 128]);
     let material_id = renderer.create_material(&MaterialDesc::standard(&albedo, &normal, &orm));
 ```
-Source: crates/kiln_samples/src/render_scene.rs
+Source: crates/nocturne_samples/src/render_scene.rs
 
 ```rust
     let camera = Camera::look_at(Vec3::new(0.0, 2.1, 5.2), Vec3::new(0.0, 0.55, 0.0), 55f32.to_radians());
@@ -172,13 +172,13 @@ Source: crates/kiln_samples/src/render_scene.rs
         last_stats = stats;
     }
 ```
-Source: crates/kiln_samples/src/render_scene.rs
+Source: crates/nocturne_samples/src/render_scene.rs
 
 ### Units and conventions
 
 - Reverse-Z infinite projection: near = 0.05 m, depth 1 = near, depth 0 = infinity/sky, `Depth32Float`, compare
   `Greater`. Scene colour is linear HDR `Rgba16Float`; only the post pass writes the display format and applies sRGB.
-- Light units (docs/WAVE3.md section 3, crates/kiln_render/README.md section 1): illuminance in kilolux, luminance in
+- Light units (docs/WAVE3.md section 3, crates/nocturne_render/README.md section 1): illuminance in kilolux, luminance in
   kilonits, `Light::intensity` in kilocandela, `EntityView::emissive` in kilonits. `Environment::at_time(hours)` gives
   the analytic day cycle; override fields after building it. Exposure scale is `2^exposure_bias`.
 - Material texture rules: albedo sRGB, normal linear +Y with mips renormalised, ORM linear with r=AO, g=roughness,
@@ -190,36 +190,36 @@ Source: crates/kiln_samples/src/render_scene.rs
 
 ### Costs
 
-- culling 20,000 instances (16 meshes): about 1 ms cull+sort+upload on this machine (`crates/kiln_render/README.md`
+- culling 20,000 instances (16 meshes): about 1 ms cull+sort+upload on this machine (`crates/nocturne_render/README.md`
   section 8; GPU test `cull_sort_upload_20k_instances_cpu_time`).
 - Texture compression: 31 materials at 1024 px cold encode 6.7 s on 3 threads, warm cache 0.11 s; VRAM 167.8 MB
   compressed vs 671 MB plain at 1024, 41.9 MB at 512 (`docs/guide-notes/wave2-perf-materials.md` sections 0 and 3).
 - Particles/decals: ~1 ns per soft-layer pixel; one explosion at 8 m 0.3 to 0.8 ms, firefight ~0.2 ms; stress of 40
   simultaneous explosions 1.6 to 2.5 ms, over the 0.7 ms transparent budget
-  (`crates/kiln_render/README.md` last section, `docs/guide-notes/wave3-effects-hud.md`).
+  (`crates/nocturne_render/README.md` last section, `docs/guide-notes/wave3-effects-hud.md`).
 - Measured by `render_scene` (640x400 High, headless): 4 instances, 9 draw calls, 6000 triangles, 0.555 ms CPU,
-  3.706 ms GPU on the Intel integrated adapter (`crates/kiln_samples/src/render_scene.rs` output).
-- `kiln_render` tests: 86 unit + 5 GPU integration tests pass, 1 ignored, about 5.5 s under the GPU lock (measured).
+  3.706 ms GPU on the Intel integrated adapter (`crates/nocturne_samples/src/render_scene.rs` output).
+- `nocturne_render` tests: 86 unit + 5 GPU integration tests pass, 1 ignored, about 5.5 s under the GPU lock (measured).
 
 ### Mistakes that fail silently
 
 - Running two GPU programs at once: Mesa can SIGSEGV or corrupt timings; always use the GPU lock
-  (`crates/kiln_render/README.md` section 10, `docs/WAVE4.md` section 2).
+  (`crates/nocturne_render/README.md` section 10, `docs/WAVE4.md` section 2).
 - Wrong winding/tangent conventions: faces are culled or normal maps shade inverted; keep CCW and
-  `bitangent = cross(normal, tangent.xyz) * tangent.w` (`crates/kiln_render/README.md` section 1).
+  `bitangent = cross(normal, tangent.xyz) * tangent.w` (`crates/nocturne_render/README.md` section 1).
 - Albedo must be `TextureKind::Srgb` while normal/ORM must be `Linear`; mixing them silently changes brightness/normals
-  (`crates/kiln_core/src/mesh.rs`, `crates/kiln_render/README.md` section 1).
+  (`crates/nocturne_core/src/mesh.rs`, `crates/nocturne_render/README.md` section 1).
 - Not calling `Renderer::reset_history()` after a camera cut leaves TAA/velocity ghosts
-  (`crates/kiln_render/README.md`, `docs/guide-notes/wave3-shell.md`).
+  (`crates/nocturne_render/README.md`, `docs/guide-notes/wave3-shell.md`).
 - Forgetting `Renderer::set_ui_font_atlas` leaves HUD text as blank glyphs; source docs say it must be called once at
   startup (`docs/WAVE3.md` section 8, `crates/kestrel_present/src/lib.rs`).
-- GPU timings are 2 to 4 frames latent unless `set_sync_timings(true)` (`crates/kiln_render/README.md` section 10).
+- GPU timings are 2 to 4 frames latent unless `set_sync_timings(true)` (`crates/nocturne_render/README.md` section 10).
 - `Renderer::new` panics on shader compile failure and wgpu validation errors panic via the uncaptured-error handler
-  unless `KILN_WGPU_LENIENT=1` (`crates/kiln_render/README.md` section 1).
+  unless `NOCTURNE_WGPU_LENIENT=1` (`crates/nocturne_render/README.md` section 1).
 
 ---
 
-## kiln_physics
+## nocturne_physics
 
 ### What it does
 
@@ -242,7 +242,7 @@ rendering, audio or game rules; contact events only report geometry/surface/impu
 | `PhysicsWorld::add_static` | `pub fn add_static(&mut self, obb: Obb, surface: SurfaceKind, user: u64) -> StaticHandle` | Add fixed box colliders (floors, walls, static props). |
 | `PhysicsWorld::set_heightfield` | `pub fn set_heightfield(&mut self, hf: Heightfield, surface: SurfaceKind)` | Install terrain collision from a `Heightfield`. |
 | `PhysicsWorld::add_body` | `pub fn add_body(&mut self, mut desc: BodyDesc) -> BodyHandle` | Spawn a dynamic rigid body; keep the generational handle. |
-| `PhysicsWorld::step` | `pub fn step(&mut self, dt: f32)` | Advance one fixed tick with `kiln_core::SIM_DT`. |
+| `PhysicsWorld::step` | `pub fn step(&mut self, dt: f32)` | Advance one fixed tick with `nocturne_core::SIM_DT`. |
 | `PhysicsWorld::body` | `pub fn body(&self, h: BodyHandle) -> Option<&Body>` | Read pose/velocity/mass/sleep state; `body_mut` exists for writes. |
 | `PhysicsWorld::apply_impulse` | `pub fn apply_impulse(&mut self, h: BodyHandle, impulse: Vec3, world_point: Option<Vec3>)` | Push/hit a body; wakes it and applies torque when a world point is given. |
 | `PhysicsWorld::raycast` | `pub fn raycast(&self, ray: Ray, max_t: f32, filter: QueryFilter) -> Option<RayHit>` | Hitscan, line-of-sight, ground probes; filter controls statics/bodies and exclusions. |
@@ -293,7 +293,7 @@ pub fn run() -> Result<PhysicsDropResult, String> {
     Ok(PhysicsDropResult { heights, ticks, bodies: stats.bodies as u32, awake: stats.awake as u32 })
 }
 ```
-Source: crates/kiln_samples/src/physics_drop.rs
+Source: crates/nocturne_samples/src/physics_drop.rs
 
 ### Units and conventions
 
@@ -306,12 +306,12 @@ Source: crates/kiln_samples/src/physics_drop.rs
   zero velocity (moved via `body_mut`); `can_sleep` controls island sleeping.
 - Friction/restitution come from `SurfaceKind::physical()` unless overridden; default collision layer is
   `LAYER_DEFAULT` (bit 0), mask `u32::MAX`. `ContactEventConfig` thresholds notable collisions (defaults
-  `min_begin_speed` 0.4, `min_impact_speed` 1.5, `cooldown_s` 0.12, `max_queued` 512) in `crates/kiln_physics/src/world.rs`.
+  `min_begin_speed` 0.4, `min_impact_speed` 1.5, `cooldown_s` 0.12, `max_queued` 512) in `crates/nocturne_physics/src/world.rs`.
 - Bodies store `prev_pos`/`prev_rot` for render interpolation. `QueryFilter::{all, statics_only, bodies_only, excluding}`.
 
 ### Costs
 
-- `nice -n 10 cargo run --release -p kiln_physics --example physics_bench` measured on this machine:
+- `nice -n 10 cargo run --release -p nocturne_physics --example physics_bench` measured on this machine:
   300-body pile active phase avg 0.6137 ms (p50 0.6517, p95 0.9825, worst 1.1768 ms); resting phase avg 0.0005 ms;
   all 839 steps avg 0.2993 ms, worst 1.1768 ms; final awake 0; max penetration 0.0047 m.
   1000 sleeping boxes + 50 awake spheres over 180 steps: avg 0.1284 ms (p95 0.2904, worst 0.3567).
@@ -320,21 +320,21 @@ Source: crates/kiln_samples/src/physics_drop.rs
 ### Mistakes that fail silently
 
 - Mutating a body through `body_mut` does not wake it; call `wake(h)` or use `apply_impulse` (documented in
-  `docs/ARCHITECTURE.md` section 5.1 and `crates/kiln_physics/src/world.rs`).
+  `docs/ARCHITECTURE.md` section 5.1 and `crates/nocturne_physics/src/world.rs`).
 - Treating `half_height` as the full height of a capsule gives a capsule almost twice as tall
-  (`crates/kiln_physics/src/shape.rs`).
+  (`crates/nocturne_physics/src/shape.rs`).
 - Expecting determinism across a different body creation/removal order: only same-machine, same-binary, same-order
-  runs are bit-identical (`crates/kiln_physics/src/world.rs` header, `docs/guide-notes/physics.md`).
+  runs are bit-identical (`crates/nocturne_physics/src/world.rs` header, `docs/guide-notes/physics.md`).
 - Relying on bodies to push the kinematic character: `CharacterController` pushes bodies, bodies only block it
-  (`crates/kiln_physics/src/character.rs` header).
+  (`crates/nocturne_physics/src/character.rs` header).
 - Skipping `ccd: true` on fast small bodies lets them tunnel through static walls/terrain; the default is `false`
-  (`crates/kiln_physics/src/body.rs`).
+  (`crates/nocturne_physics/src/body.rs`).
 - Using stale `BodyHandle`s after removal: generational handles return `None`, so handle that instead of unwrapping
-  (`crates/kiln_physics/src/world.rs` `body`).
+  (`crates/nocturne_physics/src/world.rs` `body`).
 
 ---
 
-## kiln_audio
+## nocturne_audio
 
 ### What it does
 
@@ -394,7 +394,7 @@ pub fn run(path: &str) -> Result<AudioOfflineResult, String> {
         return Err(format!("{} non-finite samples in output", r.nan_count));
     }
 ```
-Source: crates/kiln_samples/src/audio_offline.rs
+Source: crates/nocturne_samples/src/audio_offline.rs
 
 ### Units and conventions
 
@@ -409,29 +409,29 @@ Source: crates/kiln_samples/src/audio_offline.rs
 
 ### Costs
 
-- `SoundBank::generate` measured by `nice -n 10 cargo run --release -p kiln_audio --example audio_dump -- /data/kestrel-scratch/w4-W4/audio --quick`:
+- `SoundBank::generate` measured by `nice -n 10 cargo run --release -p nocturne_audio --example audio_dump -- /data/kestrel-scratch/w4-W4/audio --quick`:
   0.377 s on 3 threads, 225 buffers, 226.4 s of audio, 43.5 MB.
 - `audio_offline` sample: renders 96,000 stereo frames (2.0 s at 48 kHz) to a 384,044-byte WAV; measured peak 0.2828,
   RMS 0.1999, clipped 0.
-- Default voice cap 48 (`AudioConfig::max_real_voices`, `crates/kiln_audio/src/mixer.rs`); `kestrel_sound` tests take
-  about 8.9 s because each scenario builds the bank; `kiln_audio` tests: 32 passed, 1 ignored, about 6.7 s.
+- Default voice cap 48 (`AudioConfig::max_real_voices`, `crates/nocturne_audio/src/mixer.rs`); `kestrel_sound` tests take
+  about 8.9 s because each scenario builds the bank; `nocturne_audio` tests: 32 passed, 1 ignored, about 6.7 s.
 
 ### Mistakes that fail silently
 
 - A mono buffer panned to the centre loses 3 dB per channel (equal-power pan: 0.8 amplitude × 0.5 gain / sqrt(2) =
-  0.2828 peak in the sample), not 0.4; account for it when setting expected levels (`crates/kiln_samples/src/audio_offline.rs`).
+  0.2828 peak in the sample), not 0.4; account for it when setting expected levels (`crates/nocturne_samples/src/audio_offline.rs`).
 - Forgetting `set_listener` leaves spatial voices evaluated relative to the origin, so distance/panning are wrong
-  (`crates/kiln_audio/src/engine.rs`, `crates/kiln_audio/src/voice.rs`).
+  (`crates/nocturne_audio/src/engine.rs`, `crates/nocturne_audio/src/voice.rs`).
 - Music is silent until `set_enabled(true)` (engine doc comment; `docs/WAVE3.md` section 8).
 - Trying to "fix" propagation delay in whole mixer blocks made distant blasts arrive ~80 ms early; the engine keeps
   fractional delay for the voice (`docs/guide-notes/wave3-sound.md`, "What no guide covered").
 - Using a real device in agent tasks breaks the machine-courtesy rule; use `AudioEngine::offline` (`docs/WAVE4.md`
   section 2).
-- 16-bit `write_wav` clamps samples to [-1, 1]; use `write_wav_f32` if you need unclamped floats (`crates/kiln_audio/src/wav.rs`).
+- 16-bit `write_wav` clamps samples to [-1, 1]; use `write_wav_f32` if you need unclamped floats (`crates/nocturne_audio/src/wav.rs`).
 
 ---
 
-## kiln_procgen
+## nocturne_procgen
 
 ### What it does
 
@@ -442,7 +442,7 @@ Same seed produces the same level (hash-checked).
 
 ### What it does not do
 
-It does not render or upload anything (that is `kiln_render`) and has no skeletal animation, skinning, UV unwrap,
+It does not render or upload anything (that is `nocturne_render`) and has no skeletal animation, skinning, UV unwrap,
 booleans or dynamic simulation. The built-in `generate_level` builds one specific map (Kestrel Range proving ground);
 a different game uses the lower-level generators (terrain, meshkit, texgen, scatter) or writes its own level layout.
 
@@ -486,43 +486,43 @@ pub fn run() -> Result<GenLevelResult, String> {
     Ok(GenLevelResult { first, second, identical })
 }
 ```
-Source: crates/kiln_samples/src/gen_level.rs
+Source: crates/nocturne_samples/src/gen_level.rs
 
 ### Units and conventions
 
-- Metres, +Y up, -Z north (level site plan in `crates/kiln_procgen/src/level/mod.rs`). Default level: 513x513
+- Metres, +Y up, -Z north (level site plan in `crates/nocturne_procgen/src/level/mod.rs`). Default level: 513x513
   heightfield samples at 1 m cells (512 m square, origin centred), floor base height `FLOOR_HEIGHT` 6.0.
 - All randomness is seeded (`Rng`, `seed: u64`); `generate_level(fast)` with the same seed gives identical counts and
   `level_hash` (measured in the sample). Material textures: albedo sRGB, normal linear +Y up, ORM linear; row 0 is the
-  top and +V points DOWN the image, also the direction weathering runs (`crates/kiln_procgen/src/texgen/mod.rs`).
+  top and +V points DOWN the image, also the direction weathering runs (`crates/nocturne_procgen/src/texgen/mod.rs`).
 - `LevelDesc` fields index into `meshes`/`materials`; `prop_defs` has one entry per `PropKind` (12); LOD meshes are
   named `<name>#lod1`, `<name>#lod2`; `PartLibrary` assemblies are named "drone", "walker", "turret", "vm_*",
   "grenade", "plasma_bolt". `LevelDesc::mesh_index`, `material_index`, `prop_def` do name lookups.
 
 ### Costs
 
-- `generate_level(LevelGenParams::fast())`: measured 3.56 s in the `kiln_procgen` level test; seed 2026 sample
+- `generate_level(LevelGenParams::fast())`: measured 3.56 s in the `nocturne_procgen` level test; seed 2026 sample
   produces 601 meshes, 31 materials, 334 statics (64 terrain chunks), 11 scatter batches with 3631 instances, 113
   dynamics, 12 prop defs, 61 lights, 18 enemy spawns, 28 patrol points, 14 POIs, 2,540,695 triangles; two runs took
-  about 7.9 s (`nice -n 10 cargo run --release -p kiln_samples --example gen_level`).
-- `kiln_procgen` tests: 58 passed, 1 ignored, about 19 s wall time (measured).
+  about 7.9 s (`nice -n 10 cargo run --release -p nocturne_samples --example gen_level`).
+- `nocturne_procgen` tests: 58 passed, 1 ignored, about 19 s wall time (measured).
 - Mesh kit and texgen tests run in under 0.1 s; the cost is level generation + texture recipes.
 
 ### Mistakes that fail silently
 
 - Setting UVs with +V pointing up on vertical surfaces makes weathering/rust streaks run upward; +V is down
-  (`crates/kiln_procgen/src/texgen/mod.rs` header).
+  (`crates/nocturne_procgen/src/texgen/mod.rs` header).
 - `triplanar: true` projects in world space and slides on moving objects; use UV-mapped materials for dynamic props
-  (`crates/kiln_render/README.md` section 10).
+  (`crates/nocturne_render/README.md` section 10).
 - Passing a `LevelGenParams::fast()` level to a high-quality capture still costs seconds and uses smaller textures;
-  use full parameters for final content (`crates/kiln_procgen/src/types.rs`).
+  use full parameters for final content (`crates/nocturne_procgen/src/types.rs`).
 - Treating `PropDef::shape` as render-mesh bounds: shapes must match the mesh within tolerance (checked by
-  `crates/kiln_procgen/tests/level.rs`).
+  `crates/nocturne_procgen/tests/level.rs`).
 - Forgetting `PropKind::ALL`/`prop_defs` correspondence breaks prop spawning by `u16` index in the sim.
 
 ---
 
-## kiln_ai
+## nocturne_ai
 
 ### What it does
 
@@ -583,7 +583,7 @@ pub fn run() -> Result<NavPathResult, String> {
     let length_m = path_length_xz(&path);
     let straight_m = (goal - start).length();
 ```
-Source: crates/kiln_samples/src/nav_path.rs
+Source: crates/nocturne_samples/src/nav_path.rs
 
 ### Units and conventions
 
@@ -596,11 +596,11 @@ Source: crates/kiln_samples/src/nav_path.rs
   unreachable checks O(1) (`ComponentState::{Exact, MaybeSplit, Stale}`); blocking edits may leave labels valid for
   reachability until `refresh_components()`.
 - Perception formulas use distance/light/occlusion closures; hearing falloff is squared normalised distance, with
-  awareness stored per target and a general meter. All randomness uses `kiln_core::Rng`.
+  awareness stored per target and a general meter. All randomness uses `nocturne_core::Rng`.
 
 ### Costs
 
-- `kiln_ai` `nav_perf` test measured: 1025x1025 = 1,050,625 cells build 102 ms, 11.6 MB, 15 components; typical
+- `nocturne_ai` `nav_perf` test measured: 1025x1025 = 1,050,625 cells build 102 ms, 11.6 MB, 15 components; typical
   ~100 m paths mean 0.033 ms, worst 0.266 ms; worst across map 0.771 ms; unreachable 0.0001 ms; stamp 10x10 m box
   0.11 ms; component refresh (512x512) 3.49 ms.
 - Tests: 54 passed, 2 ignored, about 0.43 s wall time (measured).
@@ -612,17 +612,17 @@ Source: crates/kiln_samples/src/nav_path.rs
 - An unreachable goal without component labelling floods the 1M-cell grid for 40 to 100 ms; this was measured and
   fixed with components/`PathQueue` (`docs/guide-notes/wave3-simulation.md` line ~199, `docs/guide-notes/ai.md`).
 - Blocking/unblocking obstacles via `stamp_obstacle` without refreshing components can leave `MaybeSplit`/`Stale`
-  labels; trust only the documented guarantees (`crates/kiln_ai/src/nav/mod.rs`, `docs/guide-notes/ai.md`).
-- Using `kiln_ai::bt` with a context that borrows per-tick state fails because leaf closures require `'static`;
+  labels; trust only the documented guarantees (`crates/nocturne_ai/src/nav/mod.rs`, `docs/guide-notes/ai.md`).
+- Using `nocturne_ai::bt` with a context that borrows per-tick state fails because leaf closures require `'static`;
   `kestrel_enemies` chose explicit state machines for this reason (`crates/kestrel_enemies/src/lib.rs` header).
 - Assuming `find_path` fails hard when start/goal are blocked: it snaps within `snap_radius`; check `nearest_walkable`
-  or `is_walkable` explicitly (`crates/kiln_ai/src/nav/mod.rs`).
+  or `is_walkable` explicitly (`crates/nocturne_ai/src/nav/mod.rs`).
 - `PathFollower` outputs a target/status and never moves the agent; steering/motion is the caller's job
   (`docs/guide-notes/ai.md`).
 
 ---
 
-## kiln_asset
+## nocturne_asset
 
 ### What it does
 
@@ -636,7 +636,7 @@ parsers for bundled weapon metadata JSON files.
 
 No `.gltf` + external `.bin` loading, no JPEG textures, no animation/skinning/morph targets, no `doubleSided` import,
 no streaming/async loading and no level/material database. `translucent` is only a flag; rendering glass is not done
-here. It does not upload to the GPU (`kiln_render` does) and does not attach weapon textures automatically unless you
+here. It does not upload to the GPU (`nocturne_render` does) and does not attach weapon textures automatically unless you
 call `attach_png_set`/`attach_texture_set`.
 
 ### Types and functions
@@ -680,13 +680,13 @@ pub fn run() -> Result<LoadModelResult, String> {
         })
         .collect();
 ```
-Source: crates/kiln_samples/src/load_model.rs
+Source: crates/nocturne_samples/src/load_model.rs
 
 ### Units and conventions
 
 - glTF and the engine are both right-handed, +Y up, counter-clockwise front faces, so positions/winding/node transforms
   are copied unchanged. UVs have top-left origin in both; tangents follow
-  `bitangent = cross(normal, tangent.xyz) * tangent.w` (glTF style, image-UP) (`crates/kiln_asset/src/glb.rs` header).
+  `bitangent = cross(normal, tangent.xyz) * tangent.w` (glTF style, image-UP) (`crates/nocturne_asset/src/glb.rs` header).
 - Texture conversion: albedo sRGB RGBA8; normal linear +Y; ORM = occlusion in r, roughness g, metallic b, height a
   (flat 0.5 when the source has no height map). glTF metallic-roughness channel order is translated by the importer.
 - Measured model conventions (docs/WAVE3.md section 8): `vx9.glb` faces +X (~1.17 m along barrel axis),
@@ -697,24 +697,24 @@ Source: crates/kiln_samples/src/load_model.rs
 
 ### Costs
 
-- `kiln_asset` tests: 36 passed, about 11.3 s wall time; the five weapon integration tests take 11.27 s of that
+- `nocturne_asset` tests: 36 passed, about 11.3 s wall time; the five weapon integration tests take 11.27 s of that
   (loading/validating glb files on this machine).
 - `load_model` sample measured on `assets/weapons/mk4_pistol/mk4_pistol.glb`: 13 parts, 11 materials, 8568 triangles,
-  bounds size 0.035 x 0.156 x 0.383 m, 1 warning (`nice -n 10 cargo run --release -p kiln_samples --example load_model`).
-- `vx9.glb` holds 40,790 triangles; 5 degenerate are dropped -> 40,785 (`crates/kiln_asset/tests/weapons.rs`).
+  bounds size 0.035 x 0.156 x 0.383 m, 1 warning (`nice -n 10 cargo run --release -p nocturne_samples --example load_model`).
+- `vx9.glb` holds 40,790 triangles; 5 degenerate are dropped -> 40,785 (`crates/nocturne_asset/tests/weapons.rs`).
 - The bundled weapon files load synchronously; there is no background loader (guide notes `docs/guide-notes/wave3-asset-import.md`).
 
 ### Mistakes that fail silently
 
 - Expecting embedded albedo in the bundled weapon GLBs: `mk4_pistol.glb` has no albedo textures at all (all
   `albedo: false` in the sample output); textures are attached separately with `attach_png_set`/`attach_texture_set`
-  (`crates/kiln_asset/src/ops.rs`, `docs/WAVE3.md` section 8).
+  (`crates/nocturne_asset/src/ops.rs`, `docs/WAVE3.md` section 8).
 - JPEG images are skipped per texture with the material field left `None`; check `albedo/normal/orm.is_some()` and
-  `model.warnings` rather than assuming textures exist (`crates/kiln_asset/src/glb.rs`).
-- Ignoring `model.warnings` hides dropped degenerate triangles and out-of-range UVs (`crates/kiln_asset/src/glb.rs`).
+  `model.warnings` rather than assuming textures exist (`crates/nocturne_asset/src/glb.rs`).
+- Ignoring `model.warnings` hides dropped degenerate triangles and out-of-range UVs (`crates/nocturne_asset/src/glb.rs`).
 - Assuming `doubleSided` is honoured: it is not imported (`docs/WAVE3.md` section 8).
 - Treating `translucent` as complete glass: the renderer has no transmission pass; callers decide how to draw lenses
-  (`crates/kiln_asset/src/glb.rs` `ImportedMaterial`).
+  (`crates/nocturne_asset/src/glb.rs` `ImportedMaterial`).
 - Loading a relative path without resolving textures relative to the file's directory makes URI images fail
   (`load_glb_file` uses the file's parent; `load_glb` has no base directory).
 
@@ -728,9 +728,9 @@ The Kestrel Range game composes every engine crate through one fixed-step, one-w
 
 1. **Input**: the shell (`crates/kestrel/src/input.rs`, `crates/kestrel/src/game.rs`) accumulates keyboard/mouse state
    into `PlayerInput` (held/pressed edge buttons, look delta, move axis) and `SandboxCmd` list.
-2. **Simulation tick**: `kiln_core::FixedStep` issues 60 Hz ticks. Each tick calls
+2. **Simulation tick**: `nocturne_core::FixedStep` issues 60 Hz ticks. Each tick calls
    `kestrel_sim::World::tick(&PlayerInput, &[SandboxCmd], &mut Vec<GameEvent>)`. Inside the tick, `kestrel_sim` owns
-   the physics world, player, weapons, props and a `kiln_ai::nav::NavGrid`, and ticks `kestrel_enemies::EnemySystem`
+   the physics world, player, weapons, props and a `nocturne_ai::nav::NavGrid`, and ticks `kestrel_enemies::EnemySystem`
    through the `EnemyHost` trait (`crates/kestrel_proto/src/lib.rs`, implemented in `crates/kestrel_sim/src/host.rs`).
 3. **Snapshot**: `World::snapshot(&mut Snapshot)` produces the full drawable/audible state (`PlayerView`,
    `EntityView` list with current and previous poses, `LightView`, `BeamView`, `HudView`, `SimStats`, wind, time).
@@ -738,10 +738,10 @@ The Kestrel Range game composes every engine crate through one fixed-step, one-w
 4. **Presentation**: `kestrel_present::Presenter::on_events(events, &snapshot)` once per tick, then once per render
    frame `update(dt, &camera, &snapshot)`, then `particles()`, `decals()`, `lights(&mut out)` and `hud(...)` into a
    `UiDrawList`. The shell maps snapshot entities and the first-person viewmodel to `MeshInstance`s, interpolating
-   `prev_pos/prev_rot` by the fixed-step alpha, and calls `kiln_render::Renderer::render` (or `render_to_rgba8` in
+   `prev_pos/prev_rot` by the fixed-step alpha, and calls `nocturne_render::Renderer::render` (or `render_to_rgba8` in
    headless modes) with the `RenderFrame`.
 5. **Sound**: `kestrel_sound::SoundDirector::on_events(events, &snapshot)` once per tick and `update(&snapshot, dt)`
-   once per frame with REAL frame time; it drives `kiln_audio::AudioEngine` (voices, loops, listener, music).
+   once per frame with REAL frame time; it drives `nocturne_audio::AudioEngine` (voices, loops, listener, music).
    `SoundDirector::new` builds the whole `SoundBank` once at startup; music starts disabled until enabled.
 
 ### What it does not do
@@ -790,7 +790,7 @@ in the game shell.
         }
         world.step(SIM_DT);
 ```
-Source: crates/kiln_samples/src/mini_game.rs
+Source: crates/nocturne_samples/src/mini_game.rs
 
 ```rust
             let frame = RenderFrame {
@@ -808,18 +808,18 @@ Source: crates/kiln_samples/src/mini_game.rs
             };
             let (px, stats) = renderer.render_to_rgba8_with_stats(&frame);
 ```
-Source: crates/kiln_samples/src/mini_game.rs
+Source: crates/nocturne_samples/src/mini_game.rs
 
 ### Units and conventions
 
-- Simulation runs at fixed 60 Hz (`kiln_core::SIM_HZ` = 60, `SIM_DT` = 1/60 s); rendering runs free and interpolates
+- Simulation runs at fixed 60 Hz (`nocturne_core::SIM_HZ` = 60, `SIM_DT` = 1/60 s); rendering runs free and interpolates
   previous/current transforms by `FixedStep` alpha. Nothing in sim code reads wall-clock time.
 - Sim ids are below `ENEMY_ID_BASE`; machine ids are at or above it (one id per machine shared by its parts).
   `EntityView::pos/rot` is the final world pose of that mesh; `prev_*` is one tick earlier (teleport/spawn sets prev = current).
 - Light units: `LightView::intensity` and `Presenter::lights` are kilocandela (yard floodlight ~3.4 kcd, strong
   flashlight 5 to 12 kcd, muzzle flash 20 to 60 kcd for 1 to 2 frames, grenade 300+ kcd decaying over 0.2 s);
   `EntityView::emissive` is kilonits (lamp lens 5 to 20) (`docs/WAVE3.md` section 3).
-- Determinism: sim and machines use only `kiln_core::Rng` seeded from the world seed, never wall-clock time, never
+- Determinism: sim and machines use only `nocturne_core::Rng` seeded from the world seed, never wall-clock time, never
   `HashMap` iteration order. Same seed + same inputs => identical snapshots (there is a test).
 - Time of day and time scale are owned by the sim and read from the snapshot by the shell; default day rate is frozen
   at 17.5 h unless changed via sandbox commands (`docs/WAVE3.md` section 7).
@@ -862,57 +862,57 @@ to copy out of the `kestrel_*` crates because it is not in the engine yet:
 
 1. **No engine game loop / window shell.** The real-time loop, fixed-step accumulator wiring, input accumulation,
    render interpolation and winit window bootstrap live only in `crates/kestrel/src/game.rs`,
-   `crates/kestrel/src/app.rs`, `crates/kestrel/src/input.rs` and `crates/kestrel/src/interp.rs`; `kiln_lab` has a
-   second copy in `crates/kiln_lab/src/app.rs`. A new game must copy and adapt these (~500 lines) or build its own
-   loop around `kiln_core::FixedStep` and `kiln_render::Renderer`.
+   `crates/kestrel/src/app.rs`, `crates/kestrel/src/input.rs` and `crates/kestrel/src/interp.rs`; `nocturne_lab` has a
+   second copy in `crates/nocturne_lab/src/app.rs`. A new game must copy and adapt these (~500 lines) or build its own
+   loop around `nocturne_core::FixedStep` and `nocturne_render::Renderer`.
 2. **No engine scene/entity/asset manager.** Mapping a `LevelDesc` or arbitrary content to GPU meshes, materials and
    per-frame `MeshInstance` lists is game code in `crates/kestrel/src/scene.rs` and `crates/kestrel/src/assets.rs`;
-   `kiln_core` has no entity registry or scene graph, and asset path resolution (`KESTREL_ASSETS`) is in
+   `nocturne_core` has no entity registry or scene graph, and asset path resolution (`KESTREL_ASSETS`) is in
    `crates/kestrel/src/assets.rs`. A driving game would duplicate this upload/instance bookkeeping.
 3. **No generic save/load or serialization utilities.** Save/load is a hand-written byte format in
-   `crates/kestrel_sim/src/save.rs` tied to `kestrel_sim` state; `kiln_core` types have no versioned serialization
+   `crates/kestrel_sim/src/save.rs` tied to `kestrel_sim` state; `nocturne_core` types have no versioned serialization
    helpers. Any other game reimplements snapshot/save plumbing.
-4. **No joints, vehicles or wheel constraints in physics.** `crates/kiln_physics/src/world.rs` and
-   `crates/kiln_physics/src/shape.rs` provide only boxes, spheres, capsules, static OBBs and a heightfield; there are
+4. **No joints, vehicles or wheel constraints in physics.** `crates/nocturne_physics/src/world.rs` and
+   `crates/nocturne_physics/src/shape.rs` provide only boxes, spheres, capsules, static OBBs and a heightfield; there are
    no hinge/distance/ball joints, springs, motorized wheels or raycast-vehicle helpers. A driving game cannot hinge a
    door or build a wheeled chassis from public APIs.
-5. **No character body controller beyond a kinematic capsule.** `crates/kiln_physics/src/character.rs` gives
+5. **No character body controller beyond a kinematic capsule.** `crates/nocturne_physics/src/character.rs` gives
    `move_and_slide`/`can_stand` only; stance, crouch, step logic and FPS movement tuning live in
    `crates/kestrel_sim/src/player.rs`. A third-person or driving game must write its own motion integration.
 6. **No UI/HUD framework in the engine.** Immediate-mode drawing, the SDF font atlas, HUD layout and menu widgets are
    in `crates/kestrel_present/src/draw.rs`, `crates/kestrel_present/src/font.rs`, `crates/kestrel_present/src/hud.rs`
-   and `crates/kestrel_present/src/menu.rs`; `kiln_render` only consumes a `UiDrawList`. A new game either depends on
+   and `crates/kestrel_present/src/menu.rs`; `nocturne_render` only consumes a `UiDrawList`. A new game either depends on
    the game crate or copies the UI toolkit.
 7. **No generic sound-event director.** Event-to-sound mapping, loop tracking, combat ducking and enclosure estimation
    live in `crates/kestrel_sound/src/director.rs`, `crates/kestrel_sound/src/map.rs` and
-   `crates/kestrel_sound/src/mix.rs` and are keyed to `GameEvent`/`Snapshot`. `kiln_audio` is only the mixer/synth; a
+   `crates/kestrel_sound/src/mix.rs` and are keyed to `GameEvent`/`Snapshot`. `nocturne_audio` is only the mixer/synth; a
    new game must write its own director or copy this one.
 8. **No engine AI agent component.** `kestrel_proto::EnemyHost` and the three machine state machines in
    `crates/kestrel_enemies/src/lib.rs` (and `src/wasp.rs`, `src/tick.rs`, `src/sentry.rs`) are game-specific;
-   `kiln_ai` provides only utilities. There is no reusable "enemy with health/perception/behaviour/animation" piece or
+   `nocturne_ai` provides only utilities. There is no reusable "enemy with health/perception/behaviour/animation" piece or
    a working behaviour-tree example tied to physics/nav; machine state saving is also absent (`docs/WAVE3.md`).
-9. **No model animation, skinning or rig pipeline.** `crates/kiln_asset/src/glb.rs` ignores glTF animations, skins
-   and morph targets; `crates/kiln_procgen/src/meshkit/part.rs` builds static assemblies only. All weapon/enemy
+9. **No model animation, skinning or rig pipeline.** `crates/nocturne_asset/src/glb.rs` ignores glTF animations, skins
+   and morph targets; `crates/nocturne_procgen/src/meshkit/part.rs` builds static assemblies only. All weapon/enemy
    procedural animation is hand-written in `crates/kestrel/src/viewmodel.rs` and `crates/kestrel_enemies/src/tick.rs`;
    a character or vehicle game has nothing to drive a rig.
-10. **No window/surface abstraction in the renderer.** `crates/kiln_render/src/gpu.rs` creates instances/devices and
-    `crates/kiln_render/src/renderer.rs` renders into a view, but surface creation, swapchain configuration, resize and
-    focus handling are duplicated in `crates/kestrel/src/app.rs` and `crates/kiln_lab/src/app.rs`.
-11. **No engine-level physics/nav/level integration.** Wiring a `LevelDesc` heightfield into `kiln_physics` statics,
-    building `kiln_ai::nav::NavGrid`, refreshing it as props move, and implementing `EnemyHost` all live in
+10. **No window/surface abstraction in the renderer.** `crates/nocturne_render/src/gpu.rs` creates instances/devices and
+    `crates/nocturne_render/src/renderer.rs` renders into a view, but surface creation, swapchain configuration, resize and
+    focus handling are duplicated in `crates/kestrel/src/app.rs` and `crates/nocturne_lab/src/app.rs`.
+11. **No engine-level physics/nav/level integration.** Wiring a `LevelDesc` heightfield into `nocturne_physics` statics,
+    building `nocturne_ai::nav::NavGrid`, refreshing it as props move, and implementing `EnemyHost` all live in
     `crates/kestrel_sim/src/core.rs`, `crates/kestrel_sim/src/host.rs` and `crates/kestrel_sim/src/testkit.rs`. A
     different map needs this glue copied; there is no `EngineWorld` helper.
-12. **Procedural content is Kestrel-specific.** `crates/kiln_procgen/src/level/world.rs` hard-codes the proving-ground
-    layout and `crates/kiln_procgen/src/texgen/mod.rs` has 31 fixed material recipes; mesh kit pieces in
-    `crates/kiln_procgen/src/meshkit/kit/` are themed for this game. A driving game gets generic primitives/noise/
+12. **Procedural content is Kestrel-specific.** `crates/nocturne_procgen/src/level/world.rs` hard-codes the proving-ground
+    layout and `crates/nocturne_procgen/src/texgen/mod.rs` has 31 fixed material recipes; mesh kit pieces in
+    `crates/nocturne_procgen/src/meshkit/kit/` are themed for this game. A driving game gets generic primitives/noise/
     terrain/scatter but must author its own level builder, props and materials.
 13. **No reusable camera controllers.** `crates/kestrel/src/camera_fx.rs`, `crates/kestrel/src/freecam.rs` and
-    `crates/kiln_lab/src/camera.rs` contain first-person/spring/fly camera code; the engine has no camera component or
+    `crates/nocturne_lab/src/camera.rs` contain first-person/spring/fly camera code; the engine has no camera component or
     third-person/top-down/vehicle camera. Every new game copies and rewrites camera behavior.
 14. **No engine input crate and no shared input mapping.** Key/mouse handling is winit-specific and duplicated between
-    `crates/kestrel/src/input.rs` and `crates/kiln_lab/src/input.rs`; a top-down game or gamepad-driven driving game
+    `crates/kestrel/src/input.rs` and `crates/nocturne_lab/src/input.rs`; a top-down game or gamepad-driven driving game
     has no engine input abstraction to build on.
 15. **No automatic LOD generation or async asset pipeline.** LODs are prebuilt during level generation in
-    `crates/kiln_procgen/src/level/builder.rs` and selected by `crates/kiln_render/src/lod.rs`; imported models are
-    loaded synchronously in `crates/kiln_asset/src/glb.rs` with no LOD builder or background loading. A driving game
+    `crates/nocturne_procgen/src/level/builder.rs` and selected by `crates/nocturne_render/src/lod.rs`; imported models are
+    loaded synchronously in `crates/nocturne_asset/src/glb.rs` with no LOD builder or background loading. A driving game
     with car models must generate LODs offline or extend the importer.

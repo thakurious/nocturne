@@ -8,15 +8,15 @@
 //!
 //! Guides: `bounded-frame-loop--xikhar-papertrails` (clamped delta so a stall or a lost focus cannot teleport the sim;
 //! "decide whether to reset held inputs on visibility change": we do), `fixed-timestep-loop--bevyengine-bevy`
-//! (`kiln_core::time::FixedStep`), `free-camera-override--amirmushichge-worm-rider` (F2).
+//! (`nocturne_core::time::FixedStep`), `free-camera-override--amirmushichge-worm-rider` (F2).
 
 use crate::cli::Cli;
 use crate::freecam::FlyInput;
 use crate::game::Game;
 use kestrel_present::Menu;
 use kestrel_sound::SoundDirector;
-use kiln_audio::AudioEngine;
-use kiln_render::*;
+use nocturne_audio::AudioEngine;
+use nocturne_render::*;
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -116,7 +116,7 @@ impl State {
         settings.vsync = !cli.no_vsync;
         crate::cli::shell_defaults(&mut settings);
         let drs = cli.drs.unwrap_or(true);
-        settings.dynamic_resolution = drs; // on by default in play: holds the frame time (kiln_render/drs.rs)
+        settings.dynamic_resolution = drs; // on by default in play: holds the frame time (nocturne_render/drs.rs)
         if let Some(d) = cli.debug_view {
             settings.debug_view = d;
         }

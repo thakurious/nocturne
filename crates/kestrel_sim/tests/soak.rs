@@ -3,11 +3,11 @@ use kestrel_sim::testkit::*;
 use kestrel_sim::*;
 use std::sync::OnceLock;
 
-fn real_level() -> &'static kiln_procgen::types::LevelDesc {
-    static L: OnceLock<kiln_procgen::types::LevelDesc> = OnceLock::new();
+fn real_level() -> &'static nocturne_procgen::types::LevelDesc {
+    static L: OnceLock<nocturne_procgen::types::LevelDesc> = OnceLock::new();
     L.get_or_init(|| {
         let t = std::time::Instant::now();
-        let l = kiln_procgen::generate_level(&kiln_procgen::types::LevelGenParams::fast());
+        let l = nocturne_procgen::generate_level(&nocturne_procgen::types::LevelGenParams::fast());
         eprintln!("level generated in {:.1}s: {} statics, {} dynamics, {} enemy spawns", t.elapsed().as_secs_f32(), l.statics.len(), l.dynamics.len(), l.enemy_spawns.len());
         l
     })

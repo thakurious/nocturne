@@ -7,9 +7,9 @@ use crate::geom::{compose, move_toward_angle, SpringAngle};
 use crate::parts::PartTables;
 use crate::perceive::{self, PLAYER_ID};
 use kestrel_proto::{BeamKind, BeamView, EnemyHost, EnemyKind, EntityId, EntityView, GameEvent, LightView, TracerKind, Vec3};
-use kiln_ai::perception::{AwarenessState, Perceiver};
-use kiln_ai::steering::pursue;
-use kiln_core::{Quat, Rng, Transform};
+use nocturne_ai::perception::{AwarenessState, Perceiver};
+use nocturne_ai::steering::pursue;
+use nocturne_core::{Quat, Rng, Transform};
 
 pub const MAX_HEALTH: f32 = 160.0;
 const YAW_RATE: f32 = 90f32.to_radians();

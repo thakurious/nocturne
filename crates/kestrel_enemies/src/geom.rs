@@ -4,7 +4,7 @@
 //! reference S4, see `docs/guide-notes/wave3-machines.md`), and a critically damped spring (reference S2/S3)
 //! used to smooth body height/tilt and turret slew without any animation clips.
 
-use kiln_core::{Quat, Transform, Vec3};
+use nocturne_core::{Quat, Transform, Vec3};
 
 /// Compose a child's rest-pose `local` transform (as stored in `PartDef::local` / sockets) with its
 /// parent's world transform: `world = parent * local` (T*R*S order, uniform scale only).
@@ -22,8 +22,8 @@ pub fn look_rotation(forward: Vec3, up: Vec3) -> Quat {
     let r = f.cross(up).normalize_or_zero();
     let r = if r == Vec3::ZERO { f.any_orthonormal_vector() } else { r };
     let u = r.cross(f);
-    // kiln convention: meshes face -Z, +Y up (docs/ARCHITECTURE.md section 3).
-    Quat::from_mat3(&kiln_core::glam::Mat3::from_cols(r, u, -f))
+    // nocturne convention: meshes face -Z, +Y up (docs/ARCHITECTURE.md section 3).
+    Quat::from_mat3(&nocturne_core::glam::Mat3::from_cols(r, u, -f))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -189,7 +189,7 @@ fn look_rotation_down(dir: Vec3, side: Vec3) -> Quat {
     let z = x.cross(-d).normalize_or_zero();
     let z = if z.length_squared() < 1e-8 { d.any_orthonormal_vector() } else { z };
     let y = -d;
-    Quat::from_mat3(&kiln_core::glam::Mat3::from_cols(x, y, z))
+    Quat::from_mat3(&nocturne_core::glam::Mat3::from_cols(x, y, z))
 }
 
 /// Critically damped spring toward a scalar goal (Blueprint Bin `gameplay-ai-feel-level` reference,

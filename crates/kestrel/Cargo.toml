@@ -5,13 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-kiln_core = { workspace = true }
-kiln_physics = { workspace = true }
-kiln_audio = { workspace = true }
-kiln_procgen = { workspace = true }
-kiln_ai = { workspace = true }
-kiln_render = { workspace = true }
-kiln_asset = { workspace = true }
+nocturne_core = { workspace = true }
+nocturne_physics = { workspace = true }
+nocturne_audio = { workspace = true }
+nocturne_procgen = { workspace = true }
+nocturne_ai = { workspace = true }
+nocturne_render = { workspace = true }
+nocturne_asset = { workspace = true }
 kestrel_proto = { workspace = true }
 kestrel_sim = { workspace = true }
 kestrel_present = { workspace = true }
@@ -24,4 +24,4 @@ pollster = { workspace = true }
 png = { workspace = true }
 
 [dev-dependencies]
-kiln_trace = { workspace = true } # W4-W3b
+nocturne_trace = { workspace = true } # W4-W3b

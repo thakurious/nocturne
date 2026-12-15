@@ -1,7 +1,7 @@
 //! The player: first-person kinematic capsule movement, crouch/slide, jump forgiveness, landing, health and shield.
 //!
 //! Guides used: Blueprint Bin "character-controller" (Rapier: skin gap, autostep, snap, push; implemented in
-//! kiln_physics::CharacterController which this file drives), "game-feel" (Celeste: independent support/press
+//! nocturne_physics::CharacterController which this file drives), "game-feel" (Celeste: independent support/press
 //! timestamps, release clamp). Numbers come from docs/references/physics-movement.md section 4 (Source/Quake
 //! friction and accelerate, apex hang, jump cut) and gameplay-ai-feel-level.md 4.3 (shield, fall damage).
 
@@ -9,7 +9,7 @@ use crate::core::Core;
 use crate::util::*;
 use glam::{Vec2, Vec3};
 use kestrel_proto::*;
-use kiln_core::SurfaceKind;
+use nocturne_core::SurfaceKind;
 
 pub const RADIUS: f32 = 0.35;
 pub const HALF_STAND: f32 = 0.55;
@@ -176,7 +176,7 @@ impl Core {
         self.player.crouched = false;
         self.player.crouch = 0.0;
         self.ctrl.half_height = HALF_STAND;
-        self.cs = kiln_physics::CharacterState::new(feet + Vec3::Y * (HALF_STAND + RADIUS + 0.02));
+        self.cs = nocturne_physics::CharacterState::new(feet + Vec3::Y * (HALF_STAND + RADIUS + 0.02));
         self.player.vel = Vec3::ZERO;
         self.player.yaw = yaw;
         self.player.pitch = 0.0;

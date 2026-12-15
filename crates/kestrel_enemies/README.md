@@ -1,6 +1,6 @@
 # kestrel_enemies
 
-The range's three machines — Wasp hover drone, Tick hexapod walker, Sentry turret — on top of `kiln_ai`. They see
+The range's three machines — Wasp hover drone, Tick hexapod walker, Sentry turret — on top of `nocturne_ai`. They see
 and act on the world only through `kestrel_proto::EnemyHost`, so the crate is pure CPU, deterministic (seeded RNG,
 no wall clock) and independent of physics/render/audio crates.
 
@@ -41,7 +41,7 @@ no wall clock) and independent of physics/render/audio crates.
 ## Feature limits
 
 - Only the three built-in machine kinds exist; their state machines are hand-written implicit enums rather than
-  `kiln_ai::bt` trees (the BT context requires `'static`; see `src/lib.rs`).
+  `nocturne_ai::bt` trees (the BT context requires `'static`; see `src/lib.rs`).
 - Machines act only through `EnemyHost`; there is no direct physics, nav-grid ownership or rendering here.
 - `EnemySystem` has no save/load yet (still listed as open in `docs/WAVE3.md`); quick save covers the sim, not machine state.
 - `views()` omits the Sentry beam because it has no host; callers should use `views_with_host`.

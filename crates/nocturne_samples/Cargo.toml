@@ -1,0 +1,18 @@
+[package]
+name = "nocturne_samples"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam = { workspace = true }
+bytemuck = { workspace = true }
+png = { workspace = true }
+pollster = { workspace = true }
+nocturne_core = { workspace = true }
+nocturne_render = { workspace = true }
+nocturne_physics = { workspace = true }
+nocturne_audio = { workspace = true }
+nocturne_procgen = { workspace = true }
+nocturne_ai = { workspace = true }
+nocturne_asset = { workspace = true }

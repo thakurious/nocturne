@@ -9,7 +9,7 @@ fn fingerprint(s: &Snapshot) -> String {
 }
 
 /// Run a bot-driven world for `n` ticks, recording every input; returns (world, inputs, per-tick event debug).
-fn drive(level: &kiln_procgen::types::LevelDesc, n: usize) -> (World, Vec<(PlayerInput, Vec<SandboxCmd>)>, Vec<String>) {
+fn drive(level: &nocturne_procgen::types::LevelDesc, n: usize) -> (World, Vec<(PlayerInput, Vec<SandboxCmd>)>, Vec<String>) {
     let mut w = World::new(level, 99);
     let mut bot = Bot::new(99);
     let mut rec = Vec::new();
@@ -48,7 +48,7 @@ fn two_worlds_same_seed_same_inputs_are_identical_after_600_ticks() {
 
 #[test]
 fn determinism_holds_on_the_real_level_too() {
-    let level = kiln_procgen::generate_level(&kiln_procgen::types::LevelGenParams::fast());
+    let level = nocturne_procgen::generate_level(&nocturne_procgen::types::LevelGenParams::fast());
     let (wa, rec, _) = drive(&level, 600);
     let mut wb = World::new(&level, 99);
     let mut ev = Vec::new();

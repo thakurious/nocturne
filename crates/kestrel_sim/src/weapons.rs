@@ -588,7 +588,7 @@ impl Core {
                         if killed {
                             self.stats.kills += 1;
                         }
-                        self.ev.push(GameEvent::Impact { kind: impact, pos: h.point, normal: h.normal, surface: kiln_core::SurfaceKind::Machine, target: id, strength: (dmg / 12.0).clamp(0.2, 3.0) });
+                        self.ev.push(GameEvent::Impact { kind: impact, pos: h.point, normal: h.normal, surface: nocturne_core::SurfaceKind::Machine, target: id, strength: (dmg / 12.0).clamp(0.2, 3.0) });
                         self.ev.push(GameEvent::HitConfirm { killed, weak_spot });
                         let _ = kind;
                     }

@@ -1,0 +1,11 @@
+[package]
+name = "nocturne_asset"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nocturne_core = { workspace = true }
+glam = { workspace = true }
+png = { workspace = true }
+meshopt = "0.7" # W4-W6

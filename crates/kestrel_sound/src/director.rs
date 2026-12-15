@@ -2,15 +2,15 @@
 //!
 //! `on_events` turns one tick's `GameEvent`s into voices. `update` moves the listener, the loop
 //! voices and the mix. Both are deterministic in the seed given to `new`: variant choice, pitch and
-//! gain jitter all come from one `kiln_core::Rng`, never from the clock.
+//! gain jitter all come from one `nocturne_core::Rng`, never from the clock.
 
 use std::collections::HashMap;
 
 use kestrel_proto::{
     BeamKind, EnemyKind, EntityId, GameEvent, ImpactKind, Model, ProjectileKind, Snapshot, TracerKind, WeaponKind,
 };
-use kiln_audio::{AcousticEnv, AudioEngine, Bus, PlayParams, SoundBank, SoundId, SoundKind, Spatial, StingerKind, VoiceHandle, VoiceUpdate};
-use kiln_core::{Rng, SurfaceKind, Vec3};
+use nocturne_audio::{AcousticEnv, AudioEngine, Bus, PlayParams, SoundBank, SoundId, SoundKind, Spatial, StingerKind, VoiceHandle, VoiceUpdate};
+use nocturne_core::{Rng, SurfaceKind, Vec3};
 
 use crate::loops::{self, Beds, LoopTracker, Role};
 use crate::map::{self, Category, Cue, Prio, SPEED_OF_SOUND, louder_surface};
@@ -101,7 +101,7 @@ impl SoundDirector {
             sliding: false,
             last_music_intensity: -1.0,
             music_on: false,
-            tick_dt: kiln_core::SIM_DT,
+            tick_dt: nocturne_core::SIM_DT,
         };
         d.start_beds();
         d
@@ -130,7 +130,7 @@ impl SoundDirector {
             return;
         }
         self.listener = snap.player.eye;
-        self.tick_dt = kiln_core::SIM_DT * snap.time_scale.max(0.05);
+        self.tick_dt = nocturne_core::SIM_DT * snap.time_scale.max(0.05);
         for ev in events {
             self.dispatch(*ev, snap);
         }
@@ -190,7 +190,7 @@ impl SoundDirector {
 
     /// The score. The shell does not normally need this: intensity follows combat on its own.
     /// Use it to force the music off (a menu) or to fire a stinger the sim did not.
-    pub fn music(&mut self) -> &mut kiln_audio::MusicDirector {
+    pub fn music(&mut self) -> &mut nocturne_audio::MusicDirector {
         self.engine.music()
     }
 

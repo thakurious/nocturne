@@ -18,7 +18,7 @@ mod text;
 pub use menu::Catalog;
 
 use kestrel_proto::{GameEvent, HudView, SandboxCmd, Snapshot};
-use kiln_render::{Camera, Decal, FrameStats, Light, ParticleSprite, UiDrawList};
+use nocturne_render::{Camera, Decal, FrameStats, Light, ParticleSprite, UiDrawList};
 
 /// What the HUD needs besides the snapshot.
 #[derive(Clone, Copy, Debug, Default)]
@@ -152,7 +152,7 @@ mod tests {
     use super::*;
     use glam::{Quat, Vec3};
     use kestrel_proto::*;
-    use kiln_core::SurfaceKind;
+    use nocturne_core::SurfaceKind;
 
     fn cam() -> Camera {
         Camera::new(Vec3::ZERO, Quat::IDENTITY, 1.2)

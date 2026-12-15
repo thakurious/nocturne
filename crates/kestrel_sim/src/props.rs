@@ -12,9 +12,9 @@ use crate::util::*;
 use glam::{Quat, Vec3};
 use kestrel_enemies::EnemySystem;
 use kestrel_proto::*;
-use kiln_core::{Obb, SurfaceKind};
-use kiln_physics::{BodyHandle, ColliderRef, Shape};
-use kiln_procgen::types::PropKind;
+use nocturne_core::{Obb, SurfaceKind};
+use nocturne_physics::{BodyHandle, ColliderRef, Shape};
+use nocturne_procgen::types::PropKind;
 
 const MAX_DETONATIONS_PER_TICK: u32 = 3;
 

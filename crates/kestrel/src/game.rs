@@ -22,9 +22,9 @@ use kestrel_present::{HudInput, Menu, Presenter};
 use kestrel_proto::{GameEvent, PlayerInput, SandboxCmd, Snapshot, TracerKind, WeaponKind};
 use kestrel_sim::World;
 use kestrel_sound::SoundDirector;
-use kiln_core::time::FixedStep;
-use kiln_procgen::LevelDesc;
-use kiln_render::*;
+use nocturne_core::time::FixedStep;
+use nocturne_procgen::LevelDesc;
+use nocturne_render::*;
 use std::time::Instant;
 
 #[derive(Clone, Debug)]
@@ -119,9 +119,9 @@ fn light_from_view(l: &kestrel_proto::LightView) -> Light {
 
 /// Everything bounce light needs from the level: static geometry, average surface colours and the steady lamps.
 /// (The lab has the same function; both move into the engine when the level format does, see docs/ROADMAP.md 14.)
-fn gi_source(level: &LevelDesc) -> kiln_render::GiSource {
-    use kiln_render::kiln_trace::probes::ProbeLamp;
-    let albedo = level.materials.iter().map(|m| kiln_render::mean_albedo(&m.albedo, m.base_color)).collect();
+fn gi_source(level: &LevelDesc) -> nocturne_render::GiSource {
+    use nocturne_render::nocturne_trace::probes::ProbeLamp;
+    let albedo = level.materials.iter().map(|m| nocturne_render::mean_albedo(&m.albedo, m.base_color)).collect();
     let statics = level.statics.iter().map(|s| (s.mesh, s.transform.matrix(), s.material));
     let scatter = level.scatter.iter().flat_map(|b| b.transforms.iter().map(move |t| (b.mesh, t.matrix(), b.material)));
     let lamps = level
@@ -134,7 +134,7 @@ fn gi_source(level: &LevelDesc) -> kiln_render::GiSource {
             spot: l.spot.map(|(d, inner, outer)| (d.normalize_or_zero(), inner.cos(), outer.cos())),
         })
         .collect();
-    kiln_render::GiSource::build(level.meshes.iter().map(|m| (m.mesh.positions.as_slice(), m.mesh.indices.as_slice())), statics.chain(scatter), albedo, lamps)
+    nocturne_render::GiSource::build(level.meshes.iter().map(|m| (m.mesh.positions.as_slice(), m.mesh.indices.as_slice())), statics.chain(scatter), albedo, lamps)
 }
 
 impl Game {
@@ -304,7 +304,7 @@ impl Game {
         self.stats.sim_ms_max = self.stats.sim_ms_max.max(ms);
         self.stats.sim_reported_ms_sum += self.snap.stats.tick_ms as f64;
 
-        let dt = kiln_core::SIM_DT * self.snap.time_scale.max(0.0);
+        let dt = nocturne_core::SIM_DT * self.snap.time_scale.max(0.0);
         let eye = self.snap.player.eye;
         for ev in &self.events {
             self.fx.on_event(ev, eye);
@@ -411,13 +411,13 @@ impl Game {
             (None, Some(f)) => (f.camera(), f.fov_deg),
             (None, None) => self.player_camera(alpha, true),
         };
-        let time = self.snap.time + alpha * kiln_core::SIM_DT;
+        let time = self.snap.time + alpha * nocturne_core::SIM_DT;
         self.time = time;
         self.aspect = screen.0 as f32 / screen.1.max(1) as f32;
         self.scene.begin_frame();
 
         // ---- dynamic entities, interpolated; the previous-frame pose (for velocity) is extrapolated back by the frame fraction
-        let back = (anim_dt / kiln_core::SIM_DT).clamp(0.0, 2.0);
+        let back = (anim_dt / nocturne_core::SIM_DT).clamp(0.0, 2.0);
         for e in &self.snap.entities {
             let Some((mesh, material, _)) = self.scene.resolve(&e.model) else { continue };
             let (p, q) = lerp_pose(e.prev_pos, e.pos, e.prev_rot, e.rot, alpha);
@@ -624,9 +624,9 @@ impl Game {
 #[cfg(test)]
 mod reservoir_nav_tests {
     use glam::Vec3;
-    use kiln_ai::nav::{NavGrid, NavParams};
-    use kiln_core::Obb;
-    use kiln_procgen::{generate_level, LevelGenParams};
+    use nocturne_ai::nav::{NavGrid, NavParams};
+    use nocturne_core::Obb;
+    use nocturne_procgen::{generate_level, LevelGenParams};
 
     #[test]
     fn reservoir_nav_paths_and_blocked_basin() {
