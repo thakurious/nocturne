@@ -1,7 +1,7 @@
 //! kit::greeble: reusable fine-detail builders (bolts, seams, louvres, hinges, conduits, gussets, weld beads).
 //! They all respect `Part::d`: fasteners only at High, brackets/hinges at Medium and up.
 
-use crate::meshkit::*;
+use nocturne_procgen::meshkit::*;
 use glam::{Mat4, Vec3, Vec4};
 
 /// Frame with x axis `xd`, y axis `yd` (orthonormalised), z = x cross y, at `o`.

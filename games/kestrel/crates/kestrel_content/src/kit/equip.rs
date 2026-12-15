@@ -1,12 +1,13 @@
 //! kit::equip: lighting, radar, antenna, tanks, generator, pipework, reels, trailer.
 
 use super::arch::v;
-use super::{greeble, vnoise, weather};
-use crate::meshkit::*;
-use crate::texgen::MaterialKind as M;
-use glam::{Vec2, Vec3};
+use super::{greeble, weather};
+use crate::kit::Piece;
+use crate::materials::MaterialKind as M;
+use nocturne_procgen::meshkit::*;
+use glam::Vec3;
 use nocturne_core::SurfaceKind;
-use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
 
 /// Light pylon 9 m: tapered pole, base plate, arm with cobra-head luminaire (emissive lens facing down).
 /// The arm points toward +X; lamp lens centre is at (1.55, 8.55, 0) (see `LAMP_OFFSET`).

@@ -439,53 +439,57 @@ Source: engine/samples/src/audio_offline.rs
 
 ### What it does
 
-Deterministic procedural content for Kestrel Range: noise/fractals, heightfield terrain with hydraulic erosion and
-chunk/LOD meshes, a mesh kit (box/bevel/cylinder/sphere/capsule/torus/lathe/extrude/pipe/beams/stairs and kitbash
-pieces/assemblies), 31 procedural PBR texture recipes, Poisson-disc scatter and the full `generate_level` layout.
-Same seed produces the same level (hash-checked).
+Deterministic generic procedural content for any 3D game: noise/fractals, heightfield terrain with hydraulic erosion and
+chunk/LOD meshes, a mesh kit (box/bevel/cylinder/sphere/capsule/torus/lathe/extrude/pipe/beams/stairs plus
+`Part`/`Piece`/`Assembly` builders generic over a game's material key), a tileable PBR texture-synthesis toolkit
+(`texgen::kit`, `Pbr`, `TextureSet`), Poisson-disc scatter and the generic `LevelDesc` level contract. Same seed produces
+the same geometry, scatter and textures.
 
 ### What it does not do
 
 It does not render or upload anything (that is `nocturne_render`) and has no skeletal animation, skinning, UV unwrap,
-booleans or dynamic simulation. The built-in `generate_level` builds one specific map (Kestrel Range proving ground);
-a different game uses the lower-level generators (terrain, meshkit, texgen, scatter) or writes its own level layout.
+booleans or dynamic simulation. It contains no game-specific content: Kestrel Range's site plan, 31 material recipes and
+themed mesh kit live in `games/kestrel/crates/kestrel_content` and are built strictly on top of these tools. Another game
+authors its own level builder, material vocabulary and props using the lower-level generators here.
 
 ### Types and functions
 
 | Name | Signature | When to use |
 |---|---|---|
-| `generate_level` | `pub fn generate_level(p: &LevelGenParams) -> LevelDesc` | Generate the full Kestrel Range `LevelDesc` from a seed. |
-| `LevelGenParams` | `pub struct LevelGenParams` | Seed, texture size (256/512/1024), terrain samples, erosion droplets. |
-| `LevelGenParams::fast` | `pub fn fast() -> Self` | Smaller textures/fewer droplets for tests and quick captures. |
-| `LevelDesc` | `pub struct LevelDesc` | Level contract: heightfield, mesh/material libraries, statics, scatter, prop defs, dynamics, lights, spawns, parts, POIs. |
-| `MaterialKind` | `pub enum MaterialKind` | Names the 31 built-in PBR surface looks (`MaterialKind::all()`). |
-| `MaterialKind::generate` | `pub fn generate(kind: MaterialKind, size: u32, seed: u64) -> TextureSet` | Generate one tileable albedo/normal/ORM texture set. |
-| `material_def` | `pub fn material_def(kind: MaterialKind, size: u32, seed: u64) -> MaterialDef` | Texture set plus scalar parameters for the renderer. |
-| `bevel_box` | `pub fn bevel_box(half: Vec3, r: f32, segs: usize) -> Mesh` | Rounded/chamfered box primitive for props, floors and samples. |
 | `fbm2` | `pub fn fbm2(x: f32, y: f32, seed: u32, octaves: u32, lacunarity: f32, gain: f32) -> f32` | Fractal Brownian motion for terrain/scatter/texture fields. |
-| `generate_terrain` | `pub fn generate_terrain(p: &TerrainParams) -> TerrainData` | Terrain heightfield generation/erosion without the full level. |
+| `generate_terrain` | `pub fn generate_terrain(p: &TerrainParams) -> TerrainData` | Terrain heightfield generation/erosion without any level layout. |
 | `build_chunks` | `pub fn build_chunks(t: &TerrainData, chunk_cells: usize, pads: &[FlatPad]) -> Vec<TerrainChunk>` | Split terrain data into mesh chunks (see `build_chunks_lod` for LOD). |
 | `poisson_disc` | `pub fn poisson_disc(rng: &mut Rng, min: Vec2, max: Vec2, radius_at: &dyn Fn(Vec2) -> Option<f32>, max_points: usize) -> Vec<Vec2>` | Evenly spaced scatter points with variable radius. |
+| `bevel_box` | `pub fn bevel_box(half: Vec3, r: f32, segs: usize) -> Mesh` | Rounded/chamfered box primitive for props, floors and samples. |
+| `Part` | `pub struct Part` | Assembly builder that merges primitives with detail-dependent segment counts. |
+| `Detail` | `pub enum Detail` | Level-of-detail setting (`Low`, `Medium`, `High`) for kit and part generation. |
+| `Piece` | `pub struct Piece<M>` | Static kit piece (named meshes with a material key, colliders and surface) generic over the material type. |
+| `Assembly` | `pub struct Assembly<M>` | Multi-part object with named parts, sockets and scalars, generic over the material type. |
+| `Pbr` | `pub struct Pbr` | Material-under-construction in `texgen::kit` (albedo, roughness, metallic, height, AO) that packs normal/ORM. |
+| `Pbr::finish` | `pub fn finish(self) -> TextureSet` | Pack an `Pbr` into the engine's tileable albedo/normal/ORM texture conventions. |
+| `TextureSet` | `pub struct TextureSet` | Packed tileable albedo/normal/ORM texture data. |
+| `LevelGenParams` | `pub struct LevelGenParams` | Generic level contract params: seed, texture size (256/512/1024), terrain samples, erosion droplets. |
+| `LevelDesc` | `pub struct LevelDesc` | Generic level contract: heightfield, mesh/material libraries, statics, scatter, prop defs, dynamics, lights, spawns, parts, water. |
+| `NamedMesh` | `pub struct NamedMesh` | Named mesh entry in `LevelDesc::meshes`. |
+| `MaterialDef` | `pub struct MaterialDef` | One PBR material: three same-sized textures plus scalar params. |
+| `PartLibrary` | `pub struct PartLibrary` | Named multi-part assemblies with sockets and numeric scalars. |
 
 ### Minimal working example
 
 ```rust
 pub fn run() -> Result<GenLevelResult, String> {
-    let params = LevelGenParams { seed: 2026, ..LevelGenParams::fast() };
-    let a = generate_level(&params);
-    let b = generate_level(&params);
-    let first = LevelCounts::from_level(params.seed, &a);
-    let second = LevelCounts::from_level(params.seed, &b);
-    let identical = a.meshes.len() == b.meshes.len()
-        && a.statics.len() == b.statics.len()
-        && a.scatter.len() == b.scatter.len()
-        && a.dynamics.len() == b.dynamics.len()
-        && a.lights.len() == b.lights.len()
-        && first.triangles == second.triangles
+    let a = build(2026);
+    let b = build(2026);
+    let first = LevelCounts::from_generated(2026, &a);
+    let second = LevelCounts::from_generated(2026, &b);
+    let identical = first.terrain_chunks == second.terrain_chunks
+        && first.terrain_triangles == second.terrain_triangles
+        && first.structure_triangles == second.structure_triangles
         && first.scatter_instances == second.scatter_instances
+        && first.material_hash == second.material_hash
         && first.hash == second.hash;
-    if first.triangles == 0 {
-        return Err("level generation produced no triangles".into());
+    if first.triangles == 0 || first.scatter_instances == 0 {
+        return Err("procedural generation produced no geometry or scatter".into());
     }
     Ok(GenLevelResult { first, second, identical })
 }
@@ -494,23 +498,22 @@ Source: engine/samples/src/gen_level.rs
 
 ### Units and conventions
 
-- Metres, +Y up, -Z north (level site plan in `engine/crates/nocturne_procgen/src/level/mod.rs`). Default level: 513x513
-  heightfield samples at 1 m cells (512 m square, origin centred), floor base height `FLOOR_HEIGHT` 6.0.
-- All randomness is seeded (`Rng`, `seed: u64`); `generate_level(fast)` with the same seed gives identical counts and
-  `level_hash` (measured in the sample). Material textures: albedo sRGB, normal linear +Y up, ORM linear; row 0 is the
-  top and +V points DOWN the image, also the direction weathering runs (`engine/crates/nocturne_procgen/src/texgen/mod.rs`).
-- `LevelDesc` fields index into `meshes`/`materials`; `prop_defs` has one entry per `PropKind` (12); LOD meshes are
-  named `<name>#lod1`, `<name>#lod2`; `PartLibrary` assemblies are named "drone", "walker", "turret", "vm_*",
-  "grenade", "plasma_bolt". `LevelDesc::mesh_index`, `material_index`, `prop_def` do name lookups.
+- Metres, +Y up, -Z north. Terrain defaults: 513x513 heightfield samples at 1 m cells (512 m square, origin centred),
+  floor base height `FLOOR_HEIGHT` 6.0.
+- All randomness is seeded (`Rng`, `seed: u64`); the same seed gives identical terrain, mesh, scatter and texture output
+  (hash-checked in the sample). Material textures: albedo sRGB, normal linear +Y up, ORM linear; row 0 is the top and +V
+  points DOWN the image, also the direction weathering runs (`engine/crates/nocturne_procgen/src/texgen/mod.rs`).
+- `LevelDesc` fields index into `meshes`/`materials`; `prop_defs` has one entry per `PropKind` (12); LOD meshes are named
+  `<name>#lod1`, `<name>#lod2`. `LevelDesc::mesh_index`, `material_index`, `prop_def` do name lookups. `Piece` and
+  `Assembly` are generic over the material key, so a game chooses its own material vocabulary (Kestrel uses `MaterialKind`).
 
 ### Costs
 
-- `generate_level(LevelGenParams::fast())`: measured 3.56 s in the `nocturne_procgen` level test; seed 2026 sample
-  produces 601 meshes, 31 materials, 334 statics (64 terrain chunks), 11 scatter batches with 3631 instances, 113
-  dynamics, 12 prop defs, 61 lights, 18 enemy spawns, 28 patrol points, 14 POIs, 2,540,695 triangles; two runs took
-  about 7.9 s (`nice -n 10 cargo run --release -p nocturne_samples --example gen_level`).
-- `nocturne_procgen` tests: 58 passed, 1 ignored, about 19 s wall time (measured).
-- Mesh kit and texgen tests run in under 0.1 s; the cost is level generation + texture recipes.
+- `gen_level` sample uses a 129x129 terrain at 4 m cells, 6,000 erosion droplets, 3 meshkit primitives, up to 220
+  scatter points and a 128x128 PBR texture set, run twice; `nice -n 10 cargo run --release -p nocturne_samples --example gen_level`
+  finishes in about a second on this laptop.
+- `nocturne_procgen` tests: generic noise, terrain, scatter, meshkit primitive and texgen kit tests only; the moved
+  level/kit/material tests live in `kestrel_content` (`nice -n 10 cargo test --release -p kestrel_content`).
 
 ### Mistakes that fail silently
 
@@ -518,11 +521,11 @@ Source: engine/samples/src/gen_level.rs
   (`engine/crates/nocturne_procgen/src/texgen/mod.rs` header).
 - `triplanar: true` projects in world space and slides on moving objects; use UV-mapped materials for dynamic props
   (`engine/crates/nocturne_render/README.md` section 10).
-- Passing a `LevelGenParams::fast()` level to a high-quality capture still costs seconds and uses smaller textures;
-  use full parameters for final content (`engine/crates/nocturne_procgen/src/types.rs`).
 - Treating `PropDef::shape` as render-mesh bounds: shapes must match the mesh within tolerance (checked by
-  `engine/crates/nocturne_procgen/tests/level.rs`).
+  `games/kestrel/crates/kestrel_content/tests/level.rs`).
 - Forgetting `PropKind::ALL`/`prop_defs` correspondence breaks prop spawning by `u16` index in the sim.
+- Putting game-specific names, layouts or recipes into `nocturne_procgen` violates the engine/game separation; build them
+  in a game crate like `games/kestrel/crates/kestrel_content`.
 
 ---
 
@@ -541,7 +544,7 @@ returned `MeshData` through `Renderer::upload_mesh` / `DynamicMeshPool`.
 
 No GPU upload, rendering or material creation (that is `nocturne_render`); no physics colliders beyond optional
 per-tile heightfields; no runtime sculpting/editing of a live `WorldTerrain`; no world entity or scatter placement
-(`nocturne_procgen` handles scatter/level content). `TerrainStreamer` caches tile metadata and returns generated
+(`nocturne_procgen` handles scatter, `kestrel_content` the Kestrel level layout). `TerrainStreamer` caches tile metadata and returns generated
 meshes to the caller; mesh slot lifetime belongs to `nocturne_render::DynamicMeshPool`.
 
 ### Types and functions
@@ -1023,10 +1026,12 @@ to copy out of the `kestrel_*` crates because it is not in the engine yet:
     building `nocturne_ai::nav::NavGrid`, refreshing it as props move, and implementing `EnemyHost` all live in
     `games/kestrel/crates/kestrel_sim/src/core.rs`, `games/kestrel/crates/kestrel_sim/src/host.rs` and `games/kestrel/crates/kestrel_sim/src/testkit.rs`. A
     different map needs this glue copied; there is no `EngineWorld` helper.
-12. **Procedural content is Kestrel-specific.** `engine/crates/nocturne_procgen/src/level/world.rs` hard-codes the proving-ground
-    layout and `engine/crates/nocturne_procgen/src/texgen/mod.rs` has 31 fixed material recipes; mesh kit pieces in
-    `engine/crates/nocturne_procgen/src/meshkit/kit/` are themed for this game. A driving game gets generic primitives/noise/
-    terrain/scatter but must author its own level builder, props and materials.
+12. **Game content is Kestrel-specific, engine tools are generic.** `nocturne_procgen` provides only generic noise,
+    terrain, scatter, mesh primitives/assembly builder, texture-synthesis kit and the `LevelDesc` contract; the Kestrel
+    proving-ground layout (`games/kestrel/crates/kestrel_content/src/level/world.rs`), 31 material recipes
+    (`games/kestrel/crates/kestrel_content/src/materials/recipes.rs`) and themed mesh kit
+    (`games/kestrel/crates/kestrel_content/src/kit/`) live in the game crate. A different game reuses the engine tools
+    and authors its own level builder, props and materials.
 13. **No reusable camera controllers.** `games/kestrel/crates/kestrel/src/camera_fx.rs`, `games/kestrel/crates/kestrel/src/freecam.rs` and
     `tools/lab/src/camera.rs` contain first-person/spring/fly camera code; the engine has no camera component or
     third-person/top-down/vehicle camera. Every new game copies and rewrites camera behavior.
@@ -1034,6 +1039,6 @@ to copy out of the `kestrel_*` crates because it is not in the engine yet:
     `games/kestrel/crates/kestrel/src/input.rs` and `tools/lab/src/input.rs`; a top-down game or gamepad-driven driving game
     has no engine input abstraction to build on.
 15. **No automatic LOD generation or async asset pipeline.** LODs are prebuilt during level generation in
-    `engine/crates/nocturne_procgen/src/level/builder.rs` and selected by `engine/crates/nocturne_render/src/lod.rs`; imported models are
+    `games/kestrel/crates/kestrel_content/src/level/builder.rs` and selected by `engine/crates/nocturne_render/src/lod.rs`; imported models are
     loaded synchronously in `engine/crates/nocturne_asset/src/glb.rs` with no LOD builder or background loading. A driving game
     with car models must generate LODs offline or extend the importer.

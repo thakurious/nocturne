@@ -2,12 +2,13 @@
 //! Length axis is X, origin at ground centre, unless noted.
 
 use super::arch::{slab_mesh, v};
-use super::{greeble, vnoise, weather};
-use crate::meshkit::*;
-use crate::texgen::MaterialKind as M;
+use super::{vnoise, weather};
+use crate::kit::Piece;
+use crate::materials::MaterialKind as M;
+use nocturne_procgen::meshkit::*;
 use glam::{Vec2, Vec3};
 use nocturne_core::SurfaceKind;
-use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 /// New-Jersey barrier, 0.81 m tall, 0.61 base, 0.15 top, length `len` along X (3.05 standard).
 pub fn jersey(len: f32, dt: Detail) -> Piece {

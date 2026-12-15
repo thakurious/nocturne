@@ -1,7 +1,7 @@
 //! Per-material recipes built from the kit. Colours are authored in sRGB.
-use super::kit::*;
+use nocturne_procgen::texgen::kit::*;
 use super::MaterialKind;
-use crate::noise::*;
+use nocturne_procgen::noise::*;
 use nocturne_core::Rng;
 
 const TAU: f32 = std::f32::consts::TAU;

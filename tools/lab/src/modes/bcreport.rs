@@ -4,7 +4,7 @@
 
 use crate::cli::Cli;
 use glam::Vec3;
-use nocturne_procgen::LevelGenParams;
+use kestrel_content::LevelGenParams;
 use nocturne_render::bcn::{self, BcFormat, CacheStats, MapKind};
 use nocturne_render::resources::resample_square;
 use std::time::Instant;
@@ -27,7 +27,7 @@ fn normal_of(p: &[u8]) -> Vec3 {
 
 pub fn run(cli: &Cli) -> Result<(), String> {
     let t0 = Instant::now();
-    let level = nocturne_procgen::generate_level(&LevelGenParams { texture_size: cli.texture_size, ..LevelGenParams::default() });
+    let level = kestrel_content::generate_level(&LevelGenParams { texture_size: cli.texture_size, ..LevelGenParams::default() });
     println!("generate_level: {:.2} s, {} materials, tex {}", t0.elapsed().as_secs_f32(), level.materials.len(), cli.texture_size);
     let threads = bcn::worker_threads();
     let size = level.materials[0].albedo.width.max(level.materials[0].albedo.height).next_power_of_two().clamp(4, 2048);

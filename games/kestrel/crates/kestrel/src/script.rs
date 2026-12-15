@@ -7,7 +7,7 @@
 
 use glam::{Vec2, Vec3};
 use kestrel_proto::{Buttons, EnemyKind, GameEvent, PlayerInput, SandboxCmd, Snapshot, WeaponKind, ENEMY_ID_BASE};
-use nocturne_procgen::LevelDesc;
+use kestrel_content::LevelDesc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScriptKind {
@@ -288,10 +288,10 @@ impl Script {
                 if t == 0 && self.kind == ScriptKind::Props && !self.spawned {
                     self.spawned = true;
                     // A stack in front of the player: crates, a barrel and an explosive barrel (prop kinds by index in prop_defs).
-                    let pick = |kinds: &[nocturne_procgen::PropKind]| -> Vec<u16> {
+                    let pick = |kinds: &[kestrel_content::PropKind]| -> Vec<u16> {
                         kinds.iter().filter_map(|k| level.prop_defs.iter().position(|d| d.kind == *k).map(|i| i as u16)).collect()
                     };
-                    use nocturne_procgen::PropKind as K;
+                    use kestrel_content::PropKind as K;
                     let kinds = pick(&[K::WoodCrate, K::MetalCrate, K::Barrel, K::ExplosiveBarrel, K::WoodCrate, K::ConcreteBlock, K::Pallet, K::WoodCrate]);
                     for (i, k) in kinds.iter().enumerate() {
                         let (row, col) = (i / 3, i % 3);
@@ -312,7 +312,7 @@ impl Script {
             ScriptKind::FxExplosion | ScriptKind::FxBarrel | ScriptKind::FxSand | ScriptKind::FxDecals => {}
             ScriptKind::FxConcrete | ScriptKind::FxMetal | ScriptKind::FxWood => {
                 if t == 0 && self.kind != ScriptKind::FxConcrete {
-                    let want = if self.kind == ScriptKind::FxMetal { nocturne_procgen::PropKind::MetalCrate } else { nocturne_procgen::PropKind::WoodCrate };
+                    let want = if self.kind == ScriptKind::FxMetal { kestrel_content::PropKind::MetalCrate } else { kestrel_content::PropKind::WoodCrate };
                     if let Some(k) = level.prop_defs.iter().position(|d| d.kind == want) {
                         cmds.push(SandboxCmd::SpawnProp { kind: k as u16, at: Some(at(8.0, 0.0) + Vec3::Y * 0.6) });
                     }
@@ -400,7 +400,7 @@ mod tests {
     /// W4-W3: the reload / fire scripts hit the rifle phases at deterministic ticks (used to place the review captures).
     #[test]
     fn rifle_scripts_hit_reload_and_shot_ticks() {
-        let level = nocturne_procgen::generate_level(&nocturne_procgen::LevelGenParams::fast());
+        let level = kestrel_content::generate_level(&kestrel_content::LevelGenParams::fast());
         let run = |name: &str, ticks: u64| -> (Option<(u64, u32)>, u64) {
             let mut s = parse(name).unwrap();
             let mut world = kestrel_sim::World::new(&level, 1);
@@ -444,7 +444,7 @@ mod tests {
 
     #[test]
     fn scripts_are_deterministic() {
-        let level = nocturne_procgen::generate_level(&nocturne_procgen::LevelGenParams::fast());
+        let level = kestrel_content::generate_level(&kestrel_content::LevelGenParams::fast());
         let snap = Snapshot::default();
         for info in SCRIPTS {
             let mut a = parse(info.name).unwrap();

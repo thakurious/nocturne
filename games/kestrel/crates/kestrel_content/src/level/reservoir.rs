@@ -9,9 +9,9 @@
 use super::builder::Builder;
 use super::check::obb_penetration;
 use super::world::{spurs, RING_R};
-use crate::meshkit::kit::{self, arch};
-use crate::meshkit::{Detail, MeshExt, Part, Xf};
-use crate::texgen::MaterialKind;
+use crate::kit::{self, arch};
+use crate::materials::MaterialKind;
+use nocturne_procgen::meshkit::{Detail, MeshExt, Part, Xf};
 use crate::types::{EnemySpawn, ScatterBatch, WaterVolume};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use nocturne_core::{MeshData, Obb, Rng, SurfaceKind};

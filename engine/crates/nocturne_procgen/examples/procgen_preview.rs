@@ -1,8 +1,9 @@
 //! Preview tool: writes terrain maps, a software-rendered terrain view and material contact sheets into
 //! captures/procgen/. Usage: procgen_preview [terrain|materials|all] [--size N] [--only name,name] [--fast]
-use nocturne_core::{TextureData, Vec2, Vec3};
+use nocturne_core::{SurfaceKind, TextureData, Vec2, Vec3};
 use nocturne_procgen::terrain::*;
-use nocturne_procgen::texgen::{self, MaterialKind};
+use nocturne_procgen::texgen::kit::{self, Field, Pbr};
+use nocturne_procgen::MaterialDef;
 use std::time::Instant;
 
 const OUT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../captures/procgen");
@@ -471,11 +472,48 @@ fn material_sheet(def: &nocturne_procgen::MaterialDef, panel: usize) -> (usize, 
     (wtot, pw * 2, img)
 }
 
+fn demo_material(name: &str, size: u32, seed: u32, base: kit::Rgb, light: kit::Rgb, rough_base: f32, metal: f32) -> MaterialDef {
+    let n = size.max(8) as usize;
+    let mut p = Pbr::new(n);
+    let macro_f = kit::fbm(n, 3, seed, 4);
+    let grain = kit::fbm(n, 13, seed ^ 0x55, 3);
+    let worn = kit::scratches(n, seed ^ 0x99, 16, 30.0, 0.5, 4.0);
+    p.rough = grain.levels(0.25, 0.75).mulk(0.35).addk(rough_base);
+    p.metal = Field::new(n, metal);
+    p.height = macro_f.mulk(0.45).add(&grain.mulk(0.35)).add(&worn.mulk(0.2));
+    for i in 0..n * n {
+        let t = (macro_f.d[i] * 0.7 + grain.d[i] * 0.3 + worn.d[i] * 0.2).clamp(0.0, 1.0);
+        p.albedo[i] = kit::mixc(base, light, t * 0.6);
+    }
+    p.weather(seed, 0.08, 0.25, kit::c(180, 165, 140));
+    let t = p.finish();
+    MaterialDef {
+        name: name.to_string(),
+        albedo: t.albedo,
+        normal: t.normal,
+        orm: t.orm,
+        base_color: [1.0; 4],
+        roughness: 1.0,
+        metallic: 1.0,
+        emissive: [0.0; 3],
+        uv_scale: 0.5,
+        triplanar: true,
+        surface: if metal > 0.5 { SurfaceKind::Metal } else { SurfaceKind::Rock },
+    }
+}
+
 fn material_section(size: u32, only: Option<Vec<String>>, sheets: bool) {
-    let kinds: Vec<MaterialKind> = MaterialKind::all().iter().copied().filter(|k| only.as_ref().is_none_or(|o| o.iter().any(|n| n == k.name()))).collect();
     let t0 = Instant::now();
-    let defs = texgen::material_defs(&kinds, size, 1234);
-    println!("material_defs: {} materials at {}x{}: {:.2?} ({} threads)", defs.len(), size, size, t0.elapsed(), nocturne_procgen::noise::worker_threads());
+    let catalog: Vec<(&str, kit::Rgb, kit::Rgb, f32, f32)> = vec![
+        ("demo_stone", kit::c(128, 122, 112), kit::c(198, 188, 170), 0.45, 0.0),
+        ("demo_metal", kit::c(92, 98, 104), kit::c(168, 174, 180), 0.35, 1.0),
+    ];
+    let defs: Vec<MaterialDef> = catalog
+        .into_iter()
+        .filter(|(name, ..)| only.as_ref().is_none_or(|o| o.iter().any(|n| n == name)))
+        .map(|(name, base, light, rough, metal)| demo_material(name, size, 1234, base, light, rough, metal))
+        .collect();
+    println!("demo_materials: {} materials at {}x{}: {:.2?} ({} threads)", defs.len(), size, size, t0.elapsed(), nocturne_procgen::noise::worker_threads());
     if !sheets {
         return;
     }

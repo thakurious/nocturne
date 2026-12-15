@@ -59,19 +59,20 @@ fn gen_level_is_deterministic_with_expected_counts() {
     let r = gen_level::run().expect("gen_level run");
     assert!(r.identical, "two runs with the same seed differ");
     assert_eq!(r.first.hash, r.second.hash);
+    assert_eq!(r.first.material_hash, r.second.material_hash);
     assert_eq!(r.first.seed, 2026);
-    assert_eq!(r.first.prop_defs, 12);
-    assert!(r.first.meshes > 0 && r.first.materials > 0);
-    assert!(r.first.statics > 0 && r.first.statics <= 900);
+    assert_eq!(r.first.structures, 3);
     assert!(r.first.terrain_chunks > 0);
-    assert!(r.first.scatter_instances >= 3000);
-    assert!((40..=70).contains(&r.first.lights));
-    assert!((12..=20).contains(&r.first.enemy_spawns));
-    assert!(r.first.patrol_points >= 20);
-    assert!(r.first.points_of_interest >= 14);
-    assert!(r.first.triangles > 0 && r.first.triangles < 3_200_000);
+    assert!(r.first.terrain_triangles > 0);
+    assert!(r.first.structure_triangles > 0);
+    assert!(r.first.scatter_instances >= 50, "scatter {}", r.first.scatter_instances);
+    assert_eq!(r.first.material_maps, 3);
+    assert_eq!(r.first.material_size, 128);
+    assert_ne!(r.first.material_hash, 0);
+    assert!(r.first.triangles > 0);
     let json = r.to_json();
     assert!(json.contains("\"identical\":true"));
+    assert!(json.contains("\"sample\":\"gen_level\""));
 }
 
 #[test]

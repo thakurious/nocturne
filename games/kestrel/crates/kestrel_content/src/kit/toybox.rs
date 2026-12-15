@@ -18,9 +18,8 @@
 //! Barrel/Tire densities are effective (hollow shell) values, not material densities.
 //! Barrels use a box so toybox stacks/pyramids stay stable; a capsule would roll but never stand.
 
-use crate::meshkit::*;
-use super::greeble;
-use crate::texgen::MaterialKind as M;
+use nocturne_procgen::meshkit::*;
+use crate::materials::MaterialKind as M;
 use crate::types::{PropKind, PropShape};
 use glam::{Vec2, Vec3};
 use nocturne_core::SurfaceKind;

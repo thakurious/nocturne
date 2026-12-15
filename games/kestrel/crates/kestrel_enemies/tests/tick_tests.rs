@@ -111,7 +111,7 @@ fn planted_feet_do_not_slide_and_ik_never_produces_nan() {
     }
 }
 
-fn foot_index(parts: &nocturne_procgen::types::PartLibrary) -> u16 {
+fn foot_index(parts: &kestrel_content::types::PartLibrary) -> u16 {
     parts.assemblies["walker"].iter().position(|p| p.name == "foot").unwrap() as u16
 }
 
@@ -151,7 +151,7 @@ fn body_follows_a_20_degree_slope() {
     assert!(max_abs_body_pitch_deg < 35.0, "body over-tilted on a 20 deg slope ({max_abs_body_pitch_deg:.1} deg)");
 }
 
-fn body_index(parts: &nocturne_procgen::types::PartLibrary) -> u16 {
+fn body_index(parts: &kestrel_content::types::PartLibrary) -> u16 {
     parts.assemblies["walker"].iter().position(|p| p.name == "body").unwrap() as u16
 }
 

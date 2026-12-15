@@ -8,9 +8,9 @@
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use nocturne_core::{MeshData, Obb};
-use nocturne_procgen::meshkit::kit;
-use nocturne_procgen::meshkit::{MeshExt, Piece};
-use nocturne_procgen::texgen::MaterialKind;
+use kestrel_content::kit;
+use kestrel_content::kit::Piece;
+use nocturne_procgen::meshkit::MeshExt;
 use std::path::PathBuf;
 
 // ---------------------------------------------------------------- rasteriser
@@ -270,18 +270,64 @@ fn tonemap(c: Vec3) -> [u8; 3] {
     [(g.x * 255.0) as u8, (g.y * 255.0) as u8, (g.z * 255.0) as u8]
 }
 
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in data {
+        a = (a + x as u32) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+fn png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(tag);
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+}
+
+/// Minimal PNG writer (RGB8, stored deflate blocks) so the example needs no extra crate.
 fn write_png(path: &PathBuf, w: usize, h: usize, px: &[[f32; 3]]) {
     std::fs::create_dir_all(path.parent().unwrap()).ok();
-    let file = std::fs::File::create(path).expect("create png");
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
-    enc.set_color(png::ColorType::Rgb);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut wr = enc.write_header().unwrap();
-    let mut data = Vec::with_capacity(w * h * 3);
-    for p in px {
-        data.extend_from_slice(&tonemap(Vec3::from_array(*p)));
+    let mut raw = Vec::with_capacity((w * 3 + 1) * h);
+    for y in 0..h {
+        raw.push(0);
+        for x in 0..w {
+            raw.extend_from_slice(&tonemap(Vec3::from_array(px[y * w + x])));
+        }
     }
-    wr.write_image_data(&data).unwrap();
+    let mut z = vec![0x78, 0x01];
+    let mut chunks = raw.chunks(65_535).peekable();
+    while let Some(c) = chunks.next() {
+        z.push(if chunks.peek().is_none() { 0x01 } else { 0x00 });
+        z.extend_from_slice(&(c.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
+        z.extend_from_slice(c);
+    }
+    z.extend_from_slice(&adler32(&raw).to_be_bytes());
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    png_chunk(&mut png, b"IDAT", &z);
+    png_chunk(&mut png, b"IEND", &[]);
+    std::fs::write(path, png).expect("write png");
     println!("wrote {}", path.display());
 }
 
@@ -422,7 +468,7 @@ fn contact(name: &str, dir: &str, objs: &[(String, Vec<Item>)], az: f32, el: f32
     write_png(&p, w * cols, h * rows, &out);
 }
 
-fn asm_items(a: &nocturne_procgen::meshkit::Assembly) -> Vec<Item> {
+fn asm_items(a: &kestrel_content::kit::Assembly) -> Vec<Item> {
     let mut items: Vec<Item> = a
         .parts
         .iter()
@@ -448,7 +494,7 @@ fn asm_items(a: &nocturne_procgen::meshkit::Assembly) -> Vec<Item> {
             let dir2 = (f - knee).normalize();
             let place = |o: Vec3, dir: Vec3| -> Mat4 {
                 let x = (u - dir * dir.dot(u)).normalize_or_zero();
-                let m = nocturne_procgen::meshkit::kit::greeble::basis(o, x, -dir);
+                let m = kestrel_content::kit::greeble::basis(o, x, -dir);
                 m.0
             };
             for (n, o, dir) in [("leg_upper", h, dir1), ("leg_lower", knee, dir2)] {
@@ -479,7 +525,7 @@ fn main() {
                 if want(&n) && filter.is_some() {
                     let it = vec![Item { mesh: p.mesh.clone(), mat: format!("{:?}", p.material), model: Mat4::IDENTITY, emissive: 0.0 }];
                     let col = match p.shape {
-                        nocturne_procgen::PropShape::Box { half } => vec![Obb::axis_aligned(Vec3::ZERO, half)],
+                        kestrel_content::PropShape::Box { half } => vec![Obb::axis_aligned(Vec3::ZERO, half)],
                         _ => vec![],
                     };
                     println!("{n}: {} tris", p.mesh.tri_count());
@@ -576,7 +622,7 @@ fn main() {
 
 // ---------------------------------------------------------------- whole-level views
 
-fn pick_lod(l: &nocturne_procgen::LevelDesc, mesh: usize, dist: f32) -> usize {
+fn pick_lod(l: &kestrel_content::LevelDesc, mesh: usize, dist: f32) -> usize {
     let name = &l.meshes[mesh].name;
     let want = if dist > 150.0 { "#lod2" } else if dist > 60.0 { "#lod1" } else { return mesh };
     l.mesh_index(&format!("{name}{want}")).or_else(|| if want == "#lod2" { l.mesh_index(&format!("{name}#lod1")) } else { None }).unwrap_or(mesh)
@@ -597,7 +643,7 @@ struct SceneCache {
     terrain: std::collections::HashMap<usize, MeshData>,
 }
 
-fn draw_level(fb: &mut Fb, cam: &Cam, l: &nocturne_procgen::LevelDesc, cache: &mut SceneCache, eye: Vec3, light: &Light, with_cols: bool, cull_r: f32) {
+fn draw_level(fb: &mut Fb, cam: &Cam, l: &kestrel_content::LevelDesc, cache: &mut SceneCache, eye: Vec3, light: &Light, with_cols: bool, cull_r: f32) {
     let max_d = cull_r;
     for s in &l.statics {
         let pos = s.transform.pos;
@@ -655,13 +701,13 @@ fn to_camel(snake: &str) -> String {
     snake.split('_').map(|w| { let mut c = w.chars(); match c.next() { Some(f) => f.to_uppercase().collect::<String>() + c.as_str(), None => String::new() } }).collect()
 }
 
-fn draw_enemies(fb: &mut Fb, cam: &Cam, l: &nocturne_procgen::LevelDesc, light: &Light, scale_up: f32) {
+fn draw_enemies(fb: &mut Fb, cam: &Cam, l: &kestrel_content::LevelDesc, light: &Light, scale_up: f32) {
     let asms = kit::all_assemblies(nocturne_procgen::meshkit::Detail::Medium);
     for e in &l.enemy_spawns {
         let (name, off) = match e.kind {
-            nocturne_procgen::EnemyKind::Drone => ("drone", Vec3::ZERO),
-            nocturne_procgen::EnemyKind::Walker => ("walker", Vec3::new(0.0, 0.86, 0.0)),
-            nocturne_procgen::EnemyKind::Turret => ("turret", Vec3::ZERO),
+            kestrel_content::EnemyKind::Drone => ("drone", Vec3::ZERO),
+            kestrel_content::EnemyKind::Walker => ("walker", Vec3::new(0.0, 0.86, 0.0)),
+            kestrel_content::EnemyKind::Turret => ("turret", Vec3::ZERO),
         };
         let a = asms.iter().find(|a| a.name == name).unwrap();
         for it in asm_items(a) {
@@ -672,9 +718,9 @@ fn draw_enemies(fb: &mut Fb, cam: &Cam, l: &nocturne_procgen::LevelDesc, light: 
 }
 
 fn level_views(filter: Option<&str>) {
-    let params = nocturne_procgen::LevelGenParams::fast();
+    let params = kestrel_content::LevelGenParams::fast();
     let t0 = std::time::Instant::now();
-    let l = nocturne_procgen::generate_level(&params);
+    let l = kestrel_content::generate_level(&params);
     println!("generated level in {:.2}s", t0.elapsed().as_secs_f32());
     let ss: usize = std::env::var("NOCTURNE_SS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
     let (w, h) = (1280usize, 800usize);
@@ -734,9 +780,9 @@ impl LookDown for Mat4 {
 
 
 fn level_stats() {
-    let params = if std::env::var("NOCTURNE_FULL").is_ok() { nocturne_procgen::LevelGenParams::default() } else { nocturne_procgen::LevelGenParams::fast() };
+    let params = if std::env::var("NOCTURNE_FULL").is_ok() { kestrel_content::LevelGenParams::default() } else { kestrel_content::LevelGenParams::fast() };
     let t0 = std::time::Instant::now();
-    let l = nocturne_procgen::generate_level(&params);
+    let l = kestrel_content::generate_level(&params);
     let dt = t0.elapsed().as_secs_f32();
     let tri = |m: usize| l.meshes[m].mesh.tri_count();
     let terrain: usize = l.statics.iter().filter(|s| s.is_terrain).map(|s| tri(s.mesh)).sum();

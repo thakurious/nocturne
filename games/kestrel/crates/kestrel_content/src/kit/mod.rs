@@ -1,4 +1,4 @@
-//! The kit: every model in the game, built in code.
+//! The Kestrel Range kit: every Kestrel model, built in code on top of `nocturne_procgen::meshkit`.
 pub mod toybox;
 
 pub mod arch;
@@ -9,8 +9,14 @@ pub mod nature;
 pub mod machines;
 pub mod weapons;
 
-use super::{Detail, Mesh, MeshExt};
+use crate::materials::MaterialKind;
+use nocturne_procgen::meshkit::{Assembly as ProcAssembly, Detail, Mesh, MeshExt, Piece as ProcPiece};
 use glam::Vec3;
+
+/// A static Kestrel kit piece with its Kestrel material keys.
+pub type Piece = ProcPiece<MaterialKind>;
+/// A Kestrel multi-part assembly with its Kestrel material keys.
+pub type Assembly = ProcAssembly<MaterialKind>;
 
 fn hash3(x: i32, y: i32, z: i32, s: u32) -> f32 {
     let mut h = (x as u32).wrapping_mul(0x9E3779B1) ^ (y as u32).wrapping_mul(0x85EBCA77) ^ (z as u32).wrapping_mul(0xC2B2AE3D) ^ s.wrapping_mul(0x27D4EB2F);
@@ -51,7 +57,7 @@ pub fn weather(m: &mut Mesh, dirt: f32, seed: u32) {
 }
 
 /// Every static kit piece (one instance each, default variants). Extended as modules are added.
-pub fn all_pieces() -> Vec<crate::meshkit::Piece> {
+pub fn all_pieces() -> Vec<Piece> {
     let mut v = vec![];
     v.push(arch::bunker(12.0, 8.0, Detail::High));
     v.push(arch::bunker(8.0, 6.0, Detail::High));
@@ -84,7 +90,7 @@ pub fn all_pieces() -> Vec<crate::meshkit::Piece> {
 }
 
 /// All multi-part assemblies (enemies, viewmodels, projectiles, debris) at the given detail.
-pub fn all_assemblies(d: Detail) -> Vec<crate::meshkit::Assembly> {
+pub fn all_assemblies(d: Detail) -> Vec<Assembly> {
     let mut v = vec![machines::drone(d), machines::walker(d), machines::turret(d)];
     v.extend(weapons::all(d));
     v

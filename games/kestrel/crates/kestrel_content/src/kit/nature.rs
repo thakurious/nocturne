@@ -3,11 +3,12 @@
 //! azimuth, parent-transported frames, tapered radii" recipe from the procedural-tree-growth guide, without leaf cards.
 
 use super::vnoise;
-use crate::meshkit::*;
-use crate::texgen::MaterialKind as M;
+use crate::kit::Piece;
+use crate::materials::MaterialKind as M;
+use nocturne_procgen::meshkit::*;
 use glam::{Quat, Vec2, Vec3};
 use nocturne_core::{Rng, SurfaceKind};
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::f32::consts::TAU;
 
 pub struct Rock {
     pub name: String,

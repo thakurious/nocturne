@@ -1,11 +1,11 @@
-//! Lookup tables over `nocturne_procgen::types::PartLibrary`: resolves the real part/socket/scalar names
-//! baked by `nocturne_procgen::meshkit::kit::machines` ("drone", "walker", "turret") once at construction so
+//! Lookup tables over `kestrel_content::types::PartLibrary`: resolves the real part/socket/scalar names
+//! baked by `kestrel_content::meshkit::kit::machines` ("drone", "walker", "turret") once at construction so
 //! the rest of the crate can refer to parts by name without rescanning a `HashMap` every tick
 //! (determinism note: this table is built once from data, never iterated in `HashMap` order at runtime).
 
 use kestrel_proto::Model;
 use nocturne_core::{Transform, Vec3};
-use nocturne_procgen::types::PartLibrary;
+use kestrel_content::types::PartLibrary;
 
 #[derive(Clone, Debug, Default)]
 pub struct Assembly {
@@ -58,7 +58,7 @@ fn build_assembly(lib: &PartLibrary, name: &'static str, part_names: &[&'static 
 }
 
 /// All resolved per-assembly tables plus the handful of scalars each machine's animation needs, with
-/// sane fallbacks (matching `nocturne_procgen::meshkit::kit::machines`'s doc comments) if a scalar is ever
+/// sane fallbacks (matching `kestrel_content::meshkit::kit::machines`'s doc comments) if a scalar is ever
 /// missing from the supplied `PartLibrary` (e.g. a mock in tests).
 pub struct PartTables {
     pub drone: Assembly,
@@ -128,7 +128,7 @@ impl PartTables {
 }
 
 /// Rough box half-extents (m) and mass (kg) for a named part's debris body. Hand-tuned from the
-/// geometry authored in `nocturne_procgen::meshkit::kit::machines` (no collider data ships with the mesh, so
+/// geometry authored in `kestrel_content::meshkit::kit::machines` (no collider data ships with the mesh, so
 /// this is our own estimate); listed in the final report for S1 (sim) to adjust if real numbers differ.
 fn debris_heuristic(name: &str) -> (Vec3, f32) {
     match name {

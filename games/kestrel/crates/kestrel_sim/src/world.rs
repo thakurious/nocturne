@@ -7,7 +7,7 @@ use glam::{Quat, Vec3};
 use kestrel_enemies::EnemySystem;
 use kestrel_proto::*;
 use nocturne_core::{rng::splitmix64, Rng};
-use nocturne_procgen::types::LevelDesc;
+use kestrel_content::types::LevelDesc;
 use std::time::Instant;
 
 pub struct World {

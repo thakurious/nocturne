@@ -1,4 +1,4 @@
-//! The level description contract: what `generate_level` hands to the game.
+//! Generic level-description contract: what a level builder hands to a game or renderer.
 
 use nocturne_core::{Heightfield, MeshData, Obb, SurfaceKind, TextureData, Transform, Vec3};
 use nocturne_core::Vec2; // W4-W11
@@ -177,16 +177,15 @@ pub struct PartDef {
     pub emissive: f32,
 }
 
-/// Assemblies by name: "drone", "walker", "turret", "vm_rifle", "vm_scattergun", "vm_launcher", "vm_gauntlet",
-/// "vm_fabricator", "grenade", "plasma_bolt", plus loose debris meshes.
+/// Assemblies by name, as defined by the game that built the level (enemies, viewmodels, projectiles, debris).
+/// Sockets and scalars are looked up by name.
 #[derive(Clone, Debug, Default)]
 pub struct PartLibrary {
     pub assemblies: HashMap<String, Vec<PartDef>>,
-    /// Named attachment points per assembly, relative to the assembly root.
-    /// e.g. sockets["vm_rifle"] = [("muzzle", ..), ("grip", ..)], sockets["walker"] = [("hip0", ..), ...],
-    /// sockets["turret"] = [("yaw_pivot", ..), ("pitch_pivot", ..), ("muzzle", ..)].
+    /// Named attachment points per assembly, relative to the assembly root
+    /// (for example a weapon muzzle or a machine's animated pivots).
     pub sockets: HashMap<String, Vec<(String, Transform)>>,
-    /// Numeric metadata the game needs to animate parts, e.g. "walker.leg_upper_len" = 0.55.
+    /// Numeric metadata the game needs to animate parts (lengths, limits, counts), keyed by the game.
     pub scalars: HashMap<String, f32>,
 }
 
@@ -221,7 +220,7 @@ pub struct LevelDesc {
 /// One still body of water placed by the level generator. // W4-W11
 #[derive(Clone, Copy, Debug, PartialEq)] // W4-W11
 pub struct WaterVolume { // W4-W11
-    /// World XZ centre (y is unused; see `level`). // W4-W11
+    /// World XZ centre (y is unused by the water plane). // W4-W11
     pub center: Vec3, // W4-W11
     /// Half-size on the XZ plane, metres. // W4-W11
     pub half_extent: Vec2, // W4-W11

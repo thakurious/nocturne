@@ -2,11 +2,11 @@
 
 use super::builder::*;
 use super::nature;
-use crate::meshkit::kit::{self, arch, equip, site, toybox, vnoise};
-use crate::meshkit::{Detail, Mb, MeshExt, Piece};
-use crate::terrain::{self, FlatPad, TerrainParams};
-use crate::texgen::{self, MaterialKind};
+use crate::kit::{arch, equip, site, toybox, vnoise, Piece};
+use crate::materials::{self, MaterialKind};
 use crate::types::*;
+use nocturne_procgen::meshkit::{Detail, Mb, MeshExt};
+use nocturne_procgen::terrain::{self, FlatPad, TerrainParams};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use nocturne_core::{MeshData, Obb, Rng, SurfaceKind, Transform};
 use std::collections::HashMap;
@@ -159,7 +159,7 @@ pub fn generate_level(p: &LevelGenParams) -> LevelDesc {
     let tp = TerrainParams { seed: p.seed, samples: p.terrain_samples, cell, erosion_droplets: p.erosion_droplets, pads: pads.clone(), playable_radius: 125.0, rim_height: 55.0 };
     let td = terrain::generate_terrain(&tp);
     let hf = td.heightfield.clone();
-    let mats = texgen::material_defs(MaterialKind::all(), p.texture_size, p.seed);
+    let mats = materials::material_defs(MaterialKind::all(), p.texture_size, p.seed);
     let mut b = Builder {
         hf,
         mats,
@@ -204,7 +204,7 @@ pub fn generate_level(p: &LevelGenParams) -> LevelDesc {
     {
         let m = arch::slab_mesh(56.0, 44.0, 0.5, 5.6, 0.1);
         let mut m2 = m.clone();
-        crate::meshkit::kit::weather(&mut m2, 0.15, 5);
+        crate::kit::weather(&mut m2, 0.15, 5);
         let col = Obb::axis_aligned(Vec3::new(yard_c.x, base - 0.15, yard_c.y), Vec3::new(28.0, 0.25, 22.0));
         let mut mm = MeshData::default();
         mm.merge_xf(&m2, &Mat4::from_translation(Vec3::new(yard_c.x, base, yard_c.y)));
@@ -555,13 +555,13 @@ fn toybox_area(b: &mut Builder, top: f32) {
 /// Toy ramp piece: 5 m wide, plateau 2.2 m deep at height 1.4 (z in [-2.2,0]), slope 6 m long down to +Z.
 /// Colliders: plateau box + a slab whose top coincides with the slope surface.
 fn toy_ramp(d: Detail) -> Piece {
-    use crate::meshkit::*;
+    use nocturne_procgen::meshkit::*;
     let (w, h, plat, run) = (5.0f32, 1.4f32, 2.2f32, 6.0f32);
     let mut p = Part::with(d);
     p.add(&wedge(Vec3::new(w, h, run)), Xf::at(0.0, 0.0, run / 2.0));
     p.bevel_box(Xf::at(0.0, h / 2.0, -plat / 2.0), Vec3::new(w / 2.0, h / 2.0, plat / 2.0), 0.04);
     let mut m = p.finish();
-    crate::meshkit::kit::weather(&mut m, 0.5, 17);
+    crate::kit::weather(&mut m, 0.5, 17);
     let len = (h * h + run * run).sqrt();
     let dir = Vec3::new(0.0, -h, run).normalize();
     let nrm = Vec3::new(0.0, run, h).normalize();
@@ -827,7 +827,7 @@ fn dress_bases(b: &mut Builder, rng: &mut Rng) {
     // drifted sand wedges against the container yard (south faces) and the hangar rear
     let mut wedges = MeshData::default();
     let mut n = 0;
-    let mut place_w = |b: &Builder, x: f32, z: f32, yaw: f32, len: f32, h: f32, dep: f32, seed: u32, w: &mut MeshData| {
+    let place_w = |b: &Builder, x: f32, z: f32, yaw: f32, len: f32, h: f32, dep: f32, seed: u32, w: &mut MeshData| {
         let m = sand_drift(len, h, dep, seed);
         let y = b.ground(x, z) - 0.02;
         w.merge_xf(&m, &(Mat4::from_translation(Vec3::new(x, y, z)) * Mat4::from_rotation_y(yaw)));
@@ -847,7 +847,7 @@ fn dress_bases(b: &mut Builder, rng: &mut Rng) {
     w2.fill_color([1.0; 4]);
     b.static_mesh("sand_drifts", w2, MaterialKind::Sand, vec![], SurfaceKind::Sand, false);
     // cable runs from the generators to the tank farm (flat black cables on the ground)
-    let mut cab = crate::meshkit::Part::new();
+    let mut cab = nocturne_procgen::meshkit::Part::new();
     let ys = |b: &Builder, x: f32, z: f32| b.ground(x, z) + 0.03;
     for (k, off) in [0.0f32, 0.12, 0.24].iter().enumerate() {
         let pts = [

@@ -4,7 +4,7 @@
 
 use glam::{Mat4, Quat, Vec3};
 use nocturne_core::Transform;
-use nocturne_procgen::{EnemyKind, LevelDesc, LevelGenParams, PartDef};
+use kestrel_content::{EnemyKind, LevelDesc, LevelGenParams, PartDef};
 use nocturne_render::*;
 use std::collections::HashMap;
 
@@ -94,7 +94,7 @@ impl LevelScene {
     pub fn new(r: &mut Renderer, texture_size: u32) -> Self {
         let t0 = std::time::Instant::now();
         let params = LevelGenParams { texture_size, ..LevelGenParams::default() };
-        let level = nocturne_procgen::generate_level(&params);
+        let level = kestrel_content::generate_level(&params);
         eprintln!("[nocturne_lab] generate_level: {:.2} s", t0.elapsed().as_secs_f32());
         let t1 = std::time::Instant::now();
         let scene = Self::from_level(r, &level);

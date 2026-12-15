@@ -1,9 +1,9 @@
 //! level::builder: mesh/material registry, piece placement with LODs, collision bookkeeping.
 
-use crate::meshkit::kit;
-use crate::meshkit::{Assembly, Detail, MeshExt, Piece};
-use crate::texgen::MaterialKind;
+use crate::kit::{self, Assembly, Piece};
+use crate::materials::MaterialKind;
 use crate::types::*;
+use nocturne_procgen::meshkit::{Detail, MeshExt};
 use glam::{Quat, Vec2, Vec3};
 use nocturne_core::{Heightfield, MeshData, Obb, SurfaceKind, Transform};
 use std::collections::HashMap;

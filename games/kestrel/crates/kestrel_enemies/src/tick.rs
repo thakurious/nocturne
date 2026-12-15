@@ -43,7 +43,7 @@ const CONTACT_RADIUS: f32 = 1.3;
 const POUNCE_DAMAGE: f32 = 22.0;
 const BURST_DAMAGE: f32 = 6.0;
 
-/// hip0..hip5 go FL, ML, BL, BR, MR, FR (see `nocturne_procgen::meshkit::kit::machines::walker`'s doc
+/// hip0..hip5 go FL, ML, BL, BR, MR, FR (see `kestrel_content::meshkit::kit::machines::walker`'s doc
 /// comment); the alternating tripod groups are the two sets that form a stable triangle each.
 const GROUP_A: [usize; 3] = [0, 4, 2]; // front-left, middle-right, back-left
 const GROUP_B: [usize; 3] = [5, 1, 3]; // front-right, middle-left, back-right

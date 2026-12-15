@@ -11,7 +11,7 @@
 use crate::noise::{fbm2, noise2, ridged2, warp2, WarpMode};
 use nocturne_core::{Aabb, Heightfield, MeshData, Rng, Vec2, Vec3};
 
-/// A site the level layout wants flat (building pads, roads, the firing range).
+/// A site the level layout wants flat (building pads, roads, arenas).
 #[derive(Clone, Copy, Debug)]
 pub struct FlatPad {
     pub center: Vec2,

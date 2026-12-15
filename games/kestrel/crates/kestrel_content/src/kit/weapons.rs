@@ -16,10 +16,11 @@
 
 use super::arch::v;
 use super::greeble;
-use crate::meshkit::*;
-use crate::texgen::MaterialKind as M;
+use crate::kit::Assembly;
+use crate::materials::MaterialKind as M;
+use nocturne_procgen::meshkit::*;
 use glam::{Vec2, Vec3};
-use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
+use std::f32::consts::{FRAC_PI_2, TAU};
 
 /// Picatinny-style rail: base + cross slots every 14.5 mm along z in [z0,z1] at (x,y).
 fn rail(p: &mut Part, x: f32, y: f32, z0: f32, z1: f32, w: f32) {

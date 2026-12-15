@@ -28,10 +28,11 @@
 
 use super::arch::v;
 use super::greeble;
-use crate::meshkit::*;
-use crate::texgen::MaterialKind as M;
+use crate::kit::Assembly;
+use crate::materials::MaterialKind as M;
+use nocturne_procgen::meshkit::*;
 use glam::{Vec2, Vec3};
-use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 /// Panel-line grooves baked as darker vertex colour near the given axial positions (lathe about Y).
 fn seam_paint(m: &mut Mesh, ys: &[f32], width: f32, dark: f32) {

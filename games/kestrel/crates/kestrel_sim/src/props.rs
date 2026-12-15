@@ -14,7 +14,7 @@ use kestrel_enemies::EnemySystem;
 use kestrel_proto::*;
 use nocturne_core::{Obb, SurfaceKind};
 use nocturne_physics::{BodyHandle, ColliderRef, Shape};
-use nocturne_procgen::types::PropKind;
+use kestrel_content::types::PropKind;
 
 const MAX_DETONATIONS_PER_TICK: u32 = 3;
 

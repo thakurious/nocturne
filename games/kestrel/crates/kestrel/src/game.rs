@@ -23,7 +23,7 @@ use kestrel_proto::{GameEvent, PlayerInput, SandboxCmd, Snapshot, TracerKind, We
 use kestrel_sim::World;
 use kestrel_sound::SoundDirector;
 use nocturne_core::time::FixedStep;
-use nocturne_procgen::LevelDesc;
+use kestrel_content::LevelDesc;
 use nocturne_render::*;
 use std::time::Instant;
 
@@ -626,7 +626,7 @@ mod reservoir_nav_tests {
     use glam::Vec3;
     use nocturne_ai::nav::{NavGrid, NavParams};
     use nocturne_core::Obb;
-    use nocturne_procgen::{generate_level, LevelGenParams};
+    use kestrel_content::{generate_level, LevelGenParams};
 
     #[test]
     fn reservoir_nav_paths_and_blocked_basin() {

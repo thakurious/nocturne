@@ -5,7 +5,7 @@ use crate::World;
 use glam::{Quat, Vec2, Vec3};
 use kestrel_proto::*;
 use nocturne_core::{Heightfield, MeshData, Obb, SurfaceKind, Transform};
-use nocturne_procgen::types::*;
+use kestrel_content::types::*;
 
 fn box_mesh(h: Vec3) -> MeshData {
     let mut m = MeshData::default();

@@ -9,9 +9,10 @@
 //!   hangar              20 (x) x 14 (z) wide open +Z front, arched ribbed roof
 //!   jersey, wall straight/corner, berm, slab, landing pad, fences, gate
 
-use super::{greeble, weather, *};
-use crate::meshkit::*;
-use crate::texgen::MaterialKind as M;
+use super::{greeble, weather};
+use crate::kit::Piece;
+use crate::materials::MaterialKind as M;
+use nocturne_procgen::meshkit::*;
 use glam::{Vec2, Vec3};
 use nocturne_core::SurfaceKind;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};

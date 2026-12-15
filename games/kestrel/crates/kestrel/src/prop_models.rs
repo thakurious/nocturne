@@ -15,7 +15,7 @@
 use glam::{Mat4, Quat, Vec3};
 use nocturne_asset::{build_lods, load_glb_file, LodSettings};
 use nocturne_core::{MeshData, TextureData, TextureKind};
-use nocturne_procgen::{LevelDesc, PropKind};
+use kestrel_content::{LevelDesc, PropKind};
 use nocturne_render::{ImportedMaterialDesc, MaterialId, MeshId, Renderer};
 use std::collections::HashMap;
 use std::path::Path;
@@ -398,7 +398,7 @@ mod tests {
     }
 
     fn fast_level() -> LevelDesc {
-        nocturne_procgen::generate_level(&nocturne_procgen::LevelGenParams::fast())
+        kestrel_content::generate_level(&kestrel_content::LevelGenParams::fast())
     }
 
     /// A1: every mapping in use passes the fit check; the measured ratios are printed. The table of every candidate is

@@ -2,10 +2,10 @@
 
 use glam::{Quat, Vec3};
 use nocturne_core::{Obb, SurfaceKind};
-use nocturne_procgen::level::check::*;
-use nocturne_procgen::meshkit::kit;
+use kestrel_content::level::check::*;
+use kestrel_content::kit;
+use kestrel_content::*;
 use nocturne_procgen::meshkit::{Detail, MeshExt};
-use nocturne_procgen::*;
 use std::sync::OnceLock;
 
 fn level() -> &'static LevelDesc {

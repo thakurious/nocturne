@@ -3,11 +3,11 @@
 
 use super::builder::*;
 use super::world::{FENCE_R, RING_R};
-use crate::meshkit::kit::{nature as nk, vnoise};
-use crate::meshkit::{Detail, MeshExt};
-use crate::scatter::{self, Exclusion};
-use crate::terrain::FlatPad;
-use crate::texgen::MaterialKind;
+use crate::kit::{nature as nk, vnoise};
+use crate::materials::MaterialKind;
+use nocturne_procgen::meshkit::Detail;
+use nocturne_procgen::scatter::{self, Exclusion};
+use nocturne_procgen::terrain::FlatPad;
 use crate::types::*;
 use glam::{Quat, Vec2, Vec3};
 use nocturne_core::{Obb, Rng, SurfaceKind, Transform};

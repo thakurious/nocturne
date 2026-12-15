@@ -7,7 +7,6 @@
 
 use super::core::{MeshExt, Mesh, Xf};
 use super::prims::*;
-use crate::texgen::MaterialKind;
 use glam::{Vec2, Vec3};
 use nocturne_core::{Obb, SurfaceKind, Transform};
 
@@ -168,35 +167,35 @@ impl Part {
     }
 }
 
-/// One mesh of a kit piece with its (single) material.
+/// One mesh of a kit piece with its (single) material key.
 #[derive(Clone)]
-pub struct PieceMesh {
+pub struct PieceMesh<M> {
     pub name: String,
     pub mesh: Mesh,
-    pub material: MaterialKind,
+    pub material: M,
     /// 0 = not emissive.
     pub emissive: f32,
 }
 
 /// A static kit piece in its local frame (origin at ground centre unless documented).
 #[derive(Clone)]
-pub struct Piece {
+pub struct Piece<M> {
     pub name: String,
-    pub meshes: Vec<PieceMesh>,
+    pub meshes: Vec<PieceMesh<M>>,
     /// Local-space collision boxes.
     pub colliders: Vec<Obb>,
     pub surface: SurfaceKind,
 }
 
-impl Piece {
+impl<M> Piece<M> {
     pub fn new(name: &str, surface: SurfaceKind) -> Self {
         Piece { name: name.to_string(), meshes: vec![], colliders: vec![], surface }
     }
-    pub fn mesh(mut self, name: &str, mesh: Mesh, material: MaterialKind) -> Self {
+    pub fn mesh(mut self, name: &str, mesh: Mesh, material: M) -> Self {
         self.meshes.push(PieceMesh { name: name.to_string(), mesh, material, emissive: 0.0 });
         self
     }
-    pub fn glow(mut self, name: &str, mesh: Mesh, material: MaterialKind, emissive: f32) -> Self {
+    pub fn glow(mut self, name: &str, mesh: Mesh, material: M, emissive: f32) -> Self {
         self.meshes.push(PieceMesh { name: name.to_string(), mesh, material, emissive });
         self
     }
@@ -238,28 +237,34 @@ impl Piece {
 
 /// A named part of an assembly.
 #[derive(Clone)]
-pub struct AsmPart {
+pub struct AsmPart<M> {
     pub name: String,
     pub mesh: Mesh,
-    pub material: MaterialKind,
+    pub material: M,
     pub local: Transform,
     pub emissive: f32,
 }
 
 /// Multi-part object (enemy, viewmodel, projectile).
-#[derive(Clone, Default)]
-pub struct Assembly {
+#[derive(Clone)]
+pub struct Assembly<M> {
     pub name: String,
-    pub parts: Vec<AsmPart>,
+    pub parts: Vec<AsmPart<M>>,
     pub sockets: Vec<(String, Transform)>,
     pub scalars: Vec<(String, f32)>,
 }
 
-impl Assembly {
+impl<M> Default for Assembly<M> {
+    fn default() -> Self {
+        Assembly { name: String::new(), parts: Vec::new(), sockets: Vec::new(), scalars: Vec::new() }
+    }
+}
+
+impl<M> Assembly<M> {
     pub fn new(name: &str) -> Self {
         Assembly { name: name.to_string(), ..Default::default() }
     }
-    pub fn part(&mut self, name: &str, mesh: Mesh, material: MaterialKind, local: Xf, emissive: f32) -> &mut Self {
+    pub fn part(&mut self, name: &str, mesh: Mesh, material: M, local: Xf, emissive: f32) -> &mut Self {
         self.parts.push(AsmPart { name: name.to_string(), mesh, material, local: local.to_transform(), emissive });
         self
     }

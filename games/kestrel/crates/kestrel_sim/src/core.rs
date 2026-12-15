@@ -13,7 +13,7 @@ use kestrel_proto::*;
 use nocturne_ai::nav::{NavGrid, NavParams};
 use nocturne_core::{Obb, Rng, SurfaceKind};
 use nocturne_physics::*;
-use nocturne_procgen::types::{self as pg, LevelDesc, PropKind, PropShape};
+use kestrel_content::types::{self as pg, LevelDesc, PropKind, PropShape};
 
 pub const TICK_DT: f32 = nocturne_core::SIM_DT;
 pub const MAX_PROPS: u32 = 400;

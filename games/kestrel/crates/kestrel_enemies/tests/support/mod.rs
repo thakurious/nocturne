@@ -1,18 +1,18 @@
 #![allow(dead_code)]
 //! Shared test fixtures: a mock `EnemyHost` (flat or sloped ground, box obstacles, a scripted player)
 //! and a cheap way to get the REAL `PartLibrary` (same mesh/socket/scalar data the actual game uses,
-//! via `nocturne_procgen::level::builder::build_parts`) without generating a whole level.
+//! via `kestrel_content::level::builder::build_parts`) without generating a whole level.
 
 use glam::{Quat, Vec2, Vec3};
 use kestrel_proto::{EnemyHost, GameEvent, HostHit, Model, Noise, PlayerTarget, ProjectileKind, SurfaceKind, TracerKind};
 use nocturne_ai::nav::{NavGrid, NavParams};
 use nocturne_core::{Heightfield, Obb};
-use nocturne_procgen::level::builder::{build_parts, Builder};
-use nocturne_procgen::types::PartLibrary;
+use kestrel_content::level::builder::{build_parts, Builder};
+use kestrel_content::types::PartLibrary;
 use std::collections::HashMap;
 
 /// The real part/socket/scalar data for "drone"/"walker"/"turret", built the same way the actual game
-/// does (`nocturne_procgen::level::builder::build_parts`) but without generating a whole level (no terrain,
+/// does (`kestrel_content::level::builder::build_parts`) but without generating a whole level (no terrain,
 /// no erosion): just the three enemy assemblies, which is fast enough for unit tests.
 pub fn real_part_library() -> PartLibrary {
     let mut b = Builder {

@@ -9,7 +9,7 @@
 
 use glam::{Mat4, Vec3};
 use kestrel_proto::{Model, WeaponKind};
-use nocturne_procgen::{LevelDesc, PartDef};
+use kestrel_content::{LevelDesc, PartDef};
 use nocturne_render::*;
 use std::collections::HashMap;
 
@@ -556,7 +556,7 @@ fn close_view(name: &str, hf: &nocturne_core::Heightfield, centre: Vec3, radius:
 
 /// Three close review views: the densest wooden crate stack, the densest barrel group, and the largest static boulder.
 fn prop_views(level: &LevelDesc, hf: &nocturne_core::Heightfield) -> Vec<LevelView> {
-    use nocturne_procgen::PropKind;
+    use kestrel_content::PropKind;
     let mut out = Vec::new();
     let crates: Vec<Vec3> = level.dynamics.iter().filter(|d| d.kind == PropKind::WoodCrate).map(|d| d.transform.pos).collect();
     if let Some((c, r)) = cluster_centre(&crates) {
@@ -637,8 +637,8 @@ mod tests {
     /// every corner of the boulder's box) must project inside the picture and in front of the camera.
     #[test]
     fn w10_prop_views_frame_their_props() {
-        use nocturne_procgen::{LevelGenParams, PropKind};
-        let level = nocturne_procgen::generate_level(&LevelGenParams::fast());
+        use kestrel_content::{LevelGenParams, PropKind};
+        let level = kestrel_content::generate_level(&LevelGenParams::fast());
         let views = prop_views(&level, &level.heightfield);
         let names: Vec<&str> = views.iter().map(|v| v.name.as_str()).collect();
         assert_eq!(names, ["props_crates", "props_barrels", "props_boulder"], "one view per review subject");

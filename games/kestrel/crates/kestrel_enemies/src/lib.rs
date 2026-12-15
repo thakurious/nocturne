@@ -20,7 +20,7 @@ mod wasp;
 
 use kestrel_proto::{BeamView, EnemyHost, EnemyKind, EnemyRayHit, EnemyVolume, EntityId, EntityView, GameEvent, LightView, Vec3};
 use nocturne_core::Rng;
-use nocturne_procgen::types::PartLibrary;
+use kestrel_content::types::PartLibrary;
 use parts::PartTables;
 
 pub struct EnemySystem {

@@ -1,12 +1,12 @@
-//! nocturne_procgen: every mesh, texture and placement in Kestrel Range, generated from a seed.
+//! nocturne_procgen: deterministic procedural content for any 3D game, generated from a seed.
+//! Noise and fractals, heightfield terrain with erosion, Poisson scatter, mesh primitives/builder, the PBR
+//! texture-synthesis toolkit and a generic level-description contract (`types`).
 //! See docs/ARCHITECTURE.md section 5.3.
 //!
 //! Module ownership:
 //!   noise, terrain, texgen, scatter  -> "terrain + materials" owner
-//!   meshkit, level                   -> "mesh kit + level layout" owner
-//!   types                            -> frozen contract (additive changes only, report them)
+//!   meshkit, types                   -> "mesh kit + level layout" owner
 
-pub mod level;
 pub mod meshkit;
 pub mod noise;
 pub mod scatter;
@@ -14,5 +14,4 @@ pub mod terrain;
 pub mod texgen;
 pub mod types;
 
-pub use level::generate_level;
 pub use types::*;
