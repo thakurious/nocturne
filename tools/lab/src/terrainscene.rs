@@ -484,6 +484,7 @@ impl TerrainScene {
             ui: &self.ui,
             water: &self.water,
             grass: None,
+            impostors: &[],
         }
     }
 

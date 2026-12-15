@@ -442,6 +442,7 @@ impl WaterScene {
             ui: &self.ui,
             water: &layout.water,
             grass: None,
+            impostors: &[],
         }
     }
 }

@@ -319,6 +319,11 @@ impl CullContext {
                 continue;
             }
             stats.considered += 1;
+            // Screen-door fade fully out: skip before any frustum/LOD work (zero GPU cost).
+            if inst.tint[3] <= 0.001 {
+                stats.culled += 1;
+                continue;
+            }
             let m = &inst.transform;
             let c = m.transform_point3(mesh.center);
             let sc = scale_of(m);

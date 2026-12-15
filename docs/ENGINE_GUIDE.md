@@ -171,6 +171,7 @@ Source: engine/samples/src/render_scene.rs
             ui: &ui,
             water: &[],
             grass: None,
+            impostors: &[],
         };
         let (px, stats) = renderer.render_to_rgba8_with_stats(&frame);
         pixels = px;
@@ -931,6 +932,7 @@ Source: engine/samples/src/mini_game.rs
                 ui: &ui,
                 water: &[],
                 grass: None,
+                impostors: &[],
             };
             let (px, stats) = renderer.render_to_rgba8_with_stats(&frame);
 ```

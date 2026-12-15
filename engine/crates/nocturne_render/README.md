@@ -339,3 +339,56 @@ Modules (`engine/crates/nocturne_render/src/`):
   (384x256, flat ground + 128 x 128 grass patch, radius 40, zero-density road stripe; 2 frames, checks green
   pixels, `"grass"` pass timing, and that moving `center_xz` by 10 m keeps anchor rebuilds = 1 and patch
   uploads = 1 with 0 GPU errors).
+
+## W5-9a: hemisphere octahedral impostors + screen-door dither fade
+
+### Screen-door dither fade (`inst.tint[3]`)
+
+- `MeshInstance::tint[3]` is the screen-door fade alpha in `[0, 1]`. `1.0` is the opaque fast path (zero change for
+  existing callers); `(0, 1)` discards a deterministic 4x4 Bayer pattern (`bayer4x4` / `dither_discard` in
+  `shaders/common.wgsl`) in both `prepass.wgsl` and `forward.wgsl` using the same `@builtin(position) @invariant`
+  pixel coordinate, so the depth-EQUAL forward test stays consistent; `<= 0.001` is skipped by `culling.rs`
+  (treated as culled, zero draw calls). The complementary helper `dither_discard_complementary(t, p)` is the exact
+  boolean complement of `dither_discard(1 - t, p)` for gap-free 3D-to-impostor cross-fades. Dither discards run
+  after derivative computation in `forward.wgsl` so `dpdx`/`dpdy` stay in uniform control flow.
+- `ImpostorInstance::with_fade_out(alpha)` sets standard fade-out; `with_fade_in(alpha)` sets negative fade for the
+  complementary fade-in (`fade = 0.0` is culled, `fade = 1.0` opaque).
+
+### Hemisphere octahedral impostors (`impostor.rs`, `passes/impostor.rs`, `shaders/impostor_bake.wgsl`, `shaders/impostor.wgsl`)
+
+- `ImpostorDesc { grid, tile_size, yaw_rad, alpha_cutoff }` defaults to `5` x `128 px` tiles (a `640 x 640` atlas),
+  `yaw_rad = 0`, `alpha_cutoff = 0.45`; `grid` is clamped to `3..=13` and `tile_size` to `32..=512`.
+  `ImpostorBakePart { mesh, material, local }` supplies any uploaded mesh/material pairs in impostor object space.
+- `Renderer::bake_impostor(&parts, &desc) -> Result<ImpostorId, String>` computes the combined transformed AABB
+  (`center`, padded `radius = half_diagonal * 1.04`), renders every hemisphere view direction
+  `hemisphere_capture_dir(i, j, grid, yaw_rad)` (`x = (i+j)/(g-1) - 1`, `z = (i-j)/(g-1)`, `y = max(0, 1-|x|-|z|)`,
+  normalised and yawed around `+Y`) from an orthographic camera at `center + dir * 2 * radius` into an
+  `Rgba8UnormSrgb` lighting-independent albedo+alpha atlas (hardware sRGB encodes linear albedo; alpha is 1 for
+  covered texels, 0 transparent) and an `Rgba8Unorm` object-space normal+AO atlas, then runs a 5x5 cell-clamped
+  edge-bleed pass (transparent texels copy the nearest opaque neighbour's RGB/normal/AO inside their own tile while
+  keeping alpha 0, preventing dark halos and cross-cell bleed). `Renderer::impostor_meta(id)` returns
+  `ImpostorMeta { center, radius, grid, tile_size, yaw_rad, alpha_cutoff, vram_bytes }`, with
+  `vram_bytes = 2 * (grid * tile_size)^2 * 4` (e.g. 294,912 for 3x64, 3,276,800 for 5x128). The bake submits its
+  own encoder and never mutates frame targets, history, globals, the shared instance buffer or pass state.
+- `RenderFrame::impostors: &[ImpostorInstance]` (default `&[]`) draws through pass `[7a2]` right after `grass` and
+  before `water`/`sky_fog`/`taa`, timed as `pass_names::IMPOSTORS` (`"impostors"`). It reuses a group-1 lighting
+  bind group built over `targets.depth_copy` while writing `targets.depth.view` (same hazard-free pattern as
+  `GrassPass`), loads `hdr[0]` + `velocity`, writes reverse-Z depth and exact unjittered TAA velocity, and is
+  skipped (0 draws) when `frame.impostors` is empty or `debug_view != Lit`.
+- CPU preparation frustum-culls each instance (sphere at `position + rot_yaw(meta.center, yaw) * scale` with radius
+  `meta.radius * scale`), skips `|fade| <= 0.001` and invalid ids, groups survivors by `ImpostorId` in stable order,
+  uploads one growable vertex buffer and issues **one instanced draw call per active `ImpostorId`** (2 triangles
+  per impostor). The vertex shader builds the billboard basis from `to_cam` with the same `capture_basis` rule
+  (signed `+Z` up reference for near-vertical views) and maps `+right -> +u`, `+up -> -v`. The fragment shader
+  folds the object-space view direction onto the octahedral grid, blends the 2x2 neighbouring tiles weighted by
+  alpha (albedo/normal/AO weighted by `w * a`, normalised by `a`), discards below `alpha_cutoff`, applies the
+  screen-door fade, rotates the baked object normal by instance yaw, and shades with the forward lighting helpers
+  (`make_surface` roughness 0.82, `sun_shadow`, `brdf_cos`, `0.22/PI` foliage translucency, `ambient_light`,
+  `G.exposure.x`). Fog is applied by the existing `sky_fog` composite over the written depth.
+- Tests: CPU `impostor::tests` cover the grid-3 worked blueprint case (centre straight up, corners on the horizon,
+  degree round-trip across grids 3/5/7 and yaws 0/0.73/-1.9, orthonormal `capture_basis`, Bayer 0..15 coverage and
+  exact complementary partition); GPU `renderer::tests::gpu_dither_fade_partial_and_zero_alpha_cull` measures the
+  0.5 dither coverage (~50%) and zero-alpha cull (0 draws); GPU
+  `renderer::tests::gpu_impostor_bake_orientation_lighting_silhouette_and_batching` verifies grid 3/64 and grid 5/128
+  metadata/VRAM, upright green-above-brown orientation, ±25% silhouette match at azimuths 0/90/210 and elevation 35,
+  noon vs dusk luminance change, byte-stable renderer state across baking, and 50 instances in 1 draw call.

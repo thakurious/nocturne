@@ -77,6 +77,10 @@ fn fs_main(in: VsOut) -> FsOut {
 #ifdef CUTOUT
     let duvdx = dpdx(in.uv);
     let duvdy = dpdy(in.uv);
+#endif
+    // Screen-door fade-out: exact same pixel decision as forward.wgsl (same @invariant position).
+    if (dither_discard(inst.tint.a, in.pos.xy)) { discard; }
+#ifdef CUTOUT
     if (cutout_discard(m, in.uv, duvdx, duvdy)) { discard; }
 #endif
     var o: FsOut;

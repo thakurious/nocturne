@@ -174,3 +174,32 @@ fn linearize_depth(d: f32) -> f32 {
     // Reverse-Z infinite: d = near / z_view  =>  z_view = near / d
     return G.camera_pos.w / max(d, 1e-8);
 }
+
+// Deterministic 4x4 Bayer screen-door threshold (standard matrix 0..15, centred in [0, 1)).
+const BAYER4X4: array<u32, 16> = array<u32, 16>(
+     0u,  8u,  2u, 10u,
+    12u,  4u, 14u,  6u,
+     3u, 11u,  1u,  9u,
+    15u,  7u, 13u,  5u,
+);
+fn bayer4x4(p: vec2u) -> f32 {
+    let x = p.x & 3u;
+    let y = p.y & 3u;
+    return (f32(BAYER4X4[y * 4u + x]) + 0.5) / 16.0;
+}
+
+// Standard fade (alpha in [0, 1]): keeps pixels where alpha > threshold.
+// Fast path: alpha >= 0.999 never discards.
+fn dither_discard(alpha: f32, frag_xy: vec2f) -> bool {
+    if (alpha >= 0.999) { return false; }
+    if (alpha <= 0.001) { return true; }
+    return alpha <= bayer4x4(vec2u(frag_xy));
+}
+
+// Complementary fade-in (alpha in [0, 1]): keeps pixels where (1 - alpha) <= threshold.
+// Exact partition with dither_discard(1.0 - alpha, frag_xy): zero gaps, zero overlap.
+fn dither_discard_complementary(alpha: f32, frag_xy: vec2f) -> bool {
+    if (alpha >= 0.999) { return false; }
+    if (alpha <= 0.001) { return true; }
+    return (1.0 - alpha) > bayer4x4(vec2u(frag_xy));
+}

@@ -262,6 +262,7 @@ impl Scene {
                 ui: &ui,
                 water: &[],
                 grass: None,
+                impostors: &[],
             };
             let (px, stats) = self.renderer.render_to_rgba8_with_stats(&frame);
             pixels = px;

@@ -12,6 +12,7 @@ pub mod exposure;
 pub mod gi;
 pub mod globals;
 pub mod gpu;
+pub mod impostor;
 pub mod layouts;
 pub mod lighting;
 pub mod lod;
@@ -28,6 +29,7 @@ pub mod water; // W4-W1: CPU wave model and GPU band tiles
 pub use water::{Wave, WaveSet}; // W4-W1
 
 pub use gi::{mean_albedo, GiSource};
+pub use impostor::{ImpostorBakePart, ImpostorDesc, ImpostorId, ImpostorInstance, ImpostorMeta};
 pub use nocturne_trace;
 pub use gpu::{create_device, create_device_with, create_instance, Gpu, GpuCapabilities};
 pub use renderer::{FrameStats, Renderer};

@@ -330,6 +330,7 @@ fn criterion_10_mirror_reflects_sky() {
         ui: &ui,
         water: &water,
         grass: None,
+        impostors: &[],
     };
     let env = Environment::at_time(13.0);
     let _ = r.render_to_rgba8(&frame(env));
@@ -370,6 +371,7 @@ fn depth_colour_pixel(r: &mut Renderer, mesh: MeshId, mat: MaterialId, ui: &UiDr
         ui,
         water,
         grass: None,
+        impostors: &[],
     };
     let _ = r.render_to_rgba8(&frame);
     let px = r.render_to_rgba8(&frame);
@@ -501,6 +503,7 @@ fn criterion_12_hdr_has_no_invalid_values() {
             camera: cam, time: 1.0, dt: 1.0 / 60.0, env,
             instances: &inst, lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water: &water,
             grass: None,
+            impostors: &[],
         };
         let px = r.render_to_rgba8(&frame);
         assert_eq!(px.len(), (w * h * 4) as usize);
@@ -511,6 +514,7 @@ fn criterion_12_hdr_has_no_invalid_values() {
         camera: cam, time: 1.0, dt: 1.0 / 60.0, env,
         instances: &inst, lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water: &water,
         grass: None,
+        impostors: &[],
     };
     let _ = r.render_to_rgba8(&frame);
     let _ = r.render_to_rgba8(&frame);
@@ -559,6 +563,7 @@ fn criterion_13_night_foam_is_dark() {
         camera: cam, time: 1.0, dt: 1.0 / 60.0, env,
         instances: &inst_dbg, lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water: &water,
         grass: None,
+        impostors: &[],
     };
     let _ = r_dbg.render_to_rgba8(&frame_dbg);
     let mask_px = r_dbg.render_to_rgba8(&frame_dbg);
@@ -589,6 +594,7 @@ fn criterion_13_night_foam_is_dark() {
             camera: cam, time: 1.0, dt: 1.0 / 60.0, env,
             instances: &inst, lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water: &water,
             grass: None,
+            impostors: &[],
         };
         let _ = r.render_to_rgba8(&frame);
         r.render_to_rgba8(&frame)
@@ -815,6 +821,7 @@ fn t4_wave_height_reaches_the_picture() {
         camera: cam, time: 1.0, dt: 1.0 / 60.0, env,
         instances: &[], lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water: &water,
         grass: None,
+        impostors: &[],
     };
     let _ = r.render_to_rgba8(&frame);
     let _ = r.render_to_rgba8(&frame); // flushes the first frame's depth dump
@@ -893,6 +900,7 @@ fn render_hdr_frames(gpu: &Gpu, w: u32, h: u32, frames: &[(Camera, RenderFrameEn
             camera: *cam, time: fe.time, dt: fe.dt, env: fe.env,
             instances: &[], lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water: &water,
             grass: None,
+            impostors: &[],
         };
         let _ = r.render_to_rgba8(&frame);
     }
@@ -902,6 +910,7 @@ fn render_hdr_frames(gpu: &Gpu, w: u32, h: u32, frames: &[(Camera, RenderFrameEn
         camera: *cam, time: fe.time + fe.dt, dt: fe.dt, env: fe.env,
         instances: &[], lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water: &water,
         grass: None,
+        impostors: &[],
     };
     let _ = r.render_to_rgba8(&frame);
     drop(r);
@@ -1143,6 +1152,7 @@ fn render_foam_debug(gpu: &Gpu, w: u32, h: u32, cam: Camera, env: Environment, w
         camera: cam, time, dt: 1.0 / 60.0, env,
         instances: &inst, lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water: &water,
         grass: None,
+        impostors: &[],
     };
     let _ = r.render_to_rgba8(&frame);
     let px = r.render_to_rgba8(&frame);
@@ -1323,6 +1333,7 @@ fn pond_night_frame_px(r: &mut Renderer, mesh: MeshId, mat: MaterialId, ui: &UiD
         ui,
         water,
         grass: None,
+        impostors: &[],
     };
     let _ = r.render_to_rgba8(&frame);
     let px = r.render_to_rgba8(&frame);
@@ -1469,6 +1480,7 @@ fn render_checker_hdr(gpu: &Gpu, w: u32, h: u32, wind_speed: f32, with_water: bo
         camera: checker_view(), time: 1.0, dt: 1.0 / 60.0, env,
         instances: &inst, lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water,
         grass: None,
+        impostors: &[],
     };
     let _ = r.render_to_rgba8(&frame);
     let _ = r.render_to_rgba8(&frame);
@@ -1594,6 +1606,7 @@ fn render_checker_debug4_hdr(gpu: &Gpu, w: u32, h: u32, wind_speed: f32, tag: &s
         camera: checker_view(), time: 1.0, dt: 1.0 / 60.0, env,
         instances: &inst, lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water: &wet,
         grass: None,
+        impostors: &[],
     };
     let _ = r.render_to_rgba8(&frame);
     let _ = r.render_to_rgba8(&frame);
@@ -1772,6 +1785,7 @@ fn foam_hdr_frame(gpu: &Gpu, w: u32, h: u32, cam: Camera, env: Environment, wind
         camera: cam, time, dt: 1.0 / 60.0, env,
         instances: &inst, lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water: &water,
         grass: None,
+        impostors: &[],
     };
     let _ = r.render_to_rgba8(&frame);
     let _ = r.render_to_rgba8(&frame);
@@ -1913,6 +1927,7 @@ fn u7_foam_is_not_paper_white() {
         camera: cam, time: 2.0, dt: 1.0 / 60.0, env,
         instances: &inst, lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water: &dry,
         grass: None,
+        impostors: &[],
     };
     let _ = r.render_to_rgba8(&frame);
     let _ = r.render_to_rgba8(&frame);
@@ -2089,6 +2104,7 @@ fn u9_crest_foam_persists_then_fades() {
             env,
             instances: &[], lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water: &water,
             grass: None,
+            impostors: &[],
         };
         let px = r.render_to_rgba8(&frame);
         let d = disp012(&set, rest, t);

@@ -265,6 +265,7 @@ impl TestScene {
             ui: &self.ui,
             water: &[],
             grass: None,
+            impostors: &[],
         }
     }
 

@@ -8,6 +8,8 @@ use glam::{Mat4, Quat, Vec2, Vec3};
 use std::ops::BitOr;
 use std::sync::Arc;
 
+pub use crate::impostor::{ImpostorBakePart, ImpostorDesc, ImpostorId, ImpostorInstance, ImpostorMeta};
+
 /// Handle to a mesh uploaded with `Renderer::upload_mesh`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MeshId(pub u32);
@@ -52,7 +54,9 @@ pub struct MeshInstance {
     pub material: MaterialId,
     pub transform: Mat4,
     pub prev_transform: Mat4,
-    /// Multiplies base colour (rgb, linear). `a` is reserved (opaque path ignores it).
+    /// Multiplies base colour (rgb, linear). `a` is the screen-door dither fade in `[0, 1]`: `1.0` is the opaque
+    /// fast path; values in `(0, 1)` discard a deterministic 4x4 Bayer pattern in both prepass and forward;
+    /// `<= 0.001` is treated as culled by the CPU cull step (zero GPU work).
     pub tint: [f32; 4],
     /// Multiplier on the material emissive colour (1 = as authored). For UNLIT instances this is the output brightness.
     pub emissive: f32,
@@ -479,10 +483,12 @@ pub struct RenderFrame<'a> {
     pub water: &'a [WaterBody],
     /// Optional GPU toroidal Bézier grass field (`None` = the grass pass costs nothing).
     pub grass: Option<&'a GrassField>,
+    /// Baked hemisphere octahedral impostor instances (empty = the impostor pass costs nothing).
+    pub impostors: &'a [ImpostorInstance],
 }
 
 impl<'a> RenderFrame<'a> {
-    /// Frame with every optional list empty and no grass; set the fields you need.
+    /// Frame with every optional list empty, no grass and no impostors; set the fields you need.
     pub fn new(camera: Camera, env: Environment) -> Self {
         Self { camera, env, ..Default::default() }
     }
@@ -503,6 +509,7 @@ impl<'a> Default for RenderFrame<'a> {
             ui: &EMPTY_UI,
             water: &[],
             grass: None,
+            impostors: &[],
         }
     }
 }

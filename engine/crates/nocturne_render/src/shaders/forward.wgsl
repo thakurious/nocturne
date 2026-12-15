@@ -77,6 +77,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     let duvdy = dpdy(in.uv);
 
     let inst = instances[in.inst];
+    // Screen-door fade-out: same pixel decision as prepass.wgsl so the depth-EQUAL test stays consistent.
+    if (dither_discard(inst.tint.a, in.pos.xy)) { discard; }
     let m = materials[inst.material];
     let emissive = m.emissive.rgb * inst.emissive;
 

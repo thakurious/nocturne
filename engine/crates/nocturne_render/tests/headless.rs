@@ -54,6 +54,7 @@ fn frame<'a>(instances: &'a [MeshInstance], ui: &'a UiDrawList, lines: &'a [Debu
         ui,
         water: &[],
         grass: None,
+        impostors: &[],
     }
 }
 

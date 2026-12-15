@@ -8,6 +8,7 @@ pub mod decals;
 pub mod forward;
 pub mod grass;
 pub mod gtao;
+pub mod impostor;
 pub mod particles;
 pub mod post;
 pub mod prepass;

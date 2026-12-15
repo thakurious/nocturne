@@ -25,6 +25,8 @@ pub mod pass_names {
     pub const CLUSTERS: &str = "clusters";
     pub const ATMOSPHERE: &str = "atmosphere";
     pub const FORWARD: &str = "forward";
+    pub const GRASS: &str = "grass";
+    pub const IMPOSTORS: &str = "impostors";
     pub const WATER: &str = "water";
     pub const SKY: &str = "sky_fog";
     pub const CLOUDS: &str = "clouds";

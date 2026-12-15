@@ -131,6 +131,7 @@ pub fn run(out_dir: &str) -> Result<MiniGameResult, String> {
                 ui: &ui,
                 water: &[],
                 grass: None,
+                impostors: &[],
             };
             let (px, stats) = renderer.render_to_rgba8_with_stats(&frame);
             if px.len() != (width * height * 4) as usize {

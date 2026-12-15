@@ -57,7 +57,7 @@ fn main() {
                 m.emissive = lum;
                 m
             }).collect();
-            let frame = RenderFrame { camera: cam, time: 0.0, dt: 1.0 / 60.0, env, instances: &inst, lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water: &[], grass: None };
+            let frame = RenderFrame { camera: cam, time: 0.0, dt: 1.0 / 60.0, env, instances: &inst, lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water: &[], grass: None, impostors: &[] };
             let mut px = Vec::new();
             for _ in 0..4 {
                 px = r.render_to_rgba8(&frame);
@@ -112,7 +112,7 @@ fn main() {
                     m.emissive = lum;
                     m
                 }).collect();
-                let frame = RenderFrame { camera: cam, time: 0.0, dt: 1.0 / 60.0, env, instances: &inst, lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water: &[], grass: None };
+                let frame = RenderFrame { camera: cam, time: 0.0, dt: 1.0 / 60.0, env, instances: &inst, lights: &[], particles: &[], decals: &[], lines: &[], ui: &ui, water: &[], grass: None, impostors: &[] };
                 let mut px = Vec::new();
                 for _ in 0..3 {
                     px = r.render_to_rgba8(&frame);

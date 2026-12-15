@@ -12,7 +12,7 @@ use crate::culling::{CullContext, CullView, DrawBatch};
 use crate::globals::{GlobalsGpu, GlobalsInput, HistoryMatrices};
 use crate::gpu::Gpu;
 use crate::layouts::BindLayouts;
-use crate::passes::{self, clouds::CloudsPass, clusters::ClusterPass, decals::DecalsPass, forward::ForwardPass, grass::GrassPass, gtao::GtaoPass, particles::ParticlesPass, post::PostPass, prepass::PrepassPass, shadows::ShadowPass, sky::SkyPass, taa::TaaPass, ui::UiPass, water::WaterPass, Counters, PassCtx, PrepareCtx};
+use crate::passes::{self, clouds::CloudsPass, clusters::ClusterPass, decals::DecalsPass, forward::ForwardPass, grass::GrassPass, gtao::GtaoPass, impostor::ImpostorPass, particles::ParticlesPass, post::PostPass, prepass::PrepassPass, shadows::ShadowPass, sky::SkyPass, taa::TaaPass, ui::UiPass, water::WaterPass, Counters, PassCtx, PrepareCtx};
 use crate::resources::{MaterialTable, MeshPool};
 use crate::settings::{DebugView, RenderSettings};
 use crate::targets::{render_size_for, Targets};
@@ -78,6 +78,7 @@ pub struct Renderer {
     sky: SkyPass,          // [6] LUTs, [8] sky + fog
     forward: ForwardPass,  // [7]
     grass: GrassPass,      // [7a] wave 5: GPU toroidal Bézier grass after opaque, before water/sky
+    impostor: ImpostorPass, // [7a2] wave 5: hemisphere octahedral impostors after grass, before water/sky
     water: WaterPass,      // [7b] wave 4: after the opaque scene, before sky + fog
     gi: crate::gi::GiVolume, // probe bounce light (updated on the CPU each frame, read by ambient.wgsl)
     clouds: CloudsPass,    // [8]
@@ -132,6 +133,7 @@ impl Renderer {
         let sky = SkyPass::new(&device, &queue, &layouts);
         let forward = ForwardPass::new(&device, &layouts);
         let grass = GrassPass::new(&device, &layouts);
+        let impostor = ImpostorPass::new(&device, &layouts);
         let water = WaterPass::new(&device, &queue, &layouts);
         let gi = crate::gi::GiVolume::new(&device);
         let mut clouds = CloudsPass::new(&device, &queue, &layouts);
@@ -169,6 +171,7 @@ impl Renderer {
             sky,
             forward,
             grass,
+            impostor,
             water,
             gi,
             clouds,
@@ -287,6 +290,17 @@ impl Renderer {
     /// Edge length of the material texture arrays (0 before the first material).
     pub fn texture_size_px(&self) -> u32 {
         self.materials.texture_size()
+    }
+
+    /// Bake a hemisphere octahedral impostor atlas from uploaded mesh/material parts (wave 5 W5-9a). Submits its
+    /// own GPU work and never mutates frame targets, history, globals or the shared instance buffer.
+    pub fn bake_impostor(&mut self, parts: &[crate::impostor::ImpostorBakePart], desc: &crate::impostor::ImpostorDesc) -> Result<crate::impostor::ImpostorId, String> {
+        self.impostor.bake(&self.device, &self.queue, &self.pool, &self.materials, &self.frame_bg, parts, desc)
+    }
+
+    /// Metadata of a baked impostor (`None` for an invalid id).
+    pub fn impostor_meta(&self, id: crate::impostor::ImpostorId) -> Option<crate::impostor::ImpostorMeta> {
+        self.impostor.meta(id)
     }
 
     /// Tell the renderer where the flat floor of the level is (world y) and how far from the origin it extends, so the
@@ -412,7 +426,7 @@ impl Renderer {
         let total = self.timer.last_gpu_total?;
         let mut pixel = 0.0;
         for (n, ms) in &self.timer.last_gpu {
-            let scales = matches!(*n, pass_names::PREPASS | pass_names::GTAO | pass_names::FORWARD | "grass" | pass_names::SKY | pass_names::CLOUDS | pass_names::TRANSPARENT)
+            let scales = matches!(*n, pass_names::PREPASS | pass_names::GTAO | pass_names::FORWARD | pass_names::GRASS | pass_names::IMPOSTORS | pass_names::SKY | pass_names::CLOUDS | pass_names::TRANSPARENT)
                 || (*n == pass_names::TAA && s.upscaler == crate::settings::Upscaler::Spatial);
             if scales {
                 pixel += *ms;
@@ -544,6 +558,8 @@ impl Renderer {
             && frame.grass.and_then(|g| g.patch.as_ref()).is_some()
             && frame.grass.is_some_and(|g| g.radius_m.is_finite() && g.radius_m > 0.0);
         let grass_lighting_bg = if grass_active { Some(self.make_lighting_bg(&self.targets.depth_copy.view)) } else { None };
+        let impostor_active = settings.debug_view == DebugView::Lit && !frame.impostors.is_empty();
+        let impostor_lighting_bg = if impostor_active { Some(self.make_lighting_bg(&self.targets.depth_copy.view)) } else { None };
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let debug_scene = settings.debug_view == DebugView::Lit;
         let mut resolved = 0usize;
@@ -591,8 +607,14 @@ impl Renderer {
             self.timer.end(&mut enc, s);
             // [7a] GPU toroidal Bézier grass (wave 5): after opaque forward, writes HDR + depth + velocity.
             if let Some(gbg) = grass_lighting_bg.as_ref() {
-                let s = self.timer.begin(&mut enc, "grass");
+                let s = self.timer.begin(&mut enc, pass_names::GRASS);
                 self.grass.record(&mut ctx, &mut enc, gbg);
+                self.timer.end(&mut enc, s);
+            }
+            // [7a2] Hemisphere octahedral impostors (wave 5): after grass and before water/sky/TAA.
+            if let Some(ibg) = impostor_lighting_bg.as_ref() {
+                let s = self.timer.begin(&mut enc, pass_names::IMPOSTORS);
+                self.impostor.record(&mut ctx, &mut enc, ibg);
                 self.timer.end(&mut enc, s);
             }
             // [7b] water (wave 4). Copies the opaque colour + depth, then draws the surface with depth write, so
@@ -866,6 +888,7 @@ mod tests {
                     ui: &ui,
                     water: &[],
                     grass: Some(field),
+                    impostors: &[],
                 };
                 let (p, s) = r.render_to_rgba8_with_stats(&frame);
                 px = p;
@@ -917,6 +940,468 @@ mod tests {
         assert_eq!(r.grass.draws, draws + 2, "both moved frames drew grass");
         assert!(stats2.passes.iter().any(|p| p.name == "grass"));
         assert!(green_pixels(&px2) > 800, "moved grass field should stay visibly green");
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    fn headless_settings(debug_view: DebugView) -> RenderSettings {
+        let mut settings = RenderSettings::preset(QualityPreset::High);
+        settings.taa = false;
+        settings.auto_exposure = false;
+        settings.bloom = false;
+        settings.sharpen = 0.0;
+        settings.post.grain = 0.0;
+        settings.post.vignette = 0.0;
+        settings.post.bloom_strength = 0.0;
+        settings.post.contrast = 1.0;
+        settings.post.saturation = 1.0;
+        settings.post.tonemapper = Tonemapper::Neutral;
+        settings.contact_shadows = Level::Off;
+        settings.gtao_quality = Level::Off;
+        settings.shadows.cascades = 0;
+        settings.debug_view = debug_view;
+        settings
+    }
+
+    fn render_frame_pixels(
+        r: &mut Renderer,
+        camera: Camera,
+        env: Environment,
+        time: f32,
+        instances: &[MeshInstance],
+        impostors: &[crate::impostor::ImpostorInstance],
+    ) -> (Vec<u8>, FrameStats) {
+        let ui = UiDrawList::default();
+        let frame = RenderFrame {
+            camera,
+            time,
+            dt: 1.0 / 60.0,
+            env,
+            instances,
+            lights: &[],
+            particles: &[],
+            decals: &[],
+            lines: &[],
+            ui: &ui,
+            water: &[],
+            grass: None,
+            impostors,
+        };
+        r.render_to_rgba8_with_stats(&frame)
+    }
+
+    #[test]
+    fn gpu_dither_fade_partial_and_zero_alpha_cull() {
+        let _guard = crate::passes::grass::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = match crate::create_device(None) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("SKIP (no GPU): {e}");
+                return;
+            }
+        };
+        let mut r = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, 256, 256, headless_settings(DebugView::Albedo));
+        let albedo = TextureData::solid(8, 8, TextureKind::Srgb, [220, 32, 32, 255]);
+        let normal = TextureData::solid(8, 8, TextureKind::Linear, [128, 128, 255, 255]);
+        let orm = TextureData::solid(8, 8, TextureKind::Linear, [255, 255, 0, 128]);
+        let mat = r.create_material(&MaterialDesc::standard(&albedo, &normal, &orm));
+        let mesh = r.upload_mesh(&ground_quad());
+        let camera = Camera::look_at(Vec3::new(0.0, 0.0, 4.0), Vec3::ZERO, 0.6);
+        let mut env = Environment::at_time(12.0);
+        env.cloud_coverage = 0.0;
+        let lit = |px: &[u8]| -> u32 { px.chunks_exact(4).filter(|p| p[0] > 20 || p[1] > 20 || p[2] > 20).count() as u32 };
+
+        // Baseline scene with no geometry: how many draw calls the fixed post/UI passes issue.
+        let (_px0, stats_empty) = render_frame_pixels(&mut r, camera, env, 0.0, &[], &[]);
+
+        let xf = Mat4::from_scale(Vec3::splat(2.0));
+        let mut full = MeshInstance::new(mesh, mat, xf);
+        full.tint[3] = 1.0;
+        let (px_full, _) = render_frame_pixels(&mut r, camera, env, 0.0, &[full], &[]);
+        let cov_full = lit(&px_full);
+        let mut half_i = MeshInstance::new(mesh, mat, xf);
+        half_i.tint[3] = 0.5;
+        let (px_half, _) = render_frame_pixels(&mut r, camera, env, 0.0, &[half_i], &[]);
+        let cov_half = lit(&px_half);
+        let ratio = cov_half as f32 / cov_full.max(1) as f32;
+        let mut zero_i = MeshInstance::new(mesh, mat, xf);
+        zero_i.tint[3] = 0.0;
+        let (px_zero, stats_zero) = render_frame_pixels(&mut r, camera, env, 0.0, &[zero_i], &[]);
+
+        eprintln!(
+            "A2 dither: opaque {} px, tint.a=0.5 {} px (ratio {:.3}), tint.a=0 {} px, zero instance draws {} (empty baseline {}), batches {}, culled {}",
+            cov_full,
+            cov_half,
+            ratio,
+            lit(&px_zero),
+            stats_zero.draw_calls,
+            stats_empty.draw_calls,
+            stats_zero.batches,
+            stats_zero.instances_culled
+        );
+        assert_eq!(gpu.errors(), 0);
+        assert!(cov_full > 5_000, "opaque quad covers too few pixels: {cov_full}");
+        assert!(ratio >= 0.35 && ratio <= 0.65, "dither ratio {ratio:.3} outside 35..65%");
+        assert_eq!(lit(&px_zero), 0, "fully faded quad must draw no pixels");
+        assert_eq!(stats_zero.draw_calls, stats_empty.draw_calls, "zero-alpha instance must add no draw calls");
+        assert_eq!(stats_zero.batches, 0);
+        assert_eq!(stats_zero.instances_drawn, 0);
+        assert_eq!(stats_zero.instances_culled, 1);
+        assert_eq!(gpu.errors(), 0);
+    }
+
+    fn orient_outward(m: &mut MeshData) {
+        for tri in m.indices.chunks_exact_mut(3) {
+            let p0 = Vec3::from_array(m.positions[tri[0] as usize]);
+            let p1 = Vec3::from_array(m.positions[tri[1] as usize]);
+            let p2 = Vec3::from_array(m.positions[tri[2] as usize]);
+            let n = (p1 - p0).cross(p2 - p0);
+            let centroid = (p0 + p1 + p2) / 3.0;
+            if centroid.dot(n) < 0.0 {
+                tri.swap(1, 2);
+            }
+        }
+    }
+
+    fn trunk_mesh(radius: f32, half_height: f32, sides: u32) -> MeshData {
+        let mut m = MeshData::default();
+        let h = half_height;
+        for s in 0..sides {
+            let a0 = std::f32::consts::TAU * s as f32 / sides as f32;
+            let a1 = std::f32::consts::TAU * (s + 1) as f32 / sides as f32;
+            let (x0, z0) = (a0.cos() * radius, a0.sin() * radius);
+            let (x1, z1) = (a1.cos() * radius, a1.sin() * radius);
+            let n0 = Vec3::new(a0.cos(), 0.0, a0.sin());
+            let n1 = Vec3::new(a1.cos(), 0.0, a1.sin());
+            let t0 = Vec3::new(-a0.sin(), 0.0, a0.cos());
+            let t1 = Vec3::new(-a1.sin(), 0.0, a1.cos());
+            let base = m.positions.len() as u32;
+            for (p, n, t, uv) in [
+                (Vec3::new(x0, -h, z0), n0, t0, [s as f32 / sides as f32, 0.0]),
+                (Vec3::new(x1, -h, z1), n1, t1, [(s + 1) as f32 / sides as f32, 0.0]),
+                (Vec3::new(x1, h, z1), n1, t1, [(s + 1) as f32 / sides as f32, 1.0]),
+                (Vec3::new(x0, h, z0), n0, t0, [s as f32 / sides as f32, 1.0]),
+            ] {
+                m.positions.push(p.to_array());
+                m.normals.push(n.to_array());
+                m.tangents.push([t.x, t.y, t.z, 1.0]);
+                m.uvs.push(uv);
+                m.colors.push([1.0; 4]);
+            }
+            m.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            // Caps.
+            let cb = m.positions.len() as u32;
+            for (p, n) in [
+                (Vec3::new(0.0, -h, 0.0), Vec3::NEG_Y),
+                (Vec3::new(x0, -h, z0), Vec3::NEG_Y),
+                (Vec3::new(x1, -h, z1), Vec3::NEG_Y),
+                (Vec3::new(0.0, h, 0.0), Vec3::Y),
+                (Vec3::new(x0, h, z0), Vec3::Y),
+                (Vec3::new(x1, h, z1), Vec3::Y),
+            ] {
+                m.positions.push(p.to_array());
+                m.normals.push(n.to_array());
+                m.tangents.push([1.0, 0.0, 0.0, 1.0]);
+                m.uvs.push([0.5, 0.5]);
+                m.colors.push([1.0; 4]);
+            }
+            m.indices.extend_from_slice(&[cb, cb + 1, cb + 2, cb + 3, cb + 4, cb + 5]);
+        }
+        orient_outward(&mut m);
+        m
+    }
+
+    fn ellipsoid_mesh(rx: f32, ry: f32, rz: f32, rings: u32, segs: u32) -> MeshData {
+        let mut m = MeshData::default();
+        for i in 0..=rings {
+            let phi = std::f32::consts::PI * i as f32 / rings as f32;
+            let (sp, cp) = phi.sin_cos();
+            for j in 0..=segs {
+                let theta = std::f32::consts::TAU * j as f32 / segs as f32;
+                let (st, ct) = theta.sin_cos();
+                let p = Vec3::new(rx * sp * ct, ry * cp, rz * sp * st);
+                let n = Vec3::new(p.x / (rx * rx), p.y / (ry * ry), p.z / (rz * rz)).normalize_or_zero();
+                m.positions.push(p.to_array());
+                m.normals.push(n.to_array());
+                m.tangents.push([1.0, 0.0, 0.0, 1.0]);
+                m.uvs.push([j as f32 / segs as f32, i as f32 / rings as f32]);
+                m.colors.push([1.0; 4]);
+            }
+        }
+        let stride = segs + 1;
+        for i in 0..rings {
+            for j in 0..segs {
+                let a = i * stride + j;
+                let b = a + 1;
+                let c = (i + 1) * stride + j;
+                let d = c + 1;
+                m.indices.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
+        orient_outward(&mut m);
+        m
+    }
+
+    fn srgb_to_lin(c: f32) -> f32 {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn mask_against(px: &[u8], base: &[u8]) -> Vec<bool> {
+        px.chunks_exact(4)
+            .zip(base.chunks_exact(4))
+            .map(|(a, b)| {
+                let d = (0..3).map(|k| (a[k] as i32 - b[k] as i32).abs()).max().unwrap_or(0);
+                d > 16
+            })
+            .collect()
+    }
+
+    fn is_green_pixel(px: &[u8], i: usize) -> bool {
+        let p = &px[i * 4..i * 4 + 4];
+        p[1] > 24 && p[1] as i32 > p[0] as i32 + 12 && p[1] as i32 > p[2] as i32 + 12
+    }
+
+    fn is_brown_pixel(px: &[u8], i: usize) -> bool {
+        let p = &px[i * 4..i * 4 + 4];
+        p[0] > 18 && p[0] as i32 >= p[1] as i32 + 6 && p[1] as i32 >= p[2] as i32 && !is_green_pixel(px, i)
+    }
+
+    fn mean_linear_luma(px: &[u8], mask: &[bool]) -> f32 {
+        let mut sum = 0.0f32;
+        let mut n = 0u32;
+        for (i, &on) in mask.iter().enumerate() {
+            if !on {
+                continue;
+            }
+            let p = &px[i * 4..i * 4 + 4];
+            let r = srgb_to_lin(p[0] as f32 / 255.0);
+            let g = srgb_to_lin(p[1] as f32 / 255.0);
+            let b = srgb_to_lin(p[2] as f32 / 255.0);
+            sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            n += 1;
+        }
+        sum / n.max(1) as f32
+    }
+
+    #[test]
+    fn gpu_impostor_bake_orientation_lighting_silhouette_and_batching() {
+        use crate::impostor::{ImpostorBakePart, ImpostorDesc, ImpostorId, ImpostorInstance};
+        let _guard = crate::passes::grass::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = match crate::create_device(None) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("SKIP (no GPU): {e}");
+                return;
+            }
+        };
+        let size = 384u32;
+        let mut r = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, size, size, headless_settings(DebugView::Lit));
+
+        let bark_alb = TextureData::solid(8, 8, TextureKind::Srgb, [112, 72, 36, 255]);
+        let leaf_alb = TextureData::solid(8, 8, TextureKind::Srgb, [42, 158, 48, 255]);
+        let nrm = TextureData::solid(8, 8, TextureKind::Linear, [128, 128, 255, 255]);
+        let orm = TextureData::solid(8, 8, TextureKind::Linear, [255, 255, 0, 128]);
+        let mut bark_desc = MaterialDesc::standard(&bark_alb, &nrm, &orm);
+        bark_desc.roughness = 1.0;
+        bark_desc.metallic = 0.0;
+        bark_desc.alpha_cutoff = Some(0.45);
+        bark_desc.double_sided = false;
+        let bark = r.create_material(&bark_desc);
+        let mut leaf_desc = MaterialDesc::standard(&leaf_alb, &nrm, &orm);
+        leaf_desc.roughness = 1.0;
+        leaf_desc.metallic = 0.0;
+        leaf_desc.alpha_cutoff = Some(0.45);
+        leaf_desc.double_sided = false;
+        let leaf = r.create_material(&leaf_desc);
+
+        let trunk_mesh = r.upload_mesh(&trunk_mesh(0.20, 0.80, 12));
+        let leaf_mesh = r.upload_mesh(&ellipsoid_mesh(0.90, 0.85, 0.90, 7, 12));
+        let trunk_local = Mat4::from_translation(Vec3::new(0.0, 0.80, 0.0));
+        let leaf_local = Mat4::from_translation(Vec3::new(0.0, 2.15, 0.0));
+        let parts = [
+            ImpostorBakePart { mesh: trunk_mesh, material: bark, local: trunk_local },
+            ImpostorBakePart { mesh: leaf_mesh, material: leaf, local: leaf_local },
+        ];
+
+        // Invalid input is rejected cleanly and invalid ids have no metadata.
+        assert!(r.bake_impostor(&[], &ImpostorDesc::default()).is_err());
+        assert!(r.bake_impostor(&[ImpostorBakePart { mesh: MeshId(999), material: bark, local: Mat4::IDENTITY }], &ImpostorDesc::default()).is_err());
+        assert!(r.bake_impostor(&[ImpostorBakePart { mesh: trunk_mesh, material: MaterialId(999), local: Mat4::IDENTITY }], &ImpostorDesc::default()).is_err());
+        assert!(r.impostor_meta(ImpostorId(999)).is_none());
+
+        // Reference frame before baking (warm up first so lazily built atmosphere LUTs are settled).
+        let tree_instances = [
+            MeshInstance::new(trunk_mesh, bark, trunk_local),
+            MeshInstance::new(leaf_mesh, leaf, leaf_local),
+        ];
+        let center_guess = Vec3::new(0.0, 1.5, 0.0);
+        let ref_cam = Camera::look_at(Vec3::new(0.0, 1.5, 12.0), center_guess, 0.55);
+        let mut env_noon = Environment::at_time(12.5);
+        env_noon.cloud_coverage = 0.0;
+        let ui = UiDrawList::default();
+        let reference_frame = RenderFrame {
+            camera: ref_cam,
+            time: 0.0,
+            dt: 1.0 / 60.0,
+            env: env_noon,
+            instances: &tree_instances,
+            lights: &[],
+            particles: &[],
+            decals: &[],
+            lines: &[],
+            ui: &ui,
+            water: &[],
+            grass: None,
+            impostors: &[],
+        };
+        r.set_settings(headless_settings(DebugView::Albedo));
+        let _ = r.render_to_rgba8(&reference_frame);
+        let px_before_alb = r.render_to_rgba8(&reference_frame);
+        r.set_settings(headless_settings(DebugView::Lit));
+        let _ = r.render_to_rgba8(&reference_frame);
+        let px_before_lit = r.render_to_rgba8(&reference_frame);
+
+        // Bake grid 3 / tile 64.
+        let desc3 = ImpostorDesc { grid: 3, tile_size: 64, yaw_rad: 0.0, alpha_cutoff: 0.45 };
+        let id3 = r.bake_impostor(&parts, &desc3).expect("grid3 bake");
+        let meta3 = r.impostor_meta(id3).expect("grid3 meta");
+        eprintln!("A3 meta grid3: {meta3:?}");
+        assert!(meta3.center.is_finite() && meta3.radius.is_finite() && meta3.radius > 0.0);
+        assert_eq!(meta3.grid, 3);
+        assert_eq!(meta3.tile_size, 64);
+        assert_eq!(meta3.vram_bytes, 2 * (3u64 * 64).pow(2) * 4);
+        assert!((meta3.center - center_guess).length() < 0.05, "unexpected centre {:?}", meta3.center);
+
+        // Renderer state before vs after baking must be unaffected. DebugView::Albedo skips the post pass's
+        // animated 8-bit dither, so it must be byte-identical; Lit may differ by at most the 1-LSB post dither.
+        r.set_settings(headless_settings(DebugView::Albedo));
+        let px_after_alb = r.render_to_rgba8(&reference_frame);
+        r.set_settings(headless_settings(DebugView::Lit));
+        let px_after_lit = r.render_to_rgba8(&reference_frame);
+        assert_eq!(px_before_alb, px_after_alb, "baking must not mutate frame state");
+        let lit_max_diff = px_before_lit
+            .chunks_exact(4)
+            .zip(px_after_lit.chunks_exact(4))
+            .flat_map(|(a, b)| (0..3).map(move |k| (a[k] as i32 - b[k] as i32).abs()))
+            .max()
+            .unwrap_or(0);
+        eprintln!("A3 state isolation: albedo exact, lit max channel diff {lit_max_diff} LSB (post 8-bit dither)");
+        assert!(lit_max_diff <= 2, "baking changed the main Lit output by {lit_max_diff}/255");
+        assert_eq!(gpu.errors(), 0);
+
+        // Bake grid 5 / tile 128 (default).
+        let desc5 = ImpostorDesc::default();
+        let id5 = r.bake_impostor(&parts, &desc5).expect("grid5 bake");
+        let meta5 = r.impostor_meta(id5).expect("grid5 meta");
+        eprintln!("A3 meta grid5: {meta5:?}");
+        assert!(meta5.center.is_finite() && meta5.radius > 0.0);
+        assert_eq!(meta5.grid, 5);
+        assert_eq!(meta5.tile_size, 128);
+        assert_eq!(meta5.vram_bytes, 2 * (5u64 * 128).pow(2) * 4);
+        assert_eq!(meta5.vram_bytes, 3_276_800);
+
+        let center = meta3.center;
+        let mut mask_stats = Vec::new();
+        let mut worst_sil = 0.0f32;
+        let views = [("az0", 0.0f32, 0.0f32), ("az90", 90.0, 0.0), ("az210", 210.0, 0.0), ("elev35", 0.0, 35.0)];
+        for (label, az_deg, elev_deg) in views {
+            let az = az_deg.to_radians();
+            let elev = elev_deg.to_radians();
+            let dir = Vec3::new(elev.cos() * az.sin(), elev.sin(), elev.cos() * az.cos());
+            let eye = center + dir * 12.0;
+            let cam = Camera::look_at(eye, center, 0.55);
+            let (px_base, _) = render_frame_pixels(&mut r, cam, env_noon, 0.0, &[], &[]);
+            let (px_tree, _) = render_frame_pixels(&mut r, cam, env_noon, 0.0, &tree_instances, &[]);
+            let inst = [ImpostorInstance::new(id3, Vec3::ZERO, 1.0, 0.0)];
+            let (px_imp, stats_imp) = render_frame_pixels(&mut r, cam, env_noon, 0.0, &[], &inst);
+            let m_tree = mask_against(&px_tree, &px_base);
+            let m_imp = mask_against(&px_imp, &px_base);
+            let c_tree = m_tree.iter().filter(|&&b| b).count() as f32;
+            let c_imp = m_imp.iter().filter(|&&b| b).count() as f32;
+            let ratio = c_imp / c_tree.max(1.0);
+            let mut green = 0u32;
+            let mut brown = 0u32;
+            let mut gy = 0.0f64;
+            let mut by = 0.0f64;
+            for (i, &on) in m_imp.iter().enumerate() {
+                if !on {
+                    continue;
+                }
+                if is_green_pixel(&px_imp, i) {
+                    green += 1;
+                    gy += (i / size as usize) as f64;
+                } else if is_brown_pixel(&px_imp, i) {
+                    brown += 1;
+                    by += (i / size as usize) as f64;
+                }
+            }
+            let green_cy = (gy / green.max(1) as f64) as f32;
+            let brown_cy = (by / brown.max(1) as f64) as f32;
+            eprintln!(
+                "A3 view {label}: tree silhouette {c_tree:.0} px, impostor {c_imp:.0} px (ratio {ratio:.3}), green {green} (cy {green_cy:.1}), brown {brown} (cy {brown_cy:.1}), impostor pass draws recorded (total {})",
+                stats_imp.draw_calls,
+            );
+            assert_eq!(gpu.errors(), 0);
+            assert!(green > 150, "{label}: too few lit green canopy pixels: {green}");
+            assert!(brown > 40, "{label}: too few brown trunk pixels: {brown}");
+            assert!(green_cy < brown_cy - 4.0, "{label}: canopy should be ABOVE trunk: green cy {green_cy:.1}, brown cy {brown_cy:.1}");
+            assert!((ratio - 1.0).abs() <= 0.25, "{label}: silhouette ratio {ratio:.3} outside +-25%");
+            worst_sil = worst_sil.max((ratio - 1.0).abs());
+            mask_stats.push((label, c_tree, c_imp, ratio, green, brown));
+        }
+
+        // Verify the default-quality atlas also renders visible upright geometry.
+        {
+            let cam = Camera::look_at(center + Vec3::new(0.0, 0.0, 12.0), center, 0.55);
+            let (px_base, _) = render_frame_pixels(&mut r, cam, env_noon, 0.0, &[], &[]);
+            let inst = [ImpostorInstance::new(id5, Vec3::ZERO, 1.0, 0.0)];
+            let (px_imp, _) = render_frame_pixels(&mut r, cam, env_noon, 0.0, &[], &inst);
+            let m_imp = mask_against(&px_imp, &px_base);
+            let c_imp = m_imp.iter().filter(|&&b| b).count();
+            eprintln!("A3 grid5/tile128 render: {c_imp} silhouette pixels");
+            assert!(c_imp > 1500, "grid5 impostor produced too few pixels: {c_imp}");
+        }
+
+        // Lighting independence: noon vs dusk must change the dynamically lit impostor luminance.
+        let cam = Camera::look_at(center + Vec3::new(0.0, 0.0, 12.0), center, 0.55);
+        let inst = [ImpostorInstance::new(id3, Vec3::ZERO, 1.0, 0.0)];
+        let mut env_dusk = Environment::at_time(18.5);
+        env_dusk.cloud_coverage = 0.0;
+        let (base_noon, _) = render_frame_pixels(&mut r, cam, env_noon, 0.0, &[], &[]);
+        let (px_noon, _) = render_frame_pixels(&mut r, cam, env_noon, 0.0, &[], &inst);
+        let (base_dusk, _) = render_frame_pixels(&mut r, cam, env_dusk, 0.0, &[], &[]);
+        let (px_dusk, _) = render_frame_pixels(&mut r, cam, env_dusk, 0.0, &[], &inst);
+        let lum_noon = mean_linear_luma(&px_noon, &mask_against(&px_noon, &base_noon));
+        let lum_dusk = mean_linear_luma(&px_dusk, &mask_against(&px_dusk, &base_dusk));
+        let rel = (lum_noon - lum_dusk).abs() / lum_noon.max(lum_dusk).max(1e-6);
+        eprintln!("A3 lighting: noon linear luma {lum_noon:.5}, dusk {lum_dusk:.5}, relative diff {:.3}", rel);
+        assert!(rel > 0.03, "noon vs dusk impostor luminance barely changed: {lum_noon:.5} vs {lum_dusk:.5}");
+        assert_eq!(gpu.errors(), 0);
+
+        // Batching: 50 instances of the same ImpostorId add exactly one draw call.
+        let (_base_px, stats0) = render_frame_pixels(&mut r, cam, env_noon, 0.0, &[], &[]);
+        let mut many = Vec::new();
+        for k in 0..50 {
+            let x = (k % 10) as f32 * 0.35 - 1.575;
+            let y = (k / 10) as f32 * 0.35 - 0.7;
+            many.push(ImpostorInstance::new(id3, center + Vec3::new(x, y, 0.0), 0.22, 0.0));
+        }
+        let (_px_many, stats50) = render_frame_pixels(&mut r, cam, env_noon, 0.0, &[], &many);
+        eprintln!(
+            "A3 batching: 0 impostors {} draws / {} tris, 50 impostors {} draws / {} tris, pass draws {} last_instances {}",
+            stats0.draw_calls,
+            stats0.triangles,
+            stats50.draw_calls,
+            stats50.triangles,
+            r.impostor.draws,
+            r.impostor.last_instances
+        );
+        assert_eq!(stats50.draw_calls, stats0.draw_calls + 1, "50 instances must batch into one draw call");
+        assert_eq!(stats50.triangles, stats0.triangles + 100, "2 triangles per impostor");
+        assert!(stats50.passes.iter().any(|p| p.name == "impostors"), "impostor pass must be timed under 'impostors'");
         assert_eq!(gpu.errors(), 0);
     }
 }
