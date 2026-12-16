@@ -1232,7 +1232,7 @@ re-exports every subsystem (`nocturne::{core, world, physics, audio, procgen, ai
 |---|---|---|
 | Facade & Game Loop | `nocturne::Game`, `nocturne::prelude::*`, `nocturne_app::App`, `nocturne_platform` | `crates/nocturne/README.md`, `crates/nocturne_app/README.md` |
 | World & Seasons/Weather | `nocturne_world::{World, CommandBus, environment::{EnvironmentController, Season, ClimateProfile, WeatherPreset, WorldEnvironmentSnapshot}}` | `crates/nocturne_world/README.md` |
-| Renderer Weather & Tracks | `Renderer::{set_weather, set_season_tint, set_shelter_boxes, stamp_ground_track}`, `WeatherState`, `WeatherPreset`, `TrackStamp`, verified WGSL stdlib in `shaders/lib/` | `crates/nocturne_render/README.md`, `docs/SHADER_SKILL.md` |
+| Renderer Weather & Tracks | `Renderer::{set_weather, set_season_tint, set_shelter_boxes, stamp_ground_track}`, `WeatherState`, `WeatherPreset`, `GroundTrackStamp`, verified WGSL stdlib in `shaders/lib/` | `crates/nocturne_render/README.md`, `docs/SHADER_SKILL.md` |
 | Physics (Rapier Backend) | `PhysicsWorld::{add_static_shape, add_joint}`, `Shape::{convex_hull, trimesh, compound}`, `JointDesc::{Spherical, Revolute, Prismatic, Spring}` | `crates/nocturne_physics/README.md` |
 | Procedural PBR, WFC & Settlements | `nocturne_procgen::texgen::materials` (24 tileable PBR presets + `apply_weathering`), `wfc3d::WfcSolver3D`, `building::{generate_building, BuildingSpec, DoorSpec}`, `interior::populate_room`, `settlement::{generate_settlement, SettlementSpec}` | `crates/nocturne_procgen/README.md` |
 | Hybrid Cloth | `nocturne_cloth::{ClothWorld, ClothBackend::{XpbdFast, NeDoHero}, ClothMaterial, BodySdf, WindField}` | `crates/nocturne_cloth/README.md` |

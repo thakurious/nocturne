@@ -371,3 +371,55 @@ fn performance_budget_32_sources_plus_room_probe() {
     assert!(acc.is_finite());
     assert!(per_frame_ms < 0.5, "32 sources + room probe took {per_frame_ms:.4} ms/frame (budget 0.5 ms)");
 }
+
+#[test]
+fn bvh_600_boxes_matches_bruteforce_exact() {
+    let mut brute = AcousticScene::new();
+    let mut bvh = AcousticScene::new();
+    for i in 0..620usize {
+        let gx = (i % 25) as f32 * 3.0 - 36.0;
+        let gz = ((i / 25) % 25) as f32 * 3.0 - 36.0;
+        let gy = ((i / 625) as f32) * 3.0 + 1.0;
+        let c = Vec3::new(gx, gy, gz);
+        let he = Vec3::new(0.8, 1.2, 0.8);
+        brute.add_box(c, he, AcousticMaterial::STONE);
+        bvh.add_box(c, he, AcousticMaterial::STONE);
+    }
+    bvh.rebuild_bvh();
+    let dirs = [
+        Vec3::X,
+        -Vec3::X,
+        Vec3::Z,
+        -Vec3::Z,
+        Vec3::new(1.0, 0.0, 1.0).normalize(),
+        Vec3::new(-1.0, 0.1, 0.7).normalize(),
+    ];
+    let mut h_brute = Vec::new();
+    let mut h_bvh = Vec::new();
+    for origin in [Vec3::new(0.0, 1.0, 0.0), Vec3::new(-15.0, 1.2, 12.0), Vec3::new(21.0, 0.8, -18.0)] {
+        for dir in dirs {
+            h_brute.clear();
+            h_bvh.clear();
+            brute.raycast_all(origin, dir, 80.0, &mut h_brute);
+            bvh.raycast_all(origin, dir, 80.0, &mut h_bvh);
+            assert!(
+                !h_brute.is_empty(),
+                "expected hits from {origin:?} along {dir:?}"
+            );
+            assert_eq!(
+                h_brute.len(),
+                h_bvh.len(),
+                "BVH hit count {} != brute-force {} from {origin:?} along {dir:?}",
+                h_bvh.len(),
+                h_brute.len()
+            );
+            let mut t_brute: Vec<f32> = h_brute.iter().map(|h| h.t).collect();
+            let mut t_bvh: Vec<f32> = h_bvh.iter().map(|h| h.t).collect();
+            t_brute.sort_by(|a, b| a.total_cmp(b));
+            t_bvh.sort_by(|a, b| a.total_cmp(b));
+            for (tb, tv) in t_brute.iter().zip(t_bvh.iter()) {
+                assert!((tb - tv).abs() < 1e-4, "BVH t {tv} != brute t {tb}");
+            }
+        }
+    }
+}

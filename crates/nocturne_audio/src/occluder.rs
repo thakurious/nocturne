@@ -290,7 +290,7 @@ impl AcousticGeometry for AcousticScene {
             self.raycast_bruteforce(origin, dir, max_dist, out);
             return;
         }
-        let mut stack = [0u32; 64];
+        let mut stack = [0u32; 128];
         let mut sp = 0usize;
         stack[sp] = 0;
         sp += 1;
@@ -377,7 +377,7 @@ fn build_node(
     let mut split = mid;
     for (i, &id) in slice.iter().enumerate() {
         if prim_centroid_static(id, boxes, triangles)[split_axis] > split_val {
-            split = i.max(1);
+            split = start + i.max(1);
             break;
         }
     }
