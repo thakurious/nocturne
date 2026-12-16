@@ -12,9 +12,10 @@ use crate::culling::{CullContext, CullView, DrawBatch};
 use crate::globals::{GlobalsGpu, GlobalsInput, HistoryMatrices};
 use crate::gpu::Gpu;
 use crate::layouts::BindLayouts;
-use crate::passes::{self, clouds::CloudsPass, clusters::ClusterPass, decals::DecalsPass, forward::ForwardPass, grass::GrassPass, gtao::GtaoPass, impostor::ImpostorPass, particles::ParticlesPass, post::PostPass, prepass::PrepassPass, shafts::ShaftsPass, shadows::ShadowPass, sky::SkyPass, taa::TaaPass, tracks::TracksPass, ui::UiPass, water::WaterPass, weather::WeatherPass, Counters, PassCtx, PrepareCtx};
+use crate::passes::{self, clouds::CloudsPass, clusters::ClusterPass, decals::DecalsPass, forward::ForwardPass, grass::GrassPass, gtao::GtaoPass, impostor::ImpostorPass, particles::ParticlesPass, post::PostPass, prepass::PrepassPass, shafts::ShaftsPass, shadows::ShadowPass, sky::SkyPass, taa::TaaPass, tracks::TracksPass, trails::TrailPass, ui::UiPass, water::WaterPass, weather::WeatherPass, Counters, PassCtx, PrepareCtx};
 use crate::weather::{GroundTrackStamp, WeatherState, MAX_SHELTER_BOXES};
 use crate::resources::{MaterialTable, MeshPool};
+use crate::skinning::{SkinnedGpu, SkinnedInstance, SkinnedMeshData, SkinnedMeshId, TrailRibbon};
 use crate::settings::{DebugView, RenderSettings};
 use crate::targets::{render_size_for, Targets};
 use crate::timing::{pass_names, PassStat, PassTimer};
@@ -92,6 +93,10 @@ pub struct Renderer {
     particles: ParticlesPass, // [10b]
     weather_pass: WeatherPass, // [10c] wave 6 W6-4: GPU precipitation (rain/snow)
     tracks: TracksPass,    // [7a-] wave 6 W6-4: GPU toroidal ground deformation tracks (before opaque)
+    trails: TrailPass,     // [8c] wave 7 W7-1A: additive/alpha blade ribbon trails before TAA/bloom
+    skinning: SkinnedGpu,  // wave 7 W7-1A: GPU dual-quaternion skinning resources
+    skinned_instances: Vec<SkinnedInstance>,
+    trail_ribbons: Vec<TrailRibbon>,
     weather: WeatherState,
     season_tint: [f32; 3],
     shelter_boxes: Vec<nocturne_core::Aabb>,
@@ -136,12 +141,13 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let skinning = SkinnedGpu::new(&device);
         let shadows = ShadowPass::new(&device, &queue, &layouts);
-        let prepass = PrepassPass::new(&device, &layouts);
+        let prepass = PrepassPass::new(&device, &layouts, &skinning.skin_layout);
         let gtao = GtaoPass::new(&device, &queue);
         let clusters = ClusterPass::new(&device, &queue);
         let sky = SkyPass::new(&device, &queue, &layouts);
-        let forward = ForwardPass::new(&device, &layouts);
+        let forward = ForwardPass::new(&device, &layouts, &skinning.skin_layout);
         let grass = GrassPass::new(&device, &layouts);
         let impostor = ImpostorPass::new(&device, &layouts);
         let water = WaterPass::new(&device, &queue, &layouts);
@@ -154,6 +160,7 @@ impl Renderer {
         let particles = ParticlesPass::new(&device, &layouts);
         let weather_pass = WeatherPass::new(&device, &layouts);
         let tracks = TracksPass::new(&device);
+        let trails = TrailPass::new(&device, &layouts);
         materials.set_tracks_view(&device, &layouts.material, tracks.track_view().clone());
         let taa = TaaPass::new(&device);
         let post = PostPass::new(&device, &layouts);
@@ -196,6 +203,10 @@ impl Renderer {
             particles,
             weather_pass,
             tracks,
+            trails,
+            skinning,
+            skinned_instances: Vec::new(),
+            trail_ribbons: Vec::new(),
             weather: WeatherState::default(),
             season_tint: [1.0, 1.0, 1.0],
             shelter_boxes: Vec::new(),
@@ -348,6 +359,41 @@ impl Renderer {
     /// Announce how many imported-texture materials are coming so the hero arrays are allocated once.
     pub fn reserve_hero_materials(&mut self, count: u32) {
         self.materials.reserve_hero(count);
+    }
+
+    /// W7-1A: upload a skinned mesh (geometry + JOINTS_0 / WEIGHTS_0) once. Returns its handle for
+    /// [`Renderer::set_skinned_instances`].
+    pub fn upload_skinned_mesh(&mut self, data: &SkinnedMeshData) -> SkinnedMeshId {
+        self.skinning.upload(&self.device, &self.queue, data)
+    }
+
+    /// W7-1A: install this frame's skinned instances (cloned snapshot; call again to animate, or
+    /// [`Renderer::clear_skinned_instances`] to stop drawing skinned geometry). `RenderFrame` is untouched.
+    pub fn set_skinned_instances(&mut self, instances: &[SkinnedInstance]) {
+        self.skinned_instances.clear();
+        self.skinned_instances.extend_from_slice(instances);
+    }
+
+    /// W7-1A: remove every skinned instance and trail ribbon (back to the static-only fast path).
+    pub fn clear_skinned_instances(&mut self) {
+        self.skinned_instances.clear();
+        self.trail_ribbons.clear();
+    }
+
+    /// W7-1A: install this frame's blade/claw ribbon trails (rendered additively into HDR before TAA/bloom).
+    pub fn set_trail_ribbons(&mut self, ribbons: &[TrailRibbon]) {
+        self.trail_ribbons.clear();
+        self.trail_ribbons.extend_from_slice(ribbons);
+    }
+
+    /// W7-1A: remove all trail ribbons without touching the skinned instances.
+    pub fn clear_trail_ribbons(&mut self) {
+        self.trail_ribbons.clear();
+    }
+
+    /// Number of uploaded skinned meshes (W7-1A diagnostics).
+    pub fn skinned_mesh_count(&self) -> usize {
+        self.skinning.mesh_count()
     }
 
     /// Render to `target` (must be `output_format`, output size).
@@ -673,8 +719,10 @@ impl Renderer {
                 eprintln!("[cull report] {:>8} tris  mesh {:<4} lod {} x{}", r.0, r.1, r.2, r.3);
             }
         }
+        self.skinning.prepare(&self.device, &self.queue, &self.skinned_instances, &self.pool);
+        self.trails.prepare(&self.device, &self.queue, &self.trail_ribbons);
         {
-            let mut pctx = PrepareCtx { device: &self.device, queue: &self.queue, frame, settings: &settings, pool: &self.pool, globals: &globals, cull: &mut self.cull };
+            let mut pctx = PrepareCtx { device: &self.device, queue: &self.queue, frame, settings: &settings, pool: &self.pool, globals: &globals, cull: &mut self.cull, skinning: &self.skinning };
             self.shadows.prepare(&mut pctx); // [2] CPU part: cascade fit + per-cascade cull
         }
         // One storage buffer for every view's instances.
@@ -719,6 +767,7 @@ impl Renderer {
                 main_batches: &self.main_batches,
                 viewmodel_batches: &self.vm_batches,
                 globals: &globals,
+                skinning: &self.skinning,
                 counters: Counters::default(),
             };
             // [1b] wave 6 W6-4: toroidal ground tracks update (scroll / stamp / snow decay / blit) before opaque shading.
@@ -783,6 +832,12 @@ impl Renderer {
                     self.shafts.record(&mut ctx, &mut enc, &self.shadows.map_view, &self.shadows.uniform);
                     self.timer.end(&mut enc, s);
                 }
+            }
+            // [8c] wave 7 W7-1A: additive/emissive ribbon trails into HDR scene colour before TAA/bloom.
+            if debug_scene && !self.trails.is_empty() {
+                let s = self.timer.begin(&mut enc, pass_names::TRAILS);
+                self.trails.record(&mut ctx, &mut enc);
+                self.timer.end(&mut enc, s);
             }
             // [9] TAA resolve
             let s = self.timer.begin(&mut enc, pass_names::TAA);

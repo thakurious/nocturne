@@ -9,6 +9,9 @@
 #include "local_lights.wgsl"
 #include "ambient.wgsl"
 #include "material_textures.wgsl"
+#ifdef SKINNED
+#include "skinned_common.wgsl"
+#endif
 
 #ifdef FOLIAGE_CUTOUT
 // Coverage-preserving alpha test: scale the sampled alpha with the mip level so thin leaves do not vanish at range.
@@ -36,6 +39,10 @@ struct VsIn {
     @location(2) tangent: vec4f,
     @location(3) uv: vec2f,
     @location(4) color: vec4f,
+#ifdef SKINNED
+    @location(5) joints: vec4u,
+    @location(6) weights: vec4f,
+#endif
 }
 struct VsOut {
     @builtin(position) @invariant pos: vec4f,
@@ -49,6 +56,19 @@ struct VsOut {
 
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
+#ifdef SKINNED
+    let si = skin_instances[in.inst];
+    let cur_dq = skin_curr(si, in.joints, in.weights);
+    let cur_local = dq_transform_point(cur_dq, in.pos);
+    let p = skin_instance_position(si, cur_local, cur_local);
+    let n = skin_inst_normal(si, normalize(dq_rotate(cur_dq.real, in.normal.xyz)));
+    let t = normalize(skin_inst_dir(si, dq_rotate(cur_dq.real, in.tangent.xyz)));
+    var o: VsOut;
+    o.pos = p.clip;
+    o.world = p.world;
+    o.normal = n;
+    o.tangent = vec4f(t, in.tangent.w);
+#else
     let inst = instances[in.inst];
     // Zero wind must stop the wind sway completely (wind_offset still has a base amplitude at speed 0).
     let p = instance_position(inst, in.pos, select(0.0, in.color.a, length(G.wind.xy) > 1e-3));
@@ -57,6 +77,7 @@ fn vs_main(in: VsIn) -> VsOut {
     o.world = p.world;
     o.normal = inst_normal(inst, in.normal.xyz);
     o.tangent = vec4f(normalize(inst_dir(inst, in.tangent.xyz)), in.tangent.w);
+#endif
     o.uv = in.uv;
     o.color = in.color;
     o.inst = in.inst;
@@ -84,11 +105,25 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     let duvdx = dpdx(in.uv);
     let duvdy = dpdy(in.uv);
 
+#ifdef SKINNED
+    let si = skin_instances[in.inst];
+    let inst_material = si.material;
+    let inst_tint = si.tint;
+    let inst_emissive = si.emissive;
+    let inst_flags = si.flags;
+    let inst_batch = si.batch_id;
+#else
     let inst = instances[in.inst];
+    let inst_material = inst.material;
+    let inst_tint = inst.tint;
+    let inst_emissive = inst.emissive;
+    let inst_flags = inst.flags;
+    let inst_batch = inst.batch_id;
+#endif
     // Screen-door fade-out: same pixel decision as prepass.wgsl so the depth-EQUAL test stays consistent.
-    if (dither_discard(inst.tint.a, in.pos.xy)) { discard; }
-    let m = materials[inst.material];
-    let emissive = m.emissive.rgb * inst.emissive;
+    if (dither_discard(inst_tint.a, in.pos.xy)) { discard; }
+    let m = materials[inst_material];
+    let emissive = m.emissive.rgb * inst_emissive;
 
 #ifdef FOLIAGE_CUTOUT
     if (foliage_cutout_discard(m, in.uv, duvdx, duvdy)) { discard; }
@@ -100,7 +135,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
 #else
     let ng = normalize(in.normal);
 #endif
-    var mo = eval_material(inst.material, in.world, ng, in.tangent, in.uv, ddx_p, ddy_p, duvdx, duvdy, in.color, inst.tint.rgb);
+    var mo = eval_material(inst_material, in.world, ng, in.tangent, in.uv, ddx_p, ddy_p, duvdx, duvdy, in.color, inst_tint.rgb);
 #ifdef FOLIAGE_SEASON_WEATHER
     // Seasonal foliage tint (default [1,1,1] = neutral) + upward-facing snow dusting on boughs/leaves so
     // blizzard/winter forests read snow-laden instead of summer dark-green.
@@ -120,9 +155,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     if (dbg == DEBUG_NORMALS) { return vec4f(mo.normal * 0.5 + 0.5, 1.0); }
     if (dbg == DEBUG_ROUGHNESS) { return vec4f(vec3f(mo.roughness), 1.0); }
     if (dbg == DEBUG_METALLIC) { return vec4f(vec3f(mo.metallic), 1.0); }
-    if (dbg == DEBUG_BATCH) { return vec4f(hash_color(inst.batch_id), 1.0); }
+    if (dbg == DEBUG_BATCH) { return vec4f(hash_color(inst_batch), 1.0); }
 
-    if ((inst.flags & FLAG_UNLIT) != 0u) {
+    if ((inst_flags & FLAG_UNLIT) != 0u) {
         return vec4f(max(mo.albedo * emissive, vec3f(0.0)) * G.exposure.x, 1.0);
     }
 
@@ -149,7 +184,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     // Key light (sun or moon), local lights, ambient: kept separate so the lighting debug views can isolate them.
     let sun_l = G.sun_dir.xyz;
     var sun_vis = sun_shadow(in.world, ng, view_depth);
-    if (sun_vis > 0.01 && (inst.flags & FLAG_VIEWMODEL) == 0u) {
+    if (sun_vis > 0.01 && (inst_flags & FLAG_VIEWMODEL) == 0u) {
         sun_vis *= contact_shadow(in.world, ng, view_depth);
     }
     let direct = brdf_cos(n, v, sun_l, s) * G.sun_illum.xyz * sun_vis;

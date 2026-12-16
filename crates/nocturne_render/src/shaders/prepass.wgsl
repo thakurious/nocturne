@@ -5,6 +5,9 @@
 //          1 = Rg16Float   (current uv - previous uv, both unjittered; static background = 0).
 // The CUTOUT variant also binds group 2 (material textures) and discards fragments below the alpha cutoff.
 #include "common.wgsl"
+#ifdef SKINNED
+#include "skinned_common.wgsl"
+#endif
 
 #ifdef CUTOUT
 @group(2) @binding(0) var tex_albedo: texture_2d_array<f32>;
@@ -36,6 +39,10 @@ struct VsIn {
     @location(2) tangent: vec4f,
     @location(3) uv: vec2f,
     @location(4) color: vec4f,
+#ifdef SKINNED
+    @location(5) joints: vec4u,
+    @location(6) weights: vec4f,
+#endif
 }
 struct VsOut {
     @builtin(position) @invariant pos: vec4f,
@@ -50,12 +57,23 @@ struct VsOut {
 
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
+#ifdef SKINNED
+    let si = skin_instances[in.inst];
+    let cur_dq = skin_curr(si, in.joints, in.weights);
+    let prev_dq = skin_prev(si, in.joints, in.weights);
+    let cur_local = dq_transform_point(cur_dq, in.pos);
+    let prev_local = dq_transform_point(prev_dq, in.pos);
+    let p = skin_instance_position(si, cur_local, prev_local);
+    let n = skin_inst_normal(si, normalize(dq_rotate(cur_dq.real, in.normal.xyz)));
+#else
     let inst = instances[in.inst];
     // Zero wind must stop the wind sway completely (wind_offset still has a base amplitude at speed 0).
     let p = instance_position(inst, in.pos, select(0.0, in.color.a, length(G.wind.xy) > 1e-3));
+    let n = inst_normal(inst, in.normal.xyz);
+#endif
     var o: VsOut;
     o.pos = p.clip;
-    o.normal = inst_normal(inst, in.normal.xyz);
+    o.normal = n;
     o.clip_nj = p.clip_nj;
     o.prev_clip_nj = p.prev_clip_nj;
     o.inst = in.inst;
@@ -72,14 +90,21 @@ struct FsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> FsOut {
+#ifdef SKINNED
+    let si = skin_instances[in.inst];
+    let m = materials[si.material];
+    let tint_alpha = si.tint.a;
+#else
     let inst = instances[in.inst];
     let m = materials[inst.material];
+    let tint_alpha = inst.tint.a;
+#endif
 #ifdef CUTOUT
     let duvdx = dpdx(in.uv);
     let duvdy = dpdy(in.uv);
 #endif
     // Screen-door fade-out: exact same pixel decision as forward.wgsl (same @invariant position).
-    if (dither_discard(inst.tint.a, in.pos.xy)) { discard; }
+    if (dither_discard(tint_alpha, in.pos.xy)) { discard; }
 #ifdef CUTOUT
     if (cutout_discard(m, in.uv, duvdx, duvdy)) { discard; }
 #endif

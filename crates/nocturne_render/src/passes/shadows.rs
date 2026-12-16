@@ -25,6 +25,7 @@
 
 use super::*;
 use crate::culling::{batches_for_variant, CullView, DrawBatch, Frustum, MaterialVariant};
+use crate::skinning::skinned_vertex_buffers;
 use crate::types::InstanceFlags;
 use glam::{Mat4, Vec3, Vec4};
 
@@ -175,6 +176,12 @@ pub struct ShadowPass {
     pub uniform: wgpu::Buffer,
     /// Indexed by `MaterialVariant`: opaque, cut-out, two-sided, cut-out two-sided.
     pipelines: [wgpu::RenderPipeline; 4],
+    /// W7-1A: group 3 private layout for skinned shadow layers (0 = layer uniform, 1-3 = skin data).
+    skin_layout: wgpu::BindGroupLayout,
+    /// W7-1A: SKINNED pipeline variants.
+    skinned_pipelines: [wgpu::RenderPipeline; 4],
+    /// W7-1A: layers redrawn this frame (so skinned casters draw into exactly those).
+    refreshed: [bool; MAX_CASCADES + 1 + SPOT_SLOTS],
     layer_buf: wgpu::Buffer,
     layer_bgs: Vec<wgpu::BindGroup>,
     /// Draw batches per texture layer for THIS frame; empty = the layer keeps last frame's contents.
@@ -271,6 +278,36 @@ impl ShadowPass {
                 })
             })
             .collect();
+        let storage = wgpu::ShaderStages::VERTEX;
+        let skin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("skinned shadow layer layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: storage,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: wgpu::BufferSize::new(64) },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: storage,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: storage,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
         let opaque = crate::shader::module(device, "shadow_depth.wgsl", crate::shader::NO_DEFINES);
         let cutout = crate::shader::module(device, "shadow_depth.wgsl", &[("CUTOUT", "1")]);
         let bufs = mesh_vertex_buffers();
@@ -306,6 +343,40 @@ impl ShadowPass {
             make("shadow depth two-sided", &opaque, false, false),
             make("shadow depth cutout two-sided", &cutout, true, false),
         ];
+        let sk_opaque = crate::shader::module(device, "shadow_depth.wgsl", &[("SKINNED", "1"), ("SKINNED_SHADOW", "1")]);
+        let sk_cutout = crate::shader::module(device, "shadow_depth.wgsl", &[("SKINNED", "1"), ("SKINNED_SHADOW", "1"), ("CUTOUT", "1")]);
+        let sk_bufs = skinned_vertex_buffers();
+        let make_skinned = |label: &str, module: &wgpu::ShaderModule, cutout: bool, cull_back: bool| {
+            let layout = layouts.pipeline_layout(device, label, true, false, cutout, Some(&skin_layout));
+            let mut primitive = scene_primitive();
+            if !cull_back {
+                primitive.cull_mode = None;
+            }
+            let targets: [Option<wgpu::ColorTargetState>; 0] = [];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: mesh_vertex_state(module, &sk_bufs),
+                primitive,
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState { constant: 0, slope_scale: -1.6, clamp: 0.0 },
+                }),
+                multisample: Default::default(),
+                fragment: cutout.then(|| fragment_state(module, "fs_main", &targets)),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let skinned_pipelines = [
+            make_skinned("shadow depth skinned", &sk_opaque, false, true),
+            make_skinned("shadow depth skinned cutout", &sk_cutout, true, true),
+            make_skinned("shadow depth skinned two-sided", &sk_opaque, false, false),
+            make_skinned("shadow depth skinned cutout two-sided", &sk_cutout, true, false),
+        ];
         Self {
             map,
             map_view,
@@ -313,6 +384,9 @@ impl ShadowPass {
             sampler,
             uniform,
             pipelines,
+            skin_layout,
+            skinned_pipelines,
+            refreshed: [false; MAX_CASCADES + 1 + SPOT_SLOTS],
             layer_buf,
             layer_bgs,
             cascade_batches: Vec::new(),
@@ -405,7 +479,11 @@ impl ShadowPass {
         for b in &mut self.cascade_batches {
             b.clear();
         }
+        for r in &mut self.refreshed {
+            *r = false;
+        }
         self.layers_drawn = 0;
+        let skin_force = ctx.skinning.active && ctx.skinning.cast_shadow_any;
         // A camera cut / teleport sets `reset_history` (previous matrix := current), so every layer, including the
         // world layer, must be redrawn immediately instead of keeping stale square shadows from the old view.
         let cut = history_was_reset(&ctx.globals.prev_view_proj_nj, &ctx.globals.view_proj_nj, self.last_view_proj_nj);
@@ -482,12 +560,13 @@ impl ShadowPass {
             let l = &self.layers[i];
             let due = frame_no.wrapping_add(i as u32) % CASCADE_PERIOD[i] == 0;
             let jumped = (center - l.center).length() > 0.035 * radius || (radius - l.radius).abs() > 1e-3;
-            if l.valid && !due && !jumped {
+            if l.valid && !due && !jumped && !skin_force {
                 continue;
             }
             let (vp, snapped, texel, depth_scale) = fit_layer(dir, center, radius, size);
             self.layers[i] = Layer { view_proj: vp, center: snapped, radius, texel, depth_scale, valid: true, last_frame: frame_no };
             ctx.cull.cull_sort_batch(ctx.frame.instances, ctx.pool, &caster_view(Frustum::from_view_proj(&vp), 0.7), &mut self.cascade_batches[i]);
+            self.refreshed[i] = true;
             self.layers_drawn += 1;
         }
 
@@ -499,6 +578,11 @@ impl ShadowPass {
                     b.grow(inst.transform.w_axis.truncate());
                 }
             }
+            if skin_force {
+                for &o in &ctx.skinning.cast_origins {
+                    b.grow(o);
+                }
+            }
             if b.is_valid() {
                 // Instance origins plus a margin for the meshes' own extents; keep the size stable across
                 // refreshes by rounding, so the world layer does not shimmer when a prop moves.
@@ -506,10 +590,13 @@ impl ShadowPass {
                 let snap = |v: f32| (v / 16.0).round() * 16.0;
                 let center = Vec3::new(snap(b.center().x), snap(b.center().y), snap(b.center().z));
                 let l = &self.layers[WORLD_SLOT];
+                // Near cascades refresh every frame for animated skinned casters; the coarse far-world layer keeps its
+                // periodic refresh cadence (its shadow detail is sub-texel for limb motion and it is not a cascade).
                 if world_layer_due(l.valid, l.last_frame, frame_no, l.center, l.radius, center, radius) {
                     let (vp, snapped, texel, depth_scale) = fit_layer(dir, center, radius, size);
                     self.layers[WORLD_SLOT] = Layer { view_proj: vp, center: snapped, radius, texel, depth_scale, valid: true, last_frame: frame_no };
                     ctx.cull.cull_sort_batch(ctx.frame.instances, ctx.pool, &caster_view(Frustum::from_view_proj(&vp), 0.35), &mut self.cascade_batches[count]);
+                    self.refreshed[count] = true;
                     self.layers_drawn += 1;
                 }
             }
@@ -523,7 +610,7 @@ impl ShadowPass {
             let Some(_) = slot.key else { continue };
             let Some(l) = ctx.frame.lights.get(slot.light_index) else { continue };
             let crate::types::LightKind::Spot { dir, outer, .. } = l.kind else { continue };
-            if slot.drawn && self.spot_cursor as usize != si {
+            if slot.drawn && self.spot_cursor as usize != si && !skin_force {
                 continue;
             }
             let d = dir.normalize_or_zero();
@@ -538,6 +625,7 @@ impl ShadowPass {
             self.spots[si].drawn = true;
             ctx.cull.cull_sort_batch(ctx.frame.instances, ctx.pool, &caster_view(Frustum::from_view_proj(&vp), 0.6), &mut self.cascade_batches[count + 1 + si]);
             ctx.queue.write_buffer(&self.layer_buf, (count + 1 + si) as u64 * LAYER_STRIDE, bytemuck::bytes_of(&vp));
+            self.refreshed[count + 1 + si] = true;
             self.layers_drawn += 1;
         }
 
@@ -571,10 +659,15 @@ impl ShadowPass {
         ctx.queue.write_buffer(&self.layer_buf, count as u64 * LAYER_STRIDE, bytemuck::bytes_of(&w.view_proj));
     }
 
-    /// Frame step 2 (GPU): redraw the layers that were refreshed this frame.
+    /// Frame step 2 (GPU): redraw the layers that were refreshed this frame (including skinned casters).
     pub fn record(&mut self, ctx: &mut PassCtx, enc: &mut wgpu::CommandEncoder) {
-        for (i, batches) in self.cascade_batches.iter().enumerate() {
-            if batches.is_empty() || i >= self.layer_views.len() {
+        for i in 0..self.cascade_batches.len() {
+            let batches = &self.cascade_batches[i];
+            let has_regular = !batches.is_empty();
+            let has_skin = ctx.skinning.active
+                && ctx.skinning.cast_shadow_any
+                && self.refreshed.get(i).copied().unwrap_or(false);
+            if (!has_regular && !has_skin) || i >= self.layer_views.len() {
                 continue;
             }
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -596,16 +689,48 @@ impl ShadowPass {
             }
             pass.set_bind_group(0, ctx.frame_bg, &[]);
             pass.set_bind_group(3, &self.layer_bgs[i], &[]);
-            for variant in MaterialVariant::ALL {
-                let slice = batches_for_variant(batches, variant);
-                if slice.is_empty() {
-                    continue;
+            if has_regular {
+                for variant in MaterialVariant::ALL {
+                    let slice = batches_for_variant(batches, variant);
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    pass.set_pipeline(&self.pipelines[variant as usize]);
+                    if variant.is_cutout() {
+                        pass.set_bind_group(2, ctx.material_bg, &[]);
+                    }
+                    draw_batches(&mut pass, ctx.pool, slice, &mut ctx.counters);
                 }
-                pass.set_pipeline(&self.pipelines[variant as usize]);
-                if variant.is_cutout() {
-                    pass.set_bind_group(2, ctx.material_bg, &[]);
+            }
+            if has_skin {
+                let skin_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("shadow skinned layer"),
+                    layout: &self.skin_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.layer_buf,
+                                offset: i as u64 * LAYER_STRIDE,
+                                size: wgpu::BufferSize::new(64),
+                            }),
+                        },
+                        wgpu::BindGroupEntry { binding: 1, resource: ctx.skinning.instance_buffer().as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: ctx.skinning.bone_curr_buffer().as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: ctx.skinning.bone_prev_buffer().as_entire_binding() },
+                    ],
+                });
+                pass.set_bind_group(3, &skin_bg, &[]);
+                for variant in MaterialVariant::ALL {
+                    if !ctx.skinning.has_variant(variant) {
+                        continue;
+                    }
+                    pass.set_pipeline(&self.skinned_pipelines[variant as usize]);
+                    if variant.is_cutout() {
+                        pass.set_bind_group(2, ctx.material_bg, &[]);
+                    }
+                    draw_skinned(&mut pass, ctx.skinning, variant, true, &mut ctx.counters);
                 }
-                draw_batches(&mut pass, ctx.pool, slice, &mut ctx.counters);
             }
         }
     }

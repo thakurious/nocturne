@@ -7,7 +7,8 @@ Single public facade crate for games built on the Nocturne engine. Games depend 
 
 `nocturne::core`, `nocturne::world`, `nocturne::physics`, `nocturne::audio`, `nocturne::procgen`,
 `nocturne::ai`, `nocturne::render`, `nocturne::asset`, `nocturne::ui`, `nocturne::gameplay`,
-`nocturne::terrain`, `nocturne::foliage`, `nocturne::platform`, `nocturne::app`, plus `nocturne::glam`.
+`nocturne::terrain`, `nocturne::foliage`, `nocturne::platform`, `nocturne::app`, `nocturne::cloth`,
+`nocturne::fracture`, `nocturne::vehicle`, `nocturne::rig`, `nocturne::anim`, plus `nocturne::glam`.
 
 `nocturne::prelude` exposes `World`, `EntityId`, `Transform`, `CommandBus`, `Camera`, `RenderFrame`,
 `RenderSettings`, `QualityPreset`, `Environment`, `WorldTerrain`, `TerrainBlueprint`, `FoliageBlueprint`,

@@ -1,0 +1,13 @@
+[package]
+name = "nocturne_rig"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nocturne_core = { workspace = true }
+glam = { workspace = true }
+
+[dev-dependencies]
+nocturne_asset = { workspace = true }
+nocturne_procgen = { workspace = true }

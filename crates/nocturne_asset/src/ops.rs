@@ -74,10 +74,14 @@ pub fn merge_parts_by_material(model: &ImportedModel) -> ImportedModel {
                 material,
                 local: Transform::IDENTITY,
                 has_wind: false, // W4-W8
+                skin_index: None,
+                skin_data: None,
             })
             .collect(),
         materials: model.materials.clone(),
         warnings: model.warnings.clone(),
+        skins: model.skins.clone(),
+        clips: model.clips.clone(),
     }
 }
 
@@ -489,6 +493,8 @@ mod tests {
             material,
             local: Transform::from_pos(Vec3::new(shift, 0.0, 0.0)),
             has_wind: false, // W4-W8
+            skin_index: None,
+            skin_data: None,
         }
     }
 
@@ -501,6 +507,8 @@ mod tests {
                 ImportedMaterial { name: "polymer".into(), ..ImportedMaterial::default() },
             ],
             warnings: vec![],
+            skins: vec![],
+            clips: vec![],
         }
     }
 

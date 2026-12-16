@@ -40,6 +40,81 @@ use crate::error::AssetError;
 use crate::image::decode_png;
 use crate::json::{self, Value};
 
+/// Per-vertex skinning attributes parsed from glTF `JOINTS_0` and `WEIGHTS_0`.
+#[derive(Clone, Debug, Default)]
+pub struct SkinVertexData {
+    /// Up to four joint indices per vertex (index into `ImportedSkin::joints`).
+    pub joints: Vec<[u16; 4]>,
+    /// Matching normalized weights (each vertex sums to 1.0).
+    pub weights: Vec<[f32; 4]>,
+}
+
+/// A named socket attached to a joint (`extras.nocturne_socket` or an empty child node).
+#[derive(Clone, Debug)]
+pub struct ImportedSocket {
+    pub name: String,
+    /// Index into `ImportedSkin::joints` of the owning joint.
+    pub joint_index: usize,
+    /// Transform relative to the owning joint.
+    pub local: Transform,
+}
+
+/// One joint of an imported glTF skin.
+#[derive(Clone, Debug)]
+pub struct ImportedJoint {
+    pub name: String,
+    /// Index in the glTF document's `nodes` array.
+    pub node_index: usize,
+    /// Parent joint index within `ImportedSkin::joints`, or `None` for a root joint.
+    pub parent: Option<usize>,
+    /// Bind-pose local transform of the joint node.
+    pub bind_local: Transform,
+    /// Inverse bind matrix from `skin.inverseBindMatrices` (identity when absent).
+    pub inverse_bind: Mat4,
+}
+
+/// An imported glTF skin: ordered joint list plus attached sockets.
+#[derive(Clone, Debug, Default)]
+pub struct ImportedSkin {
+    pub name: String,
+    pub joints: Vec<ImportedJoint>,
+    pub sockets: Vec<ImportedSocket>,
+}
+
+/// Output values of one animation channel (`CUBICSPLINE` keeps its in/value/out triples).
+#[derive(Clone, Debug)]
+pub enum ImportedChannelTarget {
+    Translation(Vec<[f32; 3]>),
+    Rotation(Vec<[f32; 4]>),
+    Scale(Vec<[f32; 3]>),
+}
+
+/// Keyframe interpolation mode of an animation sampler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportedInterpolation {
+    Step,
+    Linear,
+    CubicSpline,
+}
+
+/// One animated joint channel.
+#[derive(Clone, Debug)]
+pub struct ImportedAnimChannel {
+    /// Index into `ImportedSkin::joints` of the animated joint.
+    pub joint_index: usize,
+    pub times: Vec<f32>,
+    pub interpolation: ImportedInterpolation,
+    pub target: ImportedChannelTarget,
+}
+
+/// One named glTF animation clip.
+#[derive(Clone, Debug, Default)]
+pub struct ImportedClip {
+    pub name: String,
+    pub duration_s: f32,
+    pub channels: Vec<ImportedAnimChannel>,
+}
+
 /// One drawable piece: a mesh in its node's local space with one material.
 #[derive(Clone, Debug)]
 pub struct ImportedPart {
@@ -51,6 +126,10 @@ pub struct ImportedPart {
     pub local: Transform,
     /// True when the primitive carried the `_WIND` vertex attribute (leaf/grass parts).
     pub has_wind: bool,
+    /// Skin index from the node's `skin` property (`None` for static meshes).
+    pub skin_index: Option<usize>,
+    /// Per-vertex joint indices and normalized weights (`None` for static meshes).
+    pub skin_data: Option<SkinVertexData>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,6 +161,10 @@ pub struct ImportedModel {
     /// Non-fatal problems found while loading or cleaning the mesh: degenerate
     /// triangles dropped, non-unit normals renormalised, UVs far outside 0..1.
     pub warnings: Vec<String>,
+    /// Skins parsed from glTF `skins` (empty for static meshes).
+    pub skins: Vec<ImportedSkin>,
+    /// Animation clips parsed from glTF `animations` (empty when none).
+    pub clips: Vec<ImportedClip>,
 }
 
 /// Parse a binary glTF (.glb) held in memory. `name` is what the model is called when
@@ -188,8 +271,17 @@ fn build_model_with_base(
 ) -> Result<ImportedModel, AssetError> {
     let g = Gltf { doc, bin, base_dir };
     let materials = g.materials()?;
-    let mut model = ImportedModel { name: name.to_string(), parts: Vec::new(), materials, warnings: Vec::new() };
     let nodes = g.nodes()?;
+    let skins = g.skins(&nodes)?;
+    let clips = g.animations(&nodes, &skins)?;
+    let mut model = ImportedModel {
+        name: name.to_string(),
+        parts: Vec::new(),
+        materials,
+        warnings: Vec::new(),
+        skins,
+        clips,
+    };
     let scene = g.scene_roots()?;
     let mut world = vec![Mat4::IDENTITY; nodes.len()];
     let mut seen = vec![false; nodes.len()];
@@ -203,8 +295,14 @@ fn build_model_with_base(
 struct NodeInfo {
     name: String,
     mesh: Option<usize>,
+    skin: Option<usize>,
     children: Vec<usize>,
+    parent: Option<usize>,
     local: Mat4,
+    /// True when the node carries a truthy `extras.nocturne_socket`.
+    socket_extra: bool,
+    /// Optional socket name from a string `extras.nocturne_socket`.
+    socket_name: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -228,13 +326,15 @@ fn walk(
     let here = parent * nodes[index].local;
     world[index] = here;
     if let Some(mesh) = nodes[index].mesh {
-        for (prim, mesh, has_wind) in g.mesh_primitives(mesh, &mut model.warnings, warned_attrs)? {
+        for (prim, mesh, has_wind, skin_data) in g.mesh_primitives(mesh, &mut model.warnings, warned_attrs)? {
             model.parts.push(ImportedPart {
                 name: nodes[index].name.clone(),
                 mesh,
                 material: prim.min(model.materials.len().saturating_sub(1)),
                 local: transform_from_matrix(here),
                 has_wind,
+                skin_index: nodes[index].skin,
+                skin_data,
             });
         }
     }
@@ -259,12 +359,37 @@ impl<'a> Gltf<'a> {
                 Some(c) => c.iter().map(|v| v.usize()).collect::<Result<Vec<_>, _>>().map_err(|e| AssetError::Format(e.0))?,
                 None => Vec::new(),
             };
+            let extras = n.get("extras");
+            let socket_val = extras.and_then(|e| e.get_some("nocturne_socket"));
+            let socket_extra = match socket_val {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::String(s)) => !s.is_empty(),
+                Some(Value::Object(_)) | Some(Value::Number(_)) => true,
+                _ => false,
+            };
+            let socket_name = socket_val.and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
             out.push(NodeInfo {
                 name: n.str_field("name").unwrap_or(&format!("node{i}")).to_string(),
                 mesh: n.u32_field("mesh").map_err(|e| AssetError::Format(e.0))?.map(|m| m as usize),
+                skin: n.u32_field("skin").map_err(|e| AssetError::Format(e.0))?.map(|s| s as usize),
                 children,
+                parent: None,
                 local: node_matrix(n)?,
+                socket_extra,
+                socket_name,
             });
+        }
+        // Record each node's parent now that every index is known.
+        let mut parents = vec![None; out.len()];
+        for (i, n) in out.iter().enumerate() {
+            for &c in &n.children {
+                if let Some(slot) = parents.get_mut(c) {
+                    *slot = Some(i);
+                }
+            }
+        }
+        for (i, p) in parents.into_iter().enumerate() {
+            out[i].parent = p;
         }
         Ok(out)
     }
@@ -295,13 +420,13 @@ impl<'a> Gltf<'a> {
         }
     }
 
-    /// Primitives of one mesh: (material index, mesh, has_wind). Non-triangle primitives are skipped.
+    /// Primitives of one mesh: (material index, mesh, has_wind, skin_data). Non-triangle primitives are skipped.
     fn mesh_primitives(
         &self,
         mesh: usize,
         warnings: &mut Vec<String>,
         warned_attrs: &mut std::collections::BTreeSet<String>,
-    ) -> Result<Vec<(usize, MeshData, bool)>, AssetError> {
+    ) -> Result<Vec<(usize, MeshData, bool, Option<SkinVertexData>)>, AssetError> {
         let meshes = self.arr("meshes")?;
         let m = meshes.get(mesh).ok_or_else(|| AssetError::Format(format!("mesh {mesh} missing")))?;
         let prims = m.array_field("primitives").unwrap_or(&[]);
@@ -367,10 +492,197 @@ impl<'a> Gltf<'a> {
                 None => compute_tangents(&positions, &normals, &uvs, &triangles),
             };
 
+            let joints_acc = accessor_index(attrs, "JOINTS_0")?;
+            let weights_acc = accessor_index(attrs, "WEIGHTS_0")?;
+            let skin_data = if joints_acc.is_some() || weights_acc.is_some() {
+                let joints = match joints_acc {
+                    Some(a) => self.accessor_joints(a)?,
+                    None => vec![[0u16; 4]; count],
+                };
+                let weights = match weights_acc {
+                    Some(a) => self.accessor_vec4(a)?,
+                    None => vec![[1.0, 0.0, 0.0, 0.0]; count],
+                };
+                let mut sd = SkinVertexData { joints, weights };
+                normalize_skin_weights(&mut sd, count);
+                Some(sd)
+            } else {
+                None
+            };
+
             let mut mesh = MeshData { positions, normals, tangents, uvs, colors, indices: triangles };
             mesh.fill_missing();
             let material = prim.u32_field("material").map_err(|e| AssetError::Format(e.0))?.unwrap_or(0) as usize;
-            out.push((material, mesh, has_wind));
+            out.push((material, mesh, has_wind, skin_data));
+        }
+        Ok(out)
+    }
+
+    fn accessor_joints(&self, index: usize) -> Result<Vec<[u16; 4]>, AssetError> {
+        let a = self.accessor_raw(index)?;
+        if a.comps < 4 {
+            return Err(AssetError::Format(format!("JOINTS_0 accessor {index} has {} components, need 4", a.comps)));
+        }
+        Ok(a.values.chunks(a.comps).map(|c| {
+            [
+                c[0].round().clamp(0.0, 65535.0) as u16,
+                c[1].round().clamp(0.0, 65535.0) as u16,
+                c[2].round().clamp(0.0, 65535.0) as u16,
+                c[3].round().clamp(0.0, 65535.0) as u16,
+            ]
+        }).collect())
+    }
+
+    fn accessor_mat4(&self, index: usize) -> Result<Vec<Mat4>, AssetError> {
+        let a = self.accessor_raw(index)?;
+        if a.comps < 16 {
+            return Err(AssetError::Format(format!("accessor {index} has {} components, need 16 for MAT4", a.comps)));
+        }
+        Ok(a.values.chunks(a.comps).map(|c| {
+            Mat4::from_cols_array(&[
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15],
+            ])
+        }).collect())
+    }
+
+    fn skins(&self, nodes: &[NodeInfo]) -> Result<Vec<ImportedSkin>, AssetError> {
+        let list = self.arr("skins")?;
+        let mut out = Vec::with_capacity(list.len());
+        for (si, s) in list.iter().enumerate() {
+            let name = s.str_field("name").unwrap_or(&format!("skin{si}")).to_string();
+            let joint_nodes: Vec<usize> = match s.array_field("joints") {
+                Some(a) => a.iter().map(|v| v.usize().map_err(|e| AssetError::Format(e.0))).collect::<Result<Vec<_>, _>>()?,
+                None => Vec::new(),
+            };
+            let ibms = match s.u32_field("inverseBindMatrices").map_err(|e| AssetError::Format(e.0))? {
+                Some(a) => self.accessor_mat4(a as usize)?,
+                None => Vec::new(),
+            };
+            let mut joints = Vec::with_capacity(joint_nodes.len());
+            let mut joint_of_node = BTreeMap::new();
+            for &n in &joint_nodes {
+                if n >= nodes.len() {
+                    return Err(AssetError::Format(format!("skin {si} joint node {n} out of range")));
+                }
+                if joint_of_node.insert(n, joints.len()).is_none() {
+                    joints.push(ImportedJoint {
+                        name: nodes[n].name.clone(),
+                        node_index: n,
+                        parent: None,
+                        bind_local: transform_from_matrix(nodes[n].local),
+                        inverse_bind: Mat4::IDENTITY,
+                    });
+                }
+            }
+            // Resolve parent joint indices and inverse bind matrices.
+            for (ji, joint) in joints.iter_mut().enumerate() {
+                let mut cur = nodes[joint.node_index].parent;
+                while let Some(p) = cur {
+                    if let Some(&pj) = joint_of_node.get(&p) {
+                        joint.parent = Some(pj);
+                        break;
+                    }
+                    cur = nodes.get(p).and_then(|n| n.parent);
+                }
+                joint.inverse_bind = ibms.get(ji).copied().unwrap_or(Mat4::IDENTITY);
+            }
+            // Sockets: empty leaf children of joints, or any non-joint node carrying `extras.nocturne_socket`.
+            let mut sockets = Vec::new();
+            let mut socket_nodes = std::collections::BTreeSet::new();
+            for (ji, joint) in joints.iter().enumerate() {
+                let n = &nodes[joint.node_index];
+                for &c in &n.children {
+                    let child = &nodes[c];
+                    let empty_leaf = child.mesh.is_none() && child.children.is_empty();
+                    if !joint_of_node.contains_key(&c) && (empty_leaf || child.socket_extra) {
+                        if socket_nodes.insert(c) {
+                            sockets.push(ImportedSocket {
+                                name: child.socket_name.clone().unwrap_or_else(|| child.name.clone()),
+                                joint_index: ji,
+                                local: transform_from_matrix(child.local),
+                            });
+                        }
+                    }
+                }
+            }
+            for (ni, node) in nodes.iter().enumerate() {
+                if !node.socket_extra || joint_of_node.contains_key(&ni) || node.mesh.is_some() || socket_nodes.contains(&ni) {
+                    continue;
+                }
+                // Attach an extras-marked socket to its nearest joint ancestor.
+                let mut cur = node.parent;
+                let mut owner = None;
+                while let Some(p) = cur {
+                    if let Some(&pj) = joint_of_node.get(&p) {
+                        owner = Some(pj);
+                        break;
+                    }
+                    cur = nodes.get(p).and_then(|n| n.parent);
+                }
+                if let Some(ji) = owner {
+                    socket_nodes.insert(ni);
+                    sockets.push(ImportedSocket {
+                        name: node.socket_name.clone().unwrap_or_else(|| node.name.clone()),
+                        joint_index: ji,
+                        local: transform_from_matrix(node.local),
+                    });
+                }
+            }
+            out.push(ImportedSkin { name, joints, sockets });
+        }
+        Ok(out)
+    }
+
+    fn animations(&self, nodes: &[NodeInfo], skins: &[ImportedSkin]) -> Result<Vec<ImportedClip>, AssetError> {
+        let list = self.arr("animations")?;
+        let mut out = Vec::with_capacity(list.len());
+        for (ai, a) in list.iter().enumerate() {
+            let name = a.str_field("name").unwrap_or(&format!("anim{ai}")).to_string();
+            let samplers = a.array_field("samplers").unwrap_or(&[]);
+            let mut channels = Vec::new();
+            let mut duration = 0.0f32;
+            for ch in a.array_field("channels").unwrap_or(&[]) {
+                let Some(sampler_idx) = ch.u32_field("sampler").map_err(|e| AssetError::Format(e.0))? else { continue };
+                let Some(sampler) = samplers.get(sampler_idx as usize) else { continue };
+                let Some(target) = ch.get("target") else { continue };
+                let Some(node) = target.u32_field("node").map_err(|e| AssetError::Format(e.0))? else { continue };
+                let path = target.str_field("path").unwrap_or("");
+                let node_index = node as usize;
+                if node_index >= nodes.len() {
+                    continue;
+                }
+                // Map the target node to (skin, joint index); prefer the first skin that contains it.
+                let mut joint_index = None;
+                for skin in skins {
+                    if let Some(pos) = skin.joints.iter().position(|j| j.node_index == node_index) {
+                        joint_index = Some(pos);
+                        break;
+                    }
+                }
+                let Some(joint_index) = joint_index else { continue };
+                let Some(input) = sampler.u32_field("input").map_err(|e| AssetError::Format(e.0))? else { continue };
+                let Some(output) = sampler.u32_field("output").map_err(|e| AssetError::Format(e.0))? else { continue };
+                let input_data = self.accessor_raw(input as usize)?;
+                let times: Vec<f32> = input_data.values.chunks(input_data.comps).map(|c| c[0]).collect();
+                let interp = match sampler.str_field("interpolation").unwrap_or("LINEAR") {
+                    "STEP" => ImportedInterpolation::Step,
+                    "CUBICSPLINE" => ImportedInterpolation::CubicSpline,
+                    _ => ImportedInterpolation::Linear,
+                };
+                let target_values = match path {
+                    "translation" => ImportedChannelTarget::Translation(self.accessor_vec3(output as usize)?),
+                    "rotation" => ImportedChannelTarget::Rotation(self.accessor_vec4(output as usize)?),
+                    "scale" => ImportedChannelTarget::Scale(self.accessor_vec3(output as usize)?),
+                    _ => continue,
+                };
+                if let Some(&t) = times.last() {
+                    if t.is_finite() {
+                        duration = duration.max(t);
+                    }
+                }
+                channels.push(ImportedAnimChannel { joint_index, times, interpolation: interp, target: target_values });
+            }
+            out.push(ImportedClip { name, duration_s: duration, channels });
         }
         Ok(out)
     }
@@ -680,6 +992,33 @@ impl<'a> Gltf<'a> {
 struct AccessorData {
     comps: usize,
     values: Vec<f32>,
+}
+
+/// Pad skin attribute arrays to the vertex count and normalise each vertex's four weights to sum to 1.
+pub fn normalize_skin_weights(skin: &mut SkinVertexData, vertex_count: usize) {
+    if skin.joints.len() != vertex_count {
+        skin.joints.resize(vertex_count, [0u16; 4]);
+    }
+    if skin.weights.len() != vertex_count {
+        skin.weights.resize(vertex_count, [1.0, 0.0, 0.0, 0.0]);
+    }
+    for w in &mut skin.weights {
+        let mut sum = 0.0f32;
+        for v in w.iter_mut() {
+            if !v.is_finite() || *v < 0.0 {
+                *v = 0.0;
+            }
+            sum += *v;
+        }
+        if sum > 1e-8 {
+            let inv = 1.0 / sum;
+            for v in w.iter_mut() {
+                *v *= inv;
+            }
+        } else {
+            *w = [1.0, 0.0, 0.0, 0.0];
+        }
+    }
 }
 
 fn components_per_type(t: &str) -> Result<usize, AssetError> {
@@ -1088,6 +1427,9 @@ fn apply_normal_scale(tex: &mut TextureData, scale: f32) {
 pub fn clean_model(model: &mut ImportedModel) {
     for part in &mut model.parts {
         let n = part.mesh.positions.len();
+        if let Some(skin) = part.skin_data.as_mut() {
+            normalize_skin_weights(skin, n);
+        }
         let mut keep = Vec::with_capacity(part.mesh.indices.len());
         let mut dropped_range = 0u32;
         let mut dropped_degen = 0u32;
@@ -1419,9 +1761,13 @@ mod tests {
                 material: 0,
                 local: Transform::IDENTITY,
                 has_wind: false,
+                skin_index: None,
+                skin_data: None,
             }],
             materials: vec![],
             warnings: vec![],
+            skins: vec![],
+            clips: vec![],
         };
         clean_model(&mut m);
         // Only the first triangle survives.
@@ -1489,4 +1835,180 @@ mod tests {
         let err = load_glb("deep", &pack_glb(&json, &[])).unwrap_err();
         assert!(matches!(err, AssetError::Format(_)), "{err}");
     }
+    /// W7-1A A1: a valid in-memory rigged + animated binary .glb (2-bone cylinder with JOINTS_0,
+    /// normalized u8 WEIGHTS_0, skins + inverseBindMatrices, sockets and LINEAR rotation/translation clips).
+    #[test]
+    fn parses_glb_skins_weights_sockets_and_animation_clips() {
+        let mut bin: Vec<u8> = Vec::new();
+        let mut views: Vec<String> = Vec::new();
+        let mut accessors: Vec<String> = Vec::new();
+        let mut add_view = |bin: &mut Vec<u8>, bytes: &[u8]| -> usize {
+            while bin.len() % 4 != 0 {
+                bin.push(0);
+            }
+            let off = bin.len();
+            bin.extend_from_slice(bytes);
+            views.push(format!("{{\"buffer\":0,\"byteOffset\":{off},\"byteLength\":{}}}", bytes.len()));
+            views.len() - 1
+        };
+        let add_acc = |accessors: &mut Vec<String>, view: usize, ctype: u32, count: usize, ty: &str, normalized: bool| -> usize {
+            let norm = if normalized { ",\"normalized\":true" } else { "" };
+            accessors.push(format!("{{\"bufferView\":{view},\"componentType\":{ctype},\"count\":{count},\"type\":\"{ty}\"{norm}}}"));
+            accessors.len() - 1
+        };
+        // Two-ring cylinder (6 segments): lower ring y=0 weighted to joint 0, upper ring y=1 weighted to joint 1.
+        let mut pos = Vec::new();
+        let mut nrm = Vec::new();
+        let mut tan = Vec::new();
+        let mut uv = Vec::new();
+        let mut joints = Vec::new();
+        let mut weights = Vec::new();
+        for ring in 0..2 {
+            for i in 0..6 {
+                let a = i as f32 / 6.0 * std::f32::consts::TAU;
+                let (s, c) = a.sin_cos();
+                pos.extend(f32s(&[0.5 * c, ring as f32, 0.5 * s]));
+                nrm.extend(f32s(&[c, 0.0, s]));
+                tan.extend(f32s(&[-s, 0.0, c, 1.0]));
+                uv.extend(f32s(&[i as f32 / 6.0, ring as f32]));
+                joints.extend_from_slice(&(if ring == 0 { [0u16, 0, 0, 0] } else { [1u16, 0, 0, 0] }).map(|j| j.to_le_bytes()).concat());
+                let w: [u8; 4] = if ring == 0 { [255, 0, 0, 0] } else { [0, 200, 55, 0] };
+                weights.extend_from_slice(&w);
+            }
+        }
+        let mut idx = Vec::new();
+        for i in 0..6u32 {
+            let n = (i + 1) % 6;
+            let (l0, l1, u0, u1) = (i, n, 6 + i, 6 + n);
+            idx.extend_from_slice(&[l0, u0, l1, l1, u0, u1].map(|x| x.to_le_bytes()).concat());
+        }
+        let v_pos = add_view(&mut bin, &pos);
+        let v_nrm = add_view(&mut bin, &nrm);
+        let v_tan = add_view(&mut bin, &tan);
+        let v_uv = add_view(&mut bin, &uv);
+        let v_joints = add_view(&mut bin, &joints);
+        let v_weights = add_view(&mut bin, &weights);
+        let v_idx = add_view(&mut bin, &idx);
+        let mut ibm = Vec::new();
+        ibm.extend(f32s(&[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]));
+        ibm.extend(f32s(&[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0]));
+        let v_ibm = add_view(&mut bin, &ibm);
+        let times = f32s(&[0.0, 1.0]);
+        let v_times = add_view(&mut bin, &times);
+        let rot = f32s(&[0.0, 0.0, 0.0, 1.0, 0.0, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2]);
+        let v_rot = add_view(&mut bin, &rot);
+        let trans = f32s(&[0.0, 1.0, 0.0, 0.0, 2.0, 0.0]);
+        let v_trans = add_view(&mut bin, &trans);
+
+        let a_pos = add_acc(&mut accessors, v_pos, 5126, 12, "VEC3", false);
+        let a_nrm = add_acc(&mut accessors, v_nrm, 5126, 12, "VEC3", false);
+        let a_tan = add_acc(&mut accessors, v_tan, 5126, 12, "VEC4", false);
+        let a_uv = add_acc(&mut accessors, v_uv, 5126, 12, "VEC2", false);
+        let a_joints = add_acc(&mut accessors, v_joints, 5123, 12, "VEC4", false);
+        let a_weights = add_acc(&mut accessors, v_weights, 5121, 12, "VEC4", true);
+        let a_idx = add_acc(&mut accessors, v_idx, 5125, 36, "SCALAR", false);
+        let a_ibm = add_acc(&mut accessors, v_ibm, 5126, 2, "MAT4", false);
+        let a_times = add_acc(&mut accessors, v_times, 5126, 2, "SCALAR", false);
+        let a_rot = add_acc(&mut accessors, v_rot, 5126, 2, "VEC4", false);
+        let a_trans = add_acc(&mut accessors, v_trans, 5126, 2, "VEC3", false);
+
+        let json = format!(
+            r#"{{
+            "asset": {{"version":"2.0"}},
+            "scene": 0,
+            "scenes": [{{"nodes":[0]}}],
+            "nodes": [
+                {{"name":"root","children":[1,5]}},
+                {{"name":"lower","children":[2,3]}},
+                {{"name":"upper","translation":[0,1,0],"children":[4]}},
+                {{"name":"grip_socket","translation":[0,0.25,0.5],"extras":{{"nocturne_socket":true}}}},
+                {{"name":"blade_tip","translation":[0,0.5,0],"extras":{{"nocturne_socket":"blade_tip"}}}},
+                {{"name":"body","mesh":0,"skin":0}}
+            ],
+            "skins": [{{"name":"rig","joints":[1,2],"inverseBindMatrices":{a_ibm}}}],
+            "meshes": [{{"name":"cylinder","primitives":[{{
+                "attributes":{{"POSITION":{a_pos},"NORMAL":{a_nrm},"TANGENT":{a_tan},"TEXCOORD_0":{a_uv},"JOINTS_0":{a_joints},"WEIGHTS_0":{a_weights}}},
+                "indices":{a_idx}
+            }}]}}],
+            "animations": [{{
+                "name":"bend",
+                "samplers":[
+                    {{"input":{a_times},"output":{a_rot},"interpolation":"LINEAR"}},
+                    {{"input":{a_times},"output":{a_trans},"interpolation":"LINEAR"}}
+                ],
+                "channels":[
+                    {{"sampler":0,"target":{{"node":2,"path":"rotation"}}}},
+                    {{"sampler":1,"target":{{"node":2,"path":"translation"}}}}
+                ]
+            }}],
+            "accessors": [{}],
+            "bufferViews": [{}],
+            "buffers": [{{"byteLength":{}}}]
+        }}"#,
+            accessors.join(","),
+            views.join(","),
+            bin.len()
+        );
+        let m = load_glb("rigged", &pack_glb(&json, &bin)).unwrap();
+        assert_eq!(m.parts.len(), 1);
+        let part = &m.parts[0];
+        assert_eq!(part.skin_index, Some(0));
+        let sd = part.skin_data.as_ref().expect("skin data parsed");
+        assert_eq!(sd.joints.len(), 12);
+        assert_eq!(sd.weights.len(), 12);
+        assert_eq!(sd.joints[0], [0, 0, 0, 0]);
+        assert_eq!(sd.joints[6], [1, 0, 0, 0]);
+        for w in &sd.weights {
+            let sum: f32 = w.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-5, "weights must normalize to 1, got {w:?}");
+        }
+        assert!((sd.weights[6][1] - 200.0 / 255.0).abs() < 1e-4, "u8 normalized weight: {:?}", sd.weights[6]);
+
+        assert_eq!(m.skins.len(), 1);
+        let skin = &m.skins[0];
+        assert_eq!(skin.name, "rig");
+        assert_eq!(skin.joints.len(), 2);
+        assert_eq!(skin.joints[0].name, "lower");
+        assert_eq!(skin.joints[0].node_index, 1);
+        assert_eq!(skin.joints[0].parent, None);
+        assert_eq!(skin.joints[1].name, "upper");
+        assert_eq!(skin.joints[1].node_index, 2);
+        assert_eq!(skin.joints[1].parent, Some(0));
+        assert!((skin.joints[1].bind_local.pos - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-5);
+        assert_eq!(skin.joints[0].inverse_bind, Mat4::IDENTITY);
+        let ib = skin.joints[1].inverse_bind.transform_point3(Vec3::new(0.0, 1.0, 0.0));
+        assert!((ib - Vec3::ZERO).length() < 1e-5, "inverse bind maps joint to origin: {ib:?}");
+
+        assert_eq!(skin.sockets.len(), 2);
+        let grip = skin.sockets.iter().find(|s| s.name == "grip_socket").expect("grip socket");
+        assert_eq!(grip.joint_index, 0);
+        assert!((grip.local.pos - Vec3::new(0.0, 0.25, 0.5)).length() < 1e-5);
+        let tip = skin.sockets.iter().find(|s| s.name == "blade_tip").expect("named socket extras");
+        assert_eq!(tip.joint_index, 1);
+        assert!((tip.local.pos - Vec3::new(0.0, 0.5, 0.0)).length() < 1e-5);
+
+        assert_eq!(m.clips.len(), 1);
+        let clip = &m.clips[0];
+        assert_eq!(clip.name, "bend");
+        assert!((clip.duration_s - 1.0).abs() < 1e-5);
+        assert_eq!(clip.channels.len(), 2);
+        let rot_ch = clip.channels.iter().find(|c| matches!(c.target, ImportedChannelTarget::Rotation(_))).unwrap();
+        assert_eq!(rot_ch.joint_index, 1);
+        assert_eq!(rot_ch.interpolation, ImportedInterpolation::Linear);
+        assert_eq!(rot_ch.times, vec![0.0, 1.0]);
+        match &rot_ch.target {
+            ImportedChannelTarget::Rotation(v) => {
+                assert_eq!(v.len(), 2);
+                assert!((v[1][1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5);
+            }
+            _ => unreachable!(),
+        }
+        let tr_ch = clip.channels.iter().find(|c| matches!(c.target, ImportedChannelTarget::Translation(_))).unwrap();
+        assert_eq!(tr_ch.joint_index, 1);
+        match &tr_ch.target {
+            ImportedChannelTarget::Translation(v) => assert_eq!(v[1], [0.0, 2.0, 0.0]),
+            _ => unreachable!(),
+        }
+    }
+
 }

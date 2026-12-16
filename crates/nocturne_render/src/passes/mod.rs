@@ -20,8 +20,9 @@ pub mod ui;
 pub mod water;
 pub mod weather;
 pub mod tracks;
+pub mod trails;
 
-use crate::culling::{CullContext, DrawBatch};
+use crate::culling::{CullContext, DrawBatch, MaterialVariant};
 use crate::globals::GlobalsGpu;
 use crate::layouts::BindLayouts;
 use crate::resources::{vertex_layout, MeshPool};
@@ -57,6 +58,8 @@ pub struct PassCtx<'a> {
     /// First-person weapon draws (not culled).
     pub viewmodel_batches: &'a [DrawBatch],
     pub globals: &'a GlobalsGpu,
+    /// W7-1A: skinned instance + bone palette GPU resources for the current frame.
+    pub skinning: &'a crate::skinning::SkinnedGpu,
     pub counters: Counters,
 }
 
@@ -70,6 +73,8 @@ pub struct PrepareCtx<'a> {
     pub pool: &'a MeshPool,
     pub globals: &'a GlobalsGpu,
     pub cull: &'a mut CullContext,
+    /// W7-1A: skinned instances prepared for this frame (used by shadow refresh decisions).
+    pub skinning: &'a crate::skinning::SkinnedGpu,
 }
 
 /// Issue one `draw_indexed` per batch. Vertex/index buffers come from the shared mesh pool.
@@ -86,6 +91,36 @@ pub fn draw_batches(pass: &mut wgpu::RenderPass<'_>, pool: &MeshPool, batches: &
         c.draw_calls += 1;
         c.triangles += (m.index_count / 3) as u64 * b.instance_count as u64;
         c.instances += b.instance_count as u64;
+    }
+}
+
+/// Issue skinned draws for one pipeline variant (W7-1A). `cast_shadow_only` filters to instances with flag bit 0
+/// set and excludes viewmodel instances (bit 1). Each skinned instance is one indexed draw with its own buffers.
+pub fn draw_skinned(pass: &mut wgpu::RenderPass<'_>, skin: &crate::skinning::SkinnedGpu, variant: MaterialVariant, cast_shadow_only: bool, c: &mut Counters) {
+    if !skin.active {
+        return;
+    }
+    for d in &skin.draws {
+        if d.variant != variant {
+            continue;
+        }
+        if cast_shadow_only && (d.flags & 1 == 0 || d.flags & 2 != 0) {
+            continue;
+        }
+        if !cast_shadow_only && d.tint_alpha <= 0.001 {
+            continue;
+        }
+        let Some(rec) = skin.mesh(d.mesh) else { continue };
+        if rec.index_count == 0 {
+            continue;
+        }
+        pass.set_vertex_buffer(0, rec.vbuf.slice(..));
+        pass.set_vertex_buffer(1, rec.skin_vbuf.slice(..));
+        pass.set_index_buffer(rec.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..rec.index_count, 0, d.instance_index..d.instance_index + 1);
+        c.draw_calls += 1;
+        c.triangles += (rec.index_count / 3) as u64;
+        c.instances += 1;
     }
 }
 

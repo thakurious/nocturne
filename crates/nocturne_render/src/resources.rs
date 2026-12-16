@@ -348,7 +348,7 @@ impl DynamicMeshPool {
 }
 
 /// Convert a CPU `MeshData` into GPU vertices and cleaned triangle indices, with cached bounds and sphere.
-fn pack_mesh(mesh: &MeshData) -> (Vec<Vertex>, Vec<u32>, Aabb, Vec3, f32) {
+pub(crate) fn pack_mesh(mesh: &MeshData) -> (Vec<Vertex>, Vec<u32>, Aabb, Vec3, f32) {
     let n = mesh.positions.len();
     // Defensive: drop triangles that reference missing vertices rather than crash the GPU.
     let mut indices: Vec<u32> = Vec::with_capacity(mesh.indices.len());

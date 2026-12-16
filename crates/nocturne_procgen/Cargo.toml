@@ -12,3 +12,4 @@ glam = { workspace = true }
 png = { workspace = true }
 nocturne_render = { workspace = true }
 nocturne_physics = { workspace = true }
+nocturne_asset = { workspace = true }

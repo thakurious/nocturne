@@ -1,0 +1,20 @@
+[package]
+name = "nocturne_anim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nocturne_core = { workspace = true }
+nocturne_rig = { workspace = true }
+nocturne_physics = { workspace = true }
+glam = { workspace = true }
+
+[dev-dependencies]
+nocturne_asset = { workspace = true }
+nocturne_render = { workspace = true }
+nocturne_cloth = { workspace = true }
+nocturne_gameplay = { workspace = true }
+nocturne_procgen = { workspace = true }
+nocturne_audio = { workspace = true }
+png = { workspace = true }

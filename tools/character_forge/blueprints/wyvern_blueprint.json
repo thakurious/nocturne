@@ -1,0 +1,33 @@
+{
+  "name": "abyssal_wyvern",
+  "display_name": "Abyssal Stag-Wyvern",
+  "seed": 7022,
+  "units": "metres",
+  "orientation": {
+    "blender_forward": "-Y",
+    "blender_up": "+Z",
+    "gltf_forward": "+Z",
+    "gltf_up": "+Y",
+    "left_axis_blender": "+X"
+  },
+  "proportions": {
+    "shoulder_height_m": 2.35,
+    "crown_height_m": 3.40,
+    "length_nose_to_tail_m": 6.8,
+    "wingspan_m": 6.4,
+    "ground_z": 0.0,
+    "nose_y": -2.82,
+    "tail_tip_y": 4.02,
+    "wing_tip_x": 3.20,
+    "front_shoulder_x": 0.52,
+    "rear_hip_x": 0.50
+  },
+  "socket_positions_blender": {
+    "mouth_vfx": [0.0, -2.58, 2.56],
+    "claw_l_tip": [0.760, -2.06, 0.010],
+    "claw_r_tip": [-0.760, -2.06, 0.010],
+    "tail_tip": [0.0, 4.02, 2.16]
+  },
+  "triangle_budget": [20000, 38000],
+  "materials": ["wy_hide", "wy_obsidian", "wy_bone", "wy_wing", "wy_eye"]
+}

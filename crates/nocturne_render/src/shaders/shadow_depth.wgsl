@@ -13,6 +13,9 @@ struct ShadowLayer {
     view_proj: mat4x4f,
 }
 @group(3) @binding(0) var<uniform> layer: ShadowLayer;
+#ifdef SKINNED
+#include "skinned_common.wgsl"
+#endif
 
 struct VsIn {
     @builtin(instance_index) inst: u32,
@@ -21,6 +24,10 @@ struct VsIn {
     @location(3) uv: vec2f,
 #endif
     @location(4) color: vec4f,
+#ifdef SKINNED
+    @location(5) joints: vec4u,
+    @location(6) weights: vec4f,
+#endif
 }
 
 #ifdef CUTOUT
@@ -32,11 +39,17 @@ struct VsOut {
 
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
+#ifdef SKINNED
+    let si = skin_instances[in.inst];
+    let dq = skin_curr(si, in.joints, in.weights);
+    let world = skin_inst_pos(si, dq_transform_point(dq, in.pos));
+#else
     let inst = instances[in.inst];
     var world = inst_pos(inst, in.pos);
     if ((inst.flags & FLAG_WIND) != 0u) {
         world = world + wind_offset(world, select(0.0, in.color.a, length(G.wind.xy) > 1e-3), G.time.x);
     }
+#endif
     var o: VsOut;
     o.pos = layer.view_proj * vec4f(world, 1.0);
     o.uv = in.uv;
@@ -46,7 +59,11 @@ fn vs_main(in: VsIn) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) {
+#ifdef SKINNED
+    let m = materials[skin_instances[in.inst].material];
+#else
     let m = materials[instances[in.inst].material];
+#endif
     let duvdx = dpdx(in.uv);
     let duvdy = dpdy(in.uv);
     var a = 0.0;
@@ -66,11 +83,18 @@ fn fs_main(in: VsOut) {
 #else
 @vertex
 fn vs_main(in: VsIn) -> @builtin(position) vec4f {
+#ifdef SKINNED
+    let si = skin_instances[in.inst];
+    let dq = skin_curr(si, in.joints, in.weights);
+    let world = skin_inst_pos(si, dq_transform_point(dq, in.pos));
+    return layer.view_proj * vec4f(world, 1.0);
+#else
     let inst = instances[in.inst];
     var world = inst_pos(inst, in.pos);
     if ((inst.flags & FLAG_WIND) != 0u) {
         world = world + wind_offset(world, select(0.0, in.color.a, length(G.wind.xy) > 1e-3), G.time.x);
     }
     return layer.view_proj * vec4f(world, 1.0);
+#endif
 }
 #endif

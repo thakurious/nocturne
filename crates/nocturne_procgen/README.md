@@ -10,12 +10,14 @@ No game-specific layouts, material recipes or models live here; games build thos
 - `src/noise.rs`: value/gradient/simplex noise, fbm/ridged/billow, Worley, domain warp, tileable periodic variants.
 - `src/terrain.rs`: `TerrainParams`, `TerrainData`, `generate_terrain`, hydraulic `erode`, maps, chunk and LOD meshes.
 - `src/meshkit/mod.rs`: re-exports; submodules `core` (`Xf`, `MeshExt`), `prims` (box/bevel/lathe/sweep/stairs/beams), `part` (`Part`, `Piece`, `Assembly`, `Detail`, generic over the material key), `ao` (vertex AO bake).
-- `src/texgen/mod.rs`: `TextureSet`; submodule `kit` (tileable float-field toolkit and `Pbr` material output) and `materials` (24 generic procedural PBR material presets, split into `materials/{masonry,natural,metals,fabric}.rs`, plus cavity-hugging weathering).
+- `src/texgen/mod.rs`: `TextureSet`; submodule `kit` (tileable float-field toolkit and `Pbr` material output), `materials` (24 generic procedural PBR material presets, split into `materials/{masonry,natural,metals,fabric}.rs`, plus cavity-hugging weathering), and `graph` (composable data-driven material blueprint graph).
 - `src/scatter.rs`: Poisson-disc placement, exclusions, density radii, scatter clusters.
 - `src/wfc3d.rs`: deterministic data-driven 3D Wave Function Collapse (`SocketId`, `Dir3D`, `RotY`, `WfcTileDesc`, `TileVariant`, `WfcGridConfig`, `WfcSolver3D`, `WfcSolution3D`, `WfcError`): oriented variants with `+X -> +Z -> -X -> -Z` socket rotation, `pin_cell` boundary constraints, Shannon-entropy selection with seeded tie-breaking, AC-3 propagation queue and snapshot backtracking.
 - `src/interior.rs`: shared cross-system metadata (`MaterialRole`, `LightAnchor`, `ColliderBox`, `PortalSpec`, `BannerAnchor`) and collision-checked furnished room kits (`RoomKind`, `RoomFurnitureSpec`, `InteriorLayout`, `populate_room`, `doorway_clearance_box`) with trestle tables, benches, shelving, banded barrels, crates, beds, rugs, weapon racks, wall sconces, chandeliers and fireplace grates.
 - `src/building.rs`: multi-story enterable buildings (`BuildingArchetype`, `BuildingSpec`, `DoorSpec`, `StairStepInfo`, `BuildingMeshes`, `build_building`, `build_wfc_ruined_keep`) with grounded foundation skirts, punched door/window openings, walkable stairs with stairwell cutouts, Rapier-ready revolute doors, shelter AABBs, acoustic portals, colliders, light anchors and WFC-driven watchtower/ruined keep variants.
 - `src/settlement.rs`: terrain-conforming settlements for any height query (`SettlementKind`, `SettlementSpec`, `RoadStrip`, `PlacedBuilding`, `Settlement`, `generate_settlement`) with curved cobblestone roads, plaza + well, slope-aware grounded buildings (no floating corners or overlapping footprints), perimeter walls, gate arch, lantern posts, banners and scatter props.
+- `src/texgen/graph.rs`: composable data-driven PBR material graph (`PatternLayer`, `WearLayer`, `MaterialBlueprint`, `MaterialTextureSet`, `synthesize_material`) with tileable albedo/normal/ORM and optional emissive masks for windows and neon signage.
+- `src/grammar/mod.rs`: universal blueprint-over-grammar architectural engine: `blueprint` (theme-agnostic `SiteBlueprint`, `ArchitectureBlueprint`, `FacadeRule`, `MassingTier`, `RoofRule`, `DistrictRule`, rules for walls/landmarks/bridges/furniture), `facade` (data-driven facades, pointed arches, rose windows, roofs, bridges), `building` (enterable hero interiors with fixed jamb clearance), `props` (detail street furniture / ruined arches / watchtowers), `city` (instancing, terrain-conforming streets/plazas/walls, colliders, lights, banners, waypoints) and `presets` (500 m cyberpunk metropolis, 500 m fantasy kingdom, 100 m ruined arena blueprints + material palettes).
 - `src/types.rs`: generic level contract (`LevelGenParams`, `LevelDesc`, `NamedMesh`, `MaterialDef`, `StaticProp`, `ScatterBatch`, `PropKind`, `PropDef`, `LightDef`, `PartLibrary`, `WaterVolume`).
 - `src/lib.rs`: re-exports all `types`.
 
@@ -73,14 +75,38 @@ No game-specific layouts, material recipes or models live here; games build thos
 | `populate_room` | `pub fn populate_room(spec: &RoomFurnitureSpec) -> InteriorLayout` | Furnish a collision-checked interior room kit keeping doorway, staircase and hearth clear. |
 | `DoorSpec` | `pub struct DoorSpec` | Physically hinged door leaf metadata (hinge position/axis, leaf size, angle range, mesh) ready for `JointDesc::Revolute`. |
 | `generate_settlement` | `pub fn generate_settlement(spec: &SettlementSpec, height_fn: impl Fn(f32, f32) -> f32) -> Settlement` | Generate a terrain-conforming settlement with organic cobble roads, grounded buildings, walls, lanterns, banners and props. |
+| `MaterialBlueprint` | `pub struct MaterialBlueprint` | Pure-data recipe for one procedural PBR material (`PatternLayer`, `WearLayer` list, seed). |
+| `PatternLayer` | `pub enum PatternLayer` | Composable tileable pattern generator vocabulary (panels, masonry, Voronoi, emissive windows, neon signage, fibrous, asphalt, ornate relief). |
+| `WearLayer` | `pub enum WearLayer` | Post-pattern weathering passes (edge wear, cavity grime, vertical streaks, micro roughness). |
+| `MaterialTextureSet` | `pub struct MaterialTextureSet` | Synthesized albedo/normal/ORM maps plus emissive metadata and optional emissive mask. |
+| `synthesize_material` | `pub fn synthesize_material(bp: &MaterialBlueprint, size: usize) -> MaterialTextureSet` | Synthesize a 100% tileable, deterministic PBR material set from a data blueprint. |
+| `SiteBlueprint` | `pub struct SiteBlueprint` | Universal data blueprint for any site / city / arena (extent, topology, districts, archetypes, rules, material palette). |
+| `ArchitectureBlueprint` | `pub struct ArchitectureBlueprint` | Data-driven multi-tier building archetype (`MassingTier`, `FacadeRule`, `RoofRule`, enterable flag, door sizes, seed). |
+| `FacadeRule` | `pub struct FacadeRule` | Facade rhythm/aperture rule (bays, piers, aperture kind, recess, mullions, cornice, balconies, buttresses, conduits, trim). |
+| `MassingTier` | `pub struct MassingTier` | One massing tier (footprint scale, height, stories, taper, cantilever, footprint shape). |
+| `RoofRule` | `pub enum RoofRule` | Roof silhouette vocabulary (parapet, gable, gothic spire, stepped crown, dome, mechanical rooftop, battlement). |
+| `DistrictRule` | `pub struct DistrictRule` | Radial district zoning rule (density, height scale, archetypes, walkways, prop density, lighting). |
+| `SynthesizedCity` | `pub struct SynthesizedCity` | Complete instancing-ready city output (`kit_meshes`, `instances`, `unique_meshes`, `hero_enterables`, colliders, lights, banners, waypoints, placements). |
+| `KitMesh` | `pub struct KitMesh` | Reusable single-material modular mesh tagged with `MatSlot` and local AABB for GPU instancing. |
+| `CityInstance` | `pub struct CityInstance` | GPU instance referencing a `KitMesh` with transform, tint, emissive, district and shadow flag. |
+| `CityBuilding` | `pub struct CityBuilding` | Terrain-grounded building placement record for overlap and foundation checks. |
+| `EnterableInterior` | `pub struct EnterableInterior` | Fully enterable hero interior metadata: doors with jamb clearance, stairs, shelter boxes, acoustic portals, colliders, lights, banners and waypoints. |
+| `CityLight` | `pub struct CityLight` | Street / neon / brazier / interior light record in world space. |
+| `WalkWaypoint` | `pub struct WalkWaypoint` | Verified street, sidewalk, plaza, stairway, skybridge, alley and interior waypoint. |
+| `synthesize_city` | `pub fn synthesize_city(site: &SiteBlueprint, height_fn: impl Fn(f32, f32) -> f32) -> SynthesizedCity` | Synthesize a full modular city or sanctuary arena purely from a `SiteBlueprint` and terrain query. |
+| `cyberpunk_metropolis_500m` | `pub fn cyberpunk_metropolis_500m(seed: u64) -> SiteBlueprint` | Flagship 500 m x 500 m night sci-fi metropolis blueprint (megatower, neon canyon, residential alleys, industrial rim, skybridges). |
+| `fantasy_kingdom_500m` | `pub fn fantasy_kingdom_500m(seed: u64) -> SiteBlueprint` | Flagship 500 m x 500 m terraced gothic fantasy city blueprint (cathedral, viaducts, townhouse wards, curtain wall). |
+| `gothic_sanctuary_arena_100m` | `pub fn gothic_sanctuary_arena_100m(seed: u64) -> SiteBlueprint` | 100 m x 100 m ruined gothic sanctuary arena blueprint with clear 36 m combat ring, broken arches, braziers and banners. |
 
 ## Tests
 
 - `nice -n 10 cargo test --release -p nocturne_procgen` — all unit and integration tests pass with 0 warnings and
-  0 `unsafe`: generic noise, terrain, scatter, meshkit primitives, texgen kit and 24 tileable material presets, plus
-  W6-5 acceptance tests covering deterministic 3D WFC socket matching/backtracking, multi-story enterable buildings
-  with stairs and shelter AABBs, terrain-conforming settlements on sloped hills (zero floating/overlapping
-  buildings) and a Rapier `Revolute`-hinged door swing.
+  0 `unsafe`: generic noise, terrain, scatter, meshkit primitives, texgen kit and 24 tileable material presets, W6-5
+  acceptance tests covering deterministic 3D WFC socket matching/backtracking, multi-story enterable buildings with
+  stairs and shelter AABBs, terrain-conforming settlements on sloped hills (zero floating/overlapping buildings) and
+  a Rapier `Revolute`-hinged door swing, plus W7-1C acceptance tests for the composable material graph, deterministic
+  500 m cyberpunk/fantasy city synthesis with zero overlaps/floating foundations, Rapier walkability across curb,
+  plaza, stairs and enterable doorways, and the 100 m gothic sanctuary arena.
 - `nice -n 10 cargo run --release -p nocturne_samples --example gen_level` — generic terrain + meshkit + scatter +
   PBR texture sample using only this crate (see `docs/ENGINE_GUIDE.md`).
 - `flock /data/nocturne/target/gpu.lock nice -n 10 cargo run --release -p nocturne_procgen --example settlement_showcase`

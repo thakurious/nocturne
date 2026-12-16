@@ -22,6 +22,7 @@ pub mod renderer;
 pub mod resources;
 pub mod settings;
 pub mod shader;
+pub mod skinning; // W7-1A: GPU dual-quaternion skinning + ribbon trails
 pub mod targets;
 pub mod timing;
 pub mod types;
@@ -38,6 +39,7 @@ pub use gpu::{create_device, create_device_with, create_instance, Gpu, GpuCapabi
 pub use renderer::{FrameStats, Renderer};
 pub use resources::{DynamicMeshPool, DynamicMeshPoolStats, ImportedMaterialDesc};
 pub use settings::{DebugView, Level, MaterialSettings, PostSettings, QualityPreset, RenderSettings, ShadowSettings, Tonemapper, Upscaler};
+pub use skinning::{DualQuatGpu, SkinnedInstance, SkinnedMeshData, SkinnedMeshId, TrailRibbon, TrailVertex}; // W7-1A
 pub use timing::{pass_names, PassStat};
 pub use types::*;
 pub use wgpu;

@@ -286,6 +286,8 @@ camera scroll, rain/blizzard precipitation with 0 wgpu errors) plus 5 CPU unit t
 | `WeatherState` | `pub struct WeatherState` | Current dynamic weather state; call `advance` to transition toward a target. |
 | `WeatherState::preset` | `pub fn preset(preset: WeatherPreset) -> Self` | Steady-state target values for a preset. |
 | `WeatherState::advance` | `pub fn advance(&mut self, target: &WeatherState, dt: f32, seed: u32)` | Smooth wetting/drying/puddle/snow/lightning transition. |
+| `WeatherState::from_params` | `pub fn from_params(rain_intensity: f32, snow_intensity: f32, wetness: f32, puddle_level: f32, snow_cover: f32) -> Self` | W6-8/W7-1A ergonomic builder: clamps the five 0..1 weather parameters with storm fields off; chain `with_storm(wind_boost, fog_boost, cloud_coverage_override)`. |
+| `WeatherState::with_storm` | `pub fn with_storm(self, wind_boost: Vec2, fog_boost: f32, cloud_coverage_override: Option<f32>) -> Self` | Builder for storm wind/fog/cloud override values. |
 | `GroundTrackStamp` | `pub struct GroundTrackStamp` | Queue a wheel rut / footprint via `Renderer::stamp_ground_track`. |
 | `Renderer::set_weather` | `pub fn set_weather(&mut self, weather: &WeatherState)` | Install the frame's weather state. |
 | `Renderer::weather` | `pub fn weather(&self) -> &WeatherState` | Read the installed weather state. |
@@ -574,3 +576,19 @@ identical constants (`g = 0.75 / -0.25`, back weight `0.35`, `powder(sigma_t * 0
 - **Proof captures/tools** (`tools/lab/src/cli.rs`, `tools/lab/src/terrainscene.rs`): `--season spring|summer|autumn|winter`
   parsed and wired through `EnvironmentController`, `blizzard_village_day` / `autumn_golden_hour` views added,
   and cobble lane strip lowered `0.032 m` so its edge sits flush in the hillside dirt/snow.
+
+## W7-1A: GLB skins + GPU dual-quaternion skinning, exact skinned velocity, skinned shadows & blade trails
+
+- **On-disk glTF data (`nocturne_asset::load_glb`, additive fields):** `ImportedModel::{skins, clips}`, `ImportedPart::{skin_index, skin_data}`, `SkinVertexData`, `ImportedSkin`, `ImportedJoint`, `ImportedSocket`, `ImportedClip`, `ImportedAnimChannel`, `ImportedChannelTarget`, `ImportedInterpolation`. `RenderFrame` and all existing public APIs are untouched; skinned rendering is installed through renderer-side snapshot setters.
+- **CPU data types (`crates/nocturne_render/src/skinning.rs`):**
+  - `DualQuatGpu` (32 B, `real` + `dual` xyzw; `from_mat4`, `from_trs` with exact rigid `qd = 0.5 * t_quat * qr`, `transform_point`, `transform_dir`).
+  - `SkinnedMeshData { mesh, joints, weights }`, `SkinnedMeshId(pub u32)`.
+  - `SkinnedInstance { mesh, material, transform, prev_transform, tint, flags, emissive, bones, prev_bones }` (flags use `InstanceFlags` bit values; `prev_bones` empty falls back to `bones`).
+  - `TrailVertex { pos, color, uv }`, `TrailRibbon { vertices, indices, additive }`.
+- **Renderer API (non-breaking, `RenderFrame` untouched):** `Renderer::upload_skinned_mesh`, `Renderer::set_skinned_instances`, `Renderer::clear_skinned_instances` (clears skinned instances and trail ribbons), `Renderer::set_trail_ribbons`, `Renderer::clear_trail_ribbons`, `Renderer::skinned_mesh_count`. Skinned meshes upload to their own vertex/index/skin-attribute buffers (slot 0 = 40-byte standard vertex; slot 1 = 16-byte `Uint16x4` joints @location(5) + `Unorm16x4` weights @location(6)). Each frame the bone palettes are packed into one current + one previous `DualQuatGpu` storage buffer with per-instance `SkinInstanceData` (144 B, group 3 private bindings 0-2; skinned shadow layers use group 3 bindings 0=shadow matrix, 1-3=skin data).
+- **WGSL DQS (`shaders/skinned_common.wgsl` + `SKINNED` variants of `prepass.wgsl`, `shadow_depth.wgsl`, `forward.wgsl`):** 4-influence hemisphere-aligned blend (`dot(q0.real, qi.real) < 0` flips sign), normalization by `1/length(real)` and dual orthogonalization (`dual -= real * dot(real, dual)`); position, normal and tangent are skinned identically in every pass (`@invariant` clip position keeps forward depth-EQUAL bit-exact). Prepass skins current (`clip_nj`) and previous (`prev_clip_nj`) with the two palettes for exact per-vertex motion vectors; `shadow_depth` skins with the current palette so animated limbs/swords/wings cast dynamic shadows; `forward` reuses the existing PBR/weather/shadow hooks.
+- **Skinned shadow refresh:** when any shadow-casting skinned instance exists, shadow cascades/world/lamp layers are refreshed every frame (static scenes keep the existing caching and draw calls; zero regression).
+- **Ribbon trails (`passes/trails.rs`, `shaders/trail.wgsl`):** pass `"trails"` (`pass_names::TRAILS`) records into `hdr[0]` after sky/clouds/shafts and before TAA/bloom, depth-tested `GreaterEqual` with `depth_write_enabled = false`, additive HDR premultiplied or alpha blend; skipped with zero cost when no ribbons exist or outside the `Lit` debug view.
+- **Perf measured (W7-1A test, 1280x800 High default, Intel LNL iGPU, AC power):** 2 x 30,000-tri/64-bone heroes + 10 x 4,000-tri/32-bone enemies add ~0.1-0.5 ms GPU across shadows+prepass+forward (test budget < 0.8 ms, target < 0.6 ms; 1920x1200 High optional run via `NOCTURNE_SKINNED_PERF_SIZE=1920x1200` measured ~0.40 ms), 0 wgpu validation errors.
+- **Tests (W7-1A):** `crates/nocturne_render/tests/skinning_dqs.rs` — `dqs_180_degree_twist_preserves_cylinder_volume`, `skinned_shadow_moves_with_animated_limb`, `skinned_velocity_buffer_matches_bone_motion`, `blade_trail_ribbon_renders_hdr_emissive_arc`, `skinned_perf_budget_2_heroes_plus_10_enemies`; unit `skinning::tests` cover dual-quaternion round-trip and hemisphere-blended half twist.
+

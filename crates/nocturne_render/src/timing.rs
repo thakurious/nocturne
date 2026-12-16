@@ -34,6 +34,7 @@ pub mod pass_names {
     pub const TRANSPARENT: &str = "transparent";
     pub const WEATHER: &str = "weather";
     pub const TRACKS: &str = "tracks";
+    pub const TRAILS: &str = "trails"; // W7-1A blade/claw ribbon trails
     pub const TAA: &str = "taa";
     pub const BLOOM: &str = "bloom_meter";
     pub const POST: &str = "post";

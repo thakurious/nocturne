@@ -51,6 +51,8 @@ pub const FILES: &[(&str, &str)] = &[
     ("impostor.wgsl", include_str!("shaders/impostor.wgsl")),
     ("weather.wgsl", include_str!("shaders/weather.wgsl")),
     ("tracks.wgsl", include_str!("shaders/tracks.wgsl")),
+    ("skinned_common.wgsl", include_str!("shaders/skinned_common.wgsl")),
+    ("trail.wgsl", include_str!("shaders/trail.wgsl")),
 ];
 
 /// An entry shader plus the defines it is compiled with. The unit test compiles every variant with naga (no GPU).
@@ -89,12 +91,21 @@ pub const VARIANTS: &[Variant] = &[
     Variant { entry: "lib/color_fog.wgsl", defines: NO_DEFINES },
     Variant { entry: "prepass.wgsl", defines: NO_DEFINES },
     Variant { entry: "prepass.wgsl", defines: &[("CUTOUT", "1")] }, // W4-W8
+    Variant { entry: "prepass.wgsl", defines: &[("SKINNED", "1")] }, // W7-1A
+    Variant { entry: "prepass.wgsl", defines: &[("SKINNED", "1"), ("CUTOUT", "1")] }, // W7-1A
     Variant { entry: "shadow_depth.wgsl", defines: NO_DEFINES },
     Variant { entry: "shadow_depth.wgsl", defines: &[("CUTOUT", "1")] }, // W4-W8
+    Variant { entry: "shadow_depth.wgsl", defines: &[("SKINNED", "1"), ("SKINNED_SHADOW", "1")] }, // W7-1A
+    Variant { entry: "shadow_depth.wgsl", defines: &[("SKINNED", "1"), ("SKINNED_SHADOW", "1"), ("CUTOUT", "1")] }, // W7-1A
     Variant { entry: "forward.wgsl", defines: NO_DEFINES },
     Variant { entry: "forward.wgsl", defines: &[("FOLIAGE_CUTOUT", "1")] }, // W4-W8
     Variant { entry: "forward.wgsl", defines: &[("FOLIAGE_TWO_SIDED", "1")] }, // W4-W8
     Variant { entry: "forward.wgsl", defines: &[("FOLIAGE_CUTOUT", "1"), ("FOLIAGE_TWO_SIDED", "1")] }, // W4-W8
+    Variant { entry: "forward.wgsl", defines: &[("SKINNED", "1")] }, // W7-1A
+    Variant { entry: "forward.wgsl", defines: &[("SKINNED", "1"), ("FOLIAGE_CUTOUT", "1")] }, // W7-1A
+    Variant { entry: "forward.wgsl", defines: &[("SKINNED", "1"), ("FOLIAGE_TWO_SIDED", "1")] }, // W7-1A
+    Variant { entry: "forward.wgsl", defines: &[("SKINNED", "1"), ("FOLIAGE_CUTOUT", "1"), ("FOLIAGE_TWO_SIDED", "1")] }, // W7-1A
+    Variant { entry: "trail.wgsl", defines: NO_DEFINES }, // W7-1A
     Variant { entry: "sky.wgsl", defines: NO_DEFINES },
     Variant { entry: "post.wgsl", defines: NO_DEFINES },
     Variant { entry: "post.wgsl", defines: POST_SRGB_ENCODE },

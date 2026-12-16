@@ -13,7 +13,11 @@ mod lod; // W4-W6
 mod ops;
 
 pub use error::AssetError;
-pub use glb::{clean_model, load_glb, load_glb_file, ImportedMaterial, ImportedModel, ImportedPart};
+pub use glb::{
+    clean_model, load_glb, load_glb_file, ImportedAnimChannel, ImportedChannelTarget, ImportedClip,
+    ImportedInterpolation, ImportedJoint, ImportedMaterial, ImportedModel, ImportedPart, ImportedSkin,
+    ImportedSocket, SkinVertexData,
+};
 pub use image::{decode_png, load_png_file, pack_orm, resize_texture};
 pub use ops::{
     attach_png_set, attach_texture_set, dominant_facing, longest_extent, merge_parts_by_material, model_bounds,

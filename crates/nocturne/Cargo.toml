@@ -22,4 +22,6 @@ nocturne_app = { workspace = true }
 nocturne_cloth = { workspace = true }
 nocturne_fracture = { workspace = true }
 nocturne_vehicle = { workspace = true }
+nocturne_rig = { workspace = true }
+nocturne_anim = { workspace = true }
 glam = { workspace = true }

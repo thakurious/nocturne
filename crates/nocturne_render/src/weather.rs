@@ -136,6 +136,22 @@ impl WeatherState {
         }
     }
 
+    /// Ergonomic builder for gameplay code (W6-8/W7-1A): clamp the five continuous intensities/wetness/
+    /// puddles/snow-cover parameters to `0..1`; storm wind, fog boost, cloud override and lightning default
+    /// off. Chain [`WeatherState::with_storm`] to set the storm fields.
+    pub fn from_params(rain_intensity: f32, snow_intensity: f32, wetness: f32, puddle_level: f32, snow_cover: f32) -> Self {
+        let c = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        Self { rain_intensity: c(rain_intensity), snow_intensity: c(snow_intensity), wetness: c(wetness), puddle_level: c(puddle_level), snow_cover: c(snow_cover), ..Self::preset(WeatherPreset::Clear) }
+    }
+
+    /// Set the storm-side parameters (wind boost, fog boost, cloud coverage override) in one call.
+    pub fn with_storm(mut self, wind_boost: Vec2, fog_boost: f32, cloud_coverage_override: Option<f32>) -> Self {
+        self.wind_boost = if wind_boost.is_finite() { wind_boost } else { Vec2::ZERO };
+        self.fog_boost = if fog_boost.is_finite() { fog_boost.max(0.0) } else { 0.0 };
+        self.cloud_coverage_override = cloud_coverage_override.filter(|c| c.is_finite()).map(|c| c.clamp(0.0, 1.0));
+        self
+    }
+
     /// True when the GPU precipitation pass has anything to draw.
     pub fn has_precipitation(&self) -> bool {
         self.rain_intensity > 0.001 || self.snow_intensity > 0.001

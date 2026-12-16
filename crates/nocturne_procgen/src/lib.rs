@@ -11,6 +11,7 @@
 
 pub mod arch;
 pub mod building;
+pub mod grammar;
 pub mod interior;
 pub mod meshkit;
 pub mod noise;

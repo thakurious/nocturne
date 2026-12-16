@@ -1,0 +1,10 @@
+[package]
+name = "nocturne_hero_roundtrip"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+nocturne_asset = { path = "../../../crates/nocturne_asset" }
+nocturne_core = { path = "../../../crates/nocturne_core" }

@@ -22,6 +22,8 @@ pub use nocturne_app as app;
 pub use nocturne_cloth as cloth;
 pub use nocturne_fracture as fracture;
 pub use nocturne_vehicle as vehicle;
+pub use nocturne_rig as rig;
+pub use nocturne_anim as anim;
 
 pub use glam;
 

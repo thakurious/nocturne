@@ -1157,6 +1157,7 @@ version = "0.1.0"
 dependencies = [
  "glam 0.34.3",
  "nocturne_ai",
+ "nocturne_anim",
  "nocturne_app",
  "nocturne_asset",
  "nocturne_audio",
@@ -1169,6 +1170,7 @@ dependencies = [
  "nocturne_platform",
  "nocturne_procgen",
  "nocturne_render",
+ "nocturne_rig",
  "nocturne_terrain",
  "nocturne_ui",
  "nocturne_vehicle",
@@ -1181,6 +1183,23 @@ version = "0.1.0"
 dependencies = [
  "glam 0.34.3",
  "nocturne_core",
+ "png",
+]
+
+[[package]]
+name = "nocturne_anim"
+version = "0.1.0"
+dependencies = [
+ "glam 0.34.3",
+ "nocturne_asset",
+ "nocturne_audio",
+ "nocturne_cloth",
+ "nocturne_core",
+ "nocturne_gameplay",
+ "nocturne_physics",
+ "nocturne_procgen",
+ "nocturne_render",
+ "nocturne_rig",
  "png",
 ]
 
@@ -1339,6 +1358,7 @@ name = "nocturne_procgen"
 version = "0.1.0"
 dependencies = [
  "glam 0.34.3",
+ "nocturne_asset",
  "nocturne_core",
  "nocturne_physics",
  "nocturne_render",
@@ -1356,6 +1376,16 @@ dependencies = [
  "png",
  "pollster",
  "wgpu",
+]
+
+[[package]]
+name = "nocturne_rig"
+version = "0.1.0"
+dependencies = [
+ "glam 0.34.3",
+ "nocturne_asset",
+ "nocturne_core",
+ "nocturne_procgen",
 ]
 
 [[package]]
