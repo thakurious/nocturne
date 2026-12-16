@@ -340,7 +340,9 @@ impl RenderSettings {
                 ..base
             },
             QualityPreset::Medium => Self {
-                render_scale: 1.0,
+                render_scale: 0.80,
+                upscaler: Upscaler::Temporal,
+                sharpen: 0.38,
                 lod_bias: 0.85,
                 min_instance_px: 2.0,
                 material: MaterialSettings { macro_variation: 0.9, dust: 0.5, skirt: 0.7, ..MaterialSettings::default() },
@@ -356,17 +358,27 @@ impl RenderSettings {
                 clouds_quality: Level::Low,
                 max_lights: 40,
                 grass_density: 0.7,
+                drs_min_scale: 0.60,
+                ..base
+            },
+            // W5-10: High targets 60+ FPS @ 1920x1200 on integrated GPUs by shading at 0.80 resolution
+            // (1536x960 -> 64% of the pixels) and reconstructing to the display through TAAU-lite.
+            QualityPreset::High => Self {
+                render_scale: 0.80,
+                upscaler: Upscaler::Temporal,
+                sharpen: 0.36,
                 drs_min_scale: 0.65,
                 ..base
             },
-            QualityPreset::High => base,
+            // Ultra stays native (render_scale 1.0): no temporal reconstruction is needed at full resolution.
             QualityPreset::Ultra => Self {
+                render_scale: 1.0,
                 shadows: ShadowSettings { size: 2048, cascades: 4, distance: 130.0 },
                 gtao_quality: Level::High,
                 clouds_quality: Level::High,
                 fog_quality: Level::High,
                 ssr: true,
-                sharpen: 0.2,
+                sharpen: 0.20,
                 lod_bias: 1.4,
                 min_instance_px: 1.0,
                 contact_shadows: Level::High,
@@ -391,6 +403,19 @@ mod tests {
         assert!(l.lod_bias < u.lod_bias && l.parallax_quality < u.parallax_quality && l.anisotropy < u.anisotropy);
         assert!(l.shadows.size < u.shadows.size);
         assert!(l.gtao_quality < u.gtao_quality);
+    }
+    #[test]
+    fn high_preset_upscales_temporally_and_ultra_is_native() {
+        let high = RenderSettings::preset(QualityPreset::High);
+        let ultra = RenderSettings::preset(QualityPreset::Ultra);
+        assert_eq!(high.render_scale, 0.80);
+        assert_eq!(high.upscaler, Upscaler::Temporal);
+        assert_eq!(ultra.render_scale, 1.0);
+        // Medium follows the same temporal-upscale path; Low stays native (heavy passes are off).
+        let medium = RenderSettings::preset(QualityPreset::Medium);
+        assert_eq!(medium.render_scale, 0.80);
+        assert_eq!(medium.upscaler, Upscaler::Temporal);
+        assert_eq!(RenderSettings::preset(QualityPreset::Low).render_scale, 1.0);
     }
     #[test]
     fn debug_view_roundtrip() {

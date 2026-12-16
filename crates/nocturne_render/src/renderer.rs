@@ -81,6 +81,9 @@ pub struct Renderer {
     impostor: ImpostorPass, // [7a2] wave 5: hemisphere octahedral impostors after grass, before water/sky
     water: WaterPass,      // [7b] wave 4: after the opaque scene, before sky + fog
     gi: crate::gi::GiVolume, // probe bounce light (updated on the CPU each frame, read by ambient.wgsl)
+    /// Optional render-space point that GI probes centre on instead of `frame.camera.pos` (top-down/isometric
+    /// games centre them on their ground play focus while the camera eye sits far above the ground).
+    lighting_focus: Option<glam::Vec3>,
     clouds: CloudsPass,    // [8]
     taa: TaaPass,          // [9] moved up: resolve now runs BEFORE transparents (docs/WAVE3.md section 7)
     decals: DecalsPass,    // [10a]
@@ -174,6 +177,7 @@ impl Renderer {
             impostor,
             water,
             gi,
+            lighting_focus: None,
             clouds,
             decals,
             particles,
@@ -402,6 +406,22 @@ impl Renderer {
         self.gi.pending()
     }
 
+    /// Point (render space) that probe GI grids follow instead of the camera eye. `None` (default) uses
+    /// `frame.camera.pos`, keeping existing behaviour for first-person and close third-person games.
+    pub fn set_lighting_focus(&mut self, focus: Option<glam::Vec3>) {
+        self.lighting_focus = focus.filter(|f| f.is_finite());
+    }
+
+    /// The current GI lighting focus override, if any.
+    pub fn lighting_focus(&self) -> Option<glam::Vec3> {
+        self.lighting_focus
+    }
+
+    /// Translate the GI probe grids when the game shifts its floating render origin (delta = old - new origin).
+    pub fn shift_gi_origin(&mut self, delta: glam::Vec3) {
+        self.gi.shift_origin(delta);
+    }
+
     pub fn set_ui_font_atlas(&mut self, w: u32, h: u32, coverage: &[u8]) {
         self.ui.set_font_atlas(&self.device, &self.queue, w, h, coverage);
     }
@@ -476,7 +496,8 @@ impl Renderer {
         let jitter: Vec2 = if settings.taa { self.taa.jitter(self.frame_index, render_size, &settings) } else { Vec2::ZERO };
         // Exposure (lighting): target EV from the environment, optionally steered by the post pass's measurement.
         let exposure = self.exposure.update(frame.env.ev100, frame.env.exposure_bias, self.post.measured_log2_luminance(), settings.auto_exposure, frame.dt);
-        self.gi.update(&self.queue, frame.camera.pos, &frame.env, settings.gi_quality != crate::settings::Level::Off && settings.debug_view == DebugView::Lit, frame.dt);
+        let gi_focus = self.lighting_focus.unwrap_or(frame.camera.pos);
+        self.gi.update(&self.queue, gi_focus, &frame.env, settings.gi_quality != crate::settings::Level::Off && settings.debug_view == DebugView::Lit, frame.dt);
         let (globals, new_history) = GlobalsGpu::build(&GlobalsInput {
             camera: &frame.camera,
             env: &frame.env,

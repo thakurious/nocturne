@@ -258,6 +258,7 @@ fn criterion_7_jacobian_stays_bounded() {
 
 fn test_renderer(gpu: &Gpu, w: u32, h: u32) -> Renderer {
     let mut settings = RenderSettings::preset(QualityPreset::High);
+    settings.render_scale = 1.0;
     settings.auto_exposure = false;
     settings.taa = false;
     settings.bloom = false;
@@ -1101,6 +1102,7 @@ fn beach_mesh() -> MeshData {
 fn foam_debug_renderer(gpu: &Gpu, w: u32, h: u32) -> Renderer {
     std::env::set_var("NOCTURNE_WATER_DEBUG_FOAM", "3");
     let mut settings = RenderSettings::preset(QualityPreset::High);
+    settings.render_scale = 1.0;
     settings.auto_exposure = false;
     settings.taa = false;
     settings.bloom = false;

@@ -12,7 +12,11 @@
 // their soft normals toward +Y, and write exact TAA motion vectors into the velocity target.
 #include "common.wgsl"
 #include "lighting_bindings.wgsl"
+#include "surface.wgsl"
+#include "pbr.wgsl"
 #include "shadow_sampling.wgsl"
+#include "ambient.wgsl"
+#include "local_lights.wgsl"
 
 struct GrassUniforms {
     center_radius: vec4f, // xy = ring toroidal centre XZ, z = ring radius_m, w = toroidal side S = 2 * radius_m
@@ -434,16 +438,10 @@ fn grass_sun_shadow(world_pos: vec3f, world_normal: vec3f, view_depth: f32, clou
     return vis * clouds;
 }
 
-fn grass_ambient_irradiance(n: vec3f) -> vec3f {
-    let n2 = n * n;
-    let ix = select(0u, 1u, n.x < 0.0);
-    let iy = select(2u, 3u, n.y < 0.0);
-    let iz = select(4u, 5u, n.z < 0.0);
-    return n2.x * G.ambient_cube[ix].xyz + n2.y * G.ambient_cube[iy].xyz + n2.z * G.ambient_cube[iz].xyz;
-}
-
 @fragment
 fn fs_main(in: FsIn) -> FsOut {
+    LIGHT_FRAG = in.pos;
+    LIGHT_WORLD = vec4f(in.world, 1.0);
     let view_vec = G.camera_pos.xyz - in.world;
     let dist = length(view_vec);
     let v = view_vec / max(dist, 1e-4);
@@ -493,10 +491,17 @@ fn fs_main(in: FsIn) -> FsOut {
     let back = albedo * G.sun_illum.xyz * backlight * mix(vec3f(1.0), vec3f(1.0, 0.88, 0.62), 0.5);
 
     let n_amb = normalize(mix(n, vec3f(0.0, 1.0, 0.0), 0.35));
-    let irradiance = grass_ambient_irradiance(n_amb);
+    let irradiance = ambient_irradiance(n_amb);
     let ambient = albedo * (irradiance / PI) * ao;
 
-    let color = max(direct + sheen + back + ambient, vec3f(0.0)) * G.exposure.x;
+    // Street/hearth lamps pool warm light on grass blades (skipped entirely in light-free scenes).
+    var local = vec3f(0.0);
+    if (light_buf.count > 0u) {
+        let gs = make_surface(albedo, 0.72, 0.0, ao, n, max(dot(n, v), 1e-3));
+        local = eval_local_lights(in.world, n, v, gs) * (0.55 + 0.45 * t);
+    }
+
+    let color = max(direct + sheen + back + ambient + local, vec3f(0.0)) * G.exposure.x;
     var o: FsOut;
     o.color = vec4f(color, 1.0);
     o.velocity = in.velocity;

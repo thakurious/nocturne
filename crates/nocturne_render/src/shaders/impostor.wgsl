@@ -13,6 +13,7 @@
 #include "pbr.wgsl"
 #include "shadow_sampling.wgsl"
 #include "ambient.wgsl"
+#include "local_lights.wgsl"
 
 struct ImpostorMetaGpu {
     center_radius: vec4f, // xyz object-space centre, w padded radius
@@ -170,6 +171,8 @@ fn impostor_sun_shadow(world_pos: vec3f, world_normal: vec3f, view_depth: f32, c
 
 @fragment
 fn fs_main(in: FsIn) -> FsOut {
+    LIGHT_FRAG = in.pos;
+    LIGHT_WORLD = vec4f(in.world, 1.0);
     let grid = max(IM.params.x, 2.0);
     let gi = i32(grid);
     let gm1 = f32(max(gi - 1, 1));
@@ -269,8 +272,14 @@ fn fs_main(in: FsIn) -> FsOut {
     let direct = albedo * (G.sun_illum.xyz / PI) * (max(dot(n, sun_l), 0.0) * sun_vis);
     let trans = albedo * G.sun_illum.xyz * max(sun_vis, 0.22) * max(dot(-n, sun_l), 0.0) * 0.30 / PI;
     let n_amb = normalize(mix(n, vec3f(0.0, 1.0, 0.0), 0.35));
-    let ambient = albedo * (ambient_cube_irradiance(n_amb) / PI) * ao_multibounce(ao, albedo);
-    let color = max(direct + trans + ambient, vec3f(0.0)) * G.exposure.x;
+    let ambient = albedo * (ambient_irradiance(n_amb) / PI) * ao_multibounce(ao, albedo);
+    let v = normalize(G.camera_pos.xyz - in.world);
+    var local = vec3f(0.0);
+    if (light_buf.count > 0u) {
+        let is = make_surface(albedo, 0.8, 0.0, ao, n, max(dot(n, v), 1e-3));
+        local = eval_local_lights(in.world, n, v, is);
+    }
+    let color = max(direct + trans + ambient + local, vec3f(0.0)) * G.exposure.x;
 
     let cur_w = select(1e-5, in.clip_nj.w, abs(in.clip_nj.w) > 1e-5);
     let prv_w = select(1e-5, in.prev_clip_nj.w, abs(in.prev_clip_nj.w) > 1e-5);

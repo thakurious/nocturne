@@ -49,9 +49,19 @@ struct CloudUniformGpu {
     params: Vec4,    // x steps, y light_steps, z out_w, w out_h
 }
 
+/// Cache entry for the fullscreen composite bind group (group 3). Rebuilt only when the depth target
+/// changes (renderer target rebuild) or the cloud buffer is reallocated (resize / quality change).
+struct CompositeCache {
+    depth_key: usize,
+    cloud_gen: u64,
+    bg: wgpu::BindGroup,
+}
+
 pub struct CloudsPass {
     render_size: (u32, u32),
+    quality: crate::settings::Level,
     out_size: (u32, u32),
+    cloud_gen: u64,
     cloud_tex: wgpu::Texture,
     cloud_view: wgpu::TextureView,
     repeat_samp: wgpu::Sampler,
@@ -59,6 +69,9 @@ pub struct CloudsPass {
     _shape_tex: wgpu::Texture,
     _detail_tex: wgpu::Texture,
     _weather_tex: wgpu::Texture,
+    shape_view: wgpu::TextureView,
+    detail_view: wgpu::TextureView,
+    weather_view: wgpu::TextureView,
     compute_layout: wgpu::BindGroupLayout,
     compute_bg: wgpu::BindGroup,
     compute_pipeline: wgpu::ComputePipeline,
@@ -66,6 +79,7 @@ pub struct CloudsPass {
 
     composite_private_layout: wgpu::BindGroupLayout,
     composite_pipeline: wgpu::RenderPipeline,
+    composite_bg: Option<CompositeCache>,
 }
 
 impl CloudsPass {
@@ -196,7 +210,9 @@ impl CloudsPass {
 
         Self {
             render_size: (0, 0),
+            quality: crate::settings::Level::Medium,
             out_size,
+            cloud_gen: 0,
             cloud_tex,
             cloud_view,
             repeat_samp,
@@ -204,12 +220,16 @@ impl CloudsPass {
             _shape_tex: shape_tex,
             _detail_tex: detail_tex,
             _weather_tex: weather_tex,
+            shape_view,
+            detail_view,
+            weather_view,
             compute_layout,
             compute_bg,
             compute_pipeline,
             uniform_buf,
             composite_private_layout,
             composite_pipeline,
+            composite_bg: None,
         }
     }
 
@@ -235,31 +255,52 @@ impl CloudsPass {
         })
     }
 
-    /// Called when render resolution changes (`renderer.rs::rebuild_targets`, additive glue line).
-    pub fn resize(&mut self, device: &wgpu::Device, render_size: (u32, u32)) {
-        if render_size == self.render_size {
-            return;
-        }
+    /// Cloud-buffer resolution for a render size and quality tier: Medium raymarches at 1/3 (crisp
+    /// silhouettes with ~2.25x fewer pixels than half-res), High/Ultra at 1/2 render resolution.
+    fn target_out_for(render_size: (u32, u32), quality: crate::settings::Level) -> (u32, u32) {
+        let div = if quality == crate::settings::Level::High { 2 } else { 3 };
+        ((render_size.0 / div).max(1), (render_size.1 / div).max(1))
+    }
+
+    /// Recompute the cloud-buffer size for `(render_size, quality)` and reallocate only when the dimensions
+    /// actually change. Keeps all static noise views alive so no per-resize views are created.
+    fn ensure_target(&mut self, device: &wgpu::Device, render_size: (u32, u32), quality: crate::settings::Level) {
         self.render_size = render_size;
-        let out = ((render_size.0 / 2).max(1), (render_size.1 / 2).max(1));
+        self.quality = quality;
+        if quality == crate::settings::Level::Off || quality == crate::settings::Level::Low {
+            return; // cirrus-only: no volumetric buffer needed at this tier
+        }
+        let out = Self::target_out_for(render_size, quality);
         if out != self.out_size {
             self.out_size = out;
             let (tex, view) = Self::make_cloud_target(device, out);
             self.cloud_tex = tex;
             self.cloud_view = view;
-            self.compute_bg = Self::make_compute_bg(device, &self.compute_layout, &self.cloud_view, &self._shape_tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D3), ..Default::default() }), &self._detail_tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D3), ..Default::default() }), &self._weather_tex.create_view(&Default::default()), &self.repeat_samp, &self.uniform_buf);
+            self.cloud_gen = self.cloud_gen.wrapping_add(1);
+            self.compute_bg = Self::make_compute_bg(device, &self.compute_layout, &self.cloud_view, &self.shape_view, &self.detail_view, &self.weather_view, &self.repeat_samp, &self.uniform_buf);
+            self.composite_bg = None;
         }
+    }
+
+    /// Called when render resolution changes (`renderer.rs::rebuild_targets`, additive glue line).
+    pub fn resize(&mut self, device: &wgpu::Device, render_size: (u32, u32)) {
+        if render_size == self.render_size {
+            return;
+        }
+        self.ensure_target(device, render_size, self.quality);
     }
 
     /// Step 8 (after `sky`, before transparents).
     pub fn record(&mut self, ctx: &mut PassCtx, enc: &mut wgpu::CommandEncoder) {
         let quality = ctx.settings.clouds_quality;
         if quality == crate::settings::Level::Off || quality == crate::settings::Level::Low {
+            self.quality = quality;
             return; // cirrus-only at this tier (drawn in sky.wgsl); no volumetric raymarch
         }
+        self.ensure_target(ctx.device, ctx.targets.render_size, quality);
         let (steps, light_steps) = match quality {
             crate::settings::Level::High => (28.0, 3.0),
-            _ => (16.0, 3.0), // Medium
+            _ => (14.0, 2.0), // Medium: quarter-ish resolution + 14 primary / 2 light steps
         };
 
         let env = &ctx.frame.env;
@@ -294,15 +335,21 @@ impl CloudsPass {
         }
 
         let t = ctx.targets;
-        let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("clouds composite private"),
-            layout: &self.composite_private_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&t.depth.view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.cloud_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.clamp_samp) },
-            ],
-        });
+        let depth_key = &t.depth.view as *const wgpu::TextureView as usize;
+        let stale = self.composite_bg.as_ref().map_or(true, |c| c.depth_key != depth_key || c.cloud_gen != self.cloud_gen);
+        if stale {
+            let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("clouds composite private"),
+                layout: &self.composite_private_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&t.depth.view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.cloud_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.clamp_samp) },
+                ],
+            });
+            self.composite_bg = Some(CompositeCache { depth_key, cloud_gen: self.cloud_gen, bg });
+        }
+        let bg = &self.composite_bg.as_ref().unwrap().bg;
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("clouds composite"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &t.scene_color().view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
@@ -312,7 +359,7 @@ impl CloudsPass {
             multiview_mask: None,
         });
         pass.set_bind_group(0, ctx.frame_bg, &[]);
-        pass.set_bind_group(3, &bg, &[]);
+        pass.set_bind_group(3, bg, &[]);
         pass.set_pipeline(&self.composite_pipeline);
         pass.draw(0..3, 0..1);
         ctx.counters.draw_calls += 1;

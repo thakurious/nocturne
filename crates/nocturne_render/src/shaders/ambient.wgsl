@@ -9,26 +9,104 @@
 
 // Probe light for one grid: rgb = irradiance (klx) on a surface at `p` facing `n`, a = how far inside the grid
 // the point is (0 at the edge and outside, 1 two probes in).
+//
+// DDGI thin-wall leak guard: evaluate the 2x2x2 cell of enclosing probes and read both irradiance (rgb) and the
+// packed per-face clearance (a, metres; 0 = invalid probe inside solid). Each corner is weighted by trilinear
+// weight, smooth backface orientation and a visibility term that crushes probes whose clearance toward `p` is
+// much smaller than the distance to `p` -- so a sunlit exterior probe cannot shine through a 35 cm cottage wall
+// onto the room behind it.
 fn gi_grid(p: vec3f, n: vec3f, c: u32) -> vec4f {
     let o = G.gi_origin[c];
     if (o.w <= 0.0) { return vec4f(0.0); }
     let dims = vec3f(64.0, 8.0, 64.0);
-    // Look a little way off the surface: probes are never inside walls, the surface itself often is between two.
-    let g = (p + n * (0.3 * o.w) - o.xyz) / o.w;
+    // Bias gently off the surface along the normal, then clamp to the grid and fade near its boundary.
+    let pb = p + n * (0.25 * o.w);
+    let g = (pb - o.xyz) / o.w;
     let edge = min(min(g.x, dims.x - 1.0 - g.x), min(min(g.y, dims.y - 1.0 - g.y), min(g.z, dims.z - 1.0 - g.z)));
     let w = clamp(edge * 0.5, 0.0, 1.0);
     if (w <= 0.0) { return vec4f(0.0); }
-    let t = clamp(g, vec3f(0.0), dims - 1.0) + 0.5;
+    let gc = clamp(g, vec3f(0.0), dims - 1.0);
+    let base = vec3i(floor(gc));
+    let hi = vec3i(dims) - vec3i(1);
+    let f = gc - vec3f(base);
     let n2 = n * n;
-    let fx = select(0.0, 1.0, n.x < 0.0);
-    let fy = select(2.0, 3.0, n.y < 0.0);
-    let fz = select(4.0, 5.0, n.z < 0.0);
-    let v = (f32(c) * 8.0 + t.y) / 16.0;
-    let wz = t.z / 64.0;
-    let e = n2.x * textureSampleLevel(gi_probes, lin_samp, vec3f((fx * 64.0 + t.x) / 384.0, v, wz), 0.0).rgb
-          + n2.y * textureSampleLevel(gi_probes, lin_samp, vec3f((fy * 64.0 + t.x) / 384.0, v, wz), 0.0).rgb
-          + n2.z * textureSampleLevel(gi_probes, lin_samp, vec3f((fz * 64.0 + t.x) / 384.0, v, wz), 0.0).rgb;
-    return vec4f(e, w);
+    let fx = select(0, 1, n.x < 0.0);
+    let fy = select(2, 3, n.y < 0.0);
+    let fz = select(4, 5, n.z < 0.0);
+    let ybase = i32(c) * 8;
+    var rgb = vec3f(0.0);
+    var w_sum = 0.0;
+    for (var k = 0u; k < 8u; k = k + 1u) {
+        let dx = i32(k & 1u);
+        let dy = i32((k >> 1u) & 1u);
+        let dz = i32((k >> 2u) & 1u);
+        let ix = clamp(base.x + dx, 0, hi.x);
+        let iy = clamp(base.y + dy, 0, hi.y);
+        let iz = clamp(base.z + dz, 0, hi.z);
+        let tx = select(1.0 - f.x, f.x, dx == 1);
+        let ty = select(1.0 - f.y, f.y, dy == 1);
+        let tz = select(1.0 - f.z, f.z, dz == 1);
+        let tri_w = tx * ty * tz;
+        if (tri_w <= 0.0) { continue; }
+
+        let probe_world = o.xyz + vec3f(f32(ix), f32(iy), f32(iz)) * o.w;
+        let to_probe = probe_world - p;
+        let dist = length(to_probe);
+        let dnorm = to_probe / max(dist, 1e-4);
+        let back_w = pow(clamp((dot(dnorm, n) + 1.0) * 0.5, 0.0, 1.0), 1.6) + 0.05;
+
+        let t0 = textureLoad(gi_probes, vec3i(fx * 64 + ix, ybase + iy, iz), 0);
+        let t1 = textureLoad(gi_probes, vec3i(fy * 64 + ix, ybase + iy, iz), 0);
+        let t2 = textureLoad(gi_probes, vec3i(fz * 64 + ix, ybase + iy, iz), 0);
+        let e = n2.x * t0.rgb + n2.y * t1.rgb + n2.z * t2.rgb;
+
+        // Clearance along the probe's face that points toward p (probe -> p = -dnorm).
+        let toward = -dnorm;
+        let ax = abs(toward.x);
+        let ay = abs(toward.y);
+        let az = abs(toward.z);
+        var fdir: i32;
+        if (ax >= ay && ax >= az) {
+            fdir = select(0, 1, toward.x < 0.0);
+        } else if (ay >= az) {
+            fdir = select(2, 3, toward.y < 0.0);
+        } else {
+            fdir = select(4, 5, toward.z < 0.0);
+        }
+        var probe_clear: f32;
+        if (fdir == fx) {
+            probe_clear = t0.a;
+        } else if (fdir == fy) {
+            probe_clear = t1.a;
+        } else if (fdir == fz) {
+            probe_clear = t2.a;
+        } else {
+            probe_clear = textureLoad(gi_probes, vec3i(fdir * 64 + ix, ybase + iy, iz), 0).a;
+        }
+        let min_clearance = min(t0.a, min(t1.a, t2.a));
+        var vis_w: f32;
+        if (min_clearance <= 0.001) {
+            vis_w = 0.0;
+        } else {
+            let crush = smoothstep(probe_clear * 0.85, probe_clear * 1.45 + 0.35, dist);
+            vis_w = back_w * (1.0 - 0.92 * crush);
+        }
+        let corner_w = tri_w * vis_w;
+        rgb += e * corner_w;
+        w_sum += corner_w;
+    }
+    if (w_sum < 1e-4) {
+        // Degenerate edge cell (all corners invalid or edge-on): fall back to one bilinear lookup so the
+        // transition never pops to black.
+        let t = gc + 0.5;
+        let v = (f32(c) * 8.0 + t.y) / 16.0;
+        let wz = t.z / 64.0;
+        let e_b = n2.x * textureSampleLevel(gi_probes, lin_samp, vec3f((f32(fx) * 64.0 + t.x) / 384.0, v, wz), 0.0).rgb
+                + n2.y * textureSampleLevel(gi_probes, lin_samp, vec3f((f32(fy) * 64.0 + t.x) / 384.0, v, wz), 0.0).rgb
+                + n2.z * textureSampleLevel(gi_probes, lin_samp, vec3f((f32(fz) * 64.0 + t.x) / 384.0, v, wz), 0.0).rgb;
+        return vec4f(e_b, w);
+    }
+    return vec4f(rgb / w_sum, w);
 }
 
 // Irradiance from the world-wide ambient cube: what a surface with a clear view of the whole sky receives.

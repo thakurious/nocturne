@@ -46,6 +46,17 @@ struct Res {
     ao: wgpu::TextureView,
 }
 
+/// Per-frame bind groups are reused while the bound target/resource views are unchanged (targets only
+/// change on resize / render-scale change). Keeps zero bind-group churn in the steady state.
+struct BoundGroups {
+    depth_key: usize,
+    normal_key: usize,
+    res_key: usize,
+    pre: wgpu::BindGroup,
+    main: wgpu::BindGroup,
+    up: wgpu::BindGroup,
+}
+
 /// Tunables. Defaults are the shipped look; the NOCTURNE_AO_* environment variables override them for tuning sessions.
 #[derive(Clone, Copy, Debug)]
 pub struct GtaoTuning {
@@ -84,11 +95,12 @@ pub struct GtaoPass {
     pipe_main: Vec<wgpu::ComputePipeline>,
     pipe_up: wgpu::ComputePipeline,
     params: wgpu::Buffer,
-    stub: wgpu::Texture,
+    _stub: wgpu::Texture,
     stub_view: wgpu::TextureView,
     res: Option<Res>,
     size: (u32, u32),
     tuning: GtaoTuning,
+    binds: Option<BoundGroups>,
 }
 
 const C: wgpu::ShaderStages = wgpu::ShaderStages::COMPUTE;
@@ -162,7 +174,7 @@ impl GtaoPass {
             pipe_main.push(make(&layout_main, &module, "gtao_main", "gtao main"));
         }
         let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("gtao params"), size: std::mem::size_of::<Params>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        Self { layout_pre, layout_main, layout_up, pipe_pre: pipe_pre.unwrap(), pipe_main, pipe_up: pipe_up.unwrap(), params, stub, stub_view, res: None, size: (0, 0), tuning: GtaoTuning::load() }
+        Self { layout_pre, layout_main, layout_up, pipe_pre: pipe_pre.unwrap(), pipe_main, pipe_up: pipe_up.unwrap(), params, _stub: stub, stub_view, res: None, size: (0, 0), tuning: GtaoTuning::load(), binds: None }
     }
 
     /// The texture the forward shader samples: the real AO when it exists for the current size, else the 1x1 "no data" stub.
@@ -222,6 +234,7 @@ impl GtaoPass {
             ao: ao.create_view(&Default::default()),
             _ao: ao,
         });
+        self.binds = None; // views changed: rebuild bind groups on the next record
     }
 
     /// Step 4 of the frame order.
@@ -257,56 +270,64 @@ impl GtaoPass {
         ctx.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
 
         let tx = &ctx.targets;
-        let e = |binding, resource| wgpu::BindGroupEntry { binding, resource };
-        use wgpu::BindingResource as R;
-        let bg_pre = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gtao prefilter"),
-            layout: &self.layout_pre,
-            entries: &[
-                e(0, self.params.as_entire_binding()),
-                e(1, R::TextureView(&tx.depth.view)),
-                e(2, R::TextureView(&res.vz_mips[0])),
-                e(3, R::TextureView(&res.vz_mips[1])),
-                e(4, R::TextureView(&res.vz_mips[2])),
-                e(5, R::TextureView(&res.vz_mips[3])),
-            ],
-        });
-        let bg_main = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gtao main"),
-            layout: &self.layout_main,
-            entries: &[e(0, self.params.as_entire_binding()), e(1, R::TextureView(&res.vz_all)), e(2, R::TextureView(&tx.normal_rough.view)), e(3, R::TextureView(&res.raw))],
-        });
-        let bg_up = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gtao upsample"),
-            layout: &self.layout_up,
-            entries: &[
-                e(0, self.params.as_entire_binding()),
-                e(1, R::TextureView(&tx.depth.view)),
-                e(2, R::TextureView(&tx.normal_rough.view)),
-                e(3, R::TextureView(&res.vz_mips[0])),
-                e(4, R::TextureView(&res.raw)),
-                e(5, R::TextureView(&res.ao)),
-            ],
-        });
+        let depth_key = &tx.depth.view as *const wgpu::TextureView as usize;
+        let normal_key = &tx.normal_rough.view as *const wgpu::TextureView as usize;
+        let res_key = &res.vz_mips[0] as *const wgpu::TextureView as usize;
+        let stale = self.binds.as_ref().map_or(true, |b| b.depth_key != depth_key || b.normal_key != normal_key || b.res_key != res_key);
+        if stale {
+            let e = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+            use wgpu::BindingResource as R;
+            let bg_pre = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gtao prefilter"),
+                layout: &self.layout_pre,
+                entries: &[
+                    e(0, self.params.as_entire_binding()),
+                    e(1, R::TextureView(&tx.depth.view)),
+                    e(2, R::TextureView(&res.vz_mips[0])),
+                    e(3, R::TextureView(&res.vz_mips[1])),
+                    e(4, R::TextureView(&res.vz_mips[2])),
+                    e(5, R::TextureView(&res.vz_mips[3])),
+                ],
+            });
+            let bg_main = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gtao main"),
+                layout: &self.layout_main,
+                entries: &[e(0, self.params.as_entire_binding()), e(1, R::TextureView(&res.vz_all)), e(2, R::TextureView(&tx.normal_rough.view)), e(3, R::TextureView(&res.raw))],
+            });
+            let bg_up = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gtao upsample"),
+                layout: &self.layout_up,
+                entries: &[
+                    e(0, self.params.as_entire_binding()),
+                    e(1, R::TextureView(&tx.depth.view)),
+                    e(2, R::TextureView(&tx.normal_rough.view)),
+                    e(3, R::TextureView(&res.vz_mips[0])),
+                    e(4, R::TextureView(&res.raw)),
+                    e(5, R::TextureView(&res.ao)),
+                ],
+            });
+            self.binds = Some(BoundGroups { depth_key, normal_key, res_key, pre: bg_pre, main: bg_main, up: bg_up });
+        }
+        let binds = self.binds.as_ref().unwrap();
         let groups = |w: u32, h: u32| ((w + 7) / 8, (h + 7) / 8);
         let (hx, hy) = groups(res.half.0, res.half.1);
         let (fx, fy) = groups(rs.0, rs.1);
         {
             let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gtao prefilter"), timestamp_writes: None });
             p.set_pipeline(&self.pipe_pre);
-            p.set_bind_group(0, &bg_pre, &[]);
+            p.set_bind_group(0, &binds.pre, &[]);
             p.dispatch_workgroups(hx, hy, 1);
         }
         {
             let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gtao main"), timestamp_writes: None });
             p.set_pipeline(&self.pipe_main[(tier - 1).min(self.pipe_main.len() - 1)]);
-            p.set_bind_group(0, &bg_main, &[]);
+            p.set_bind_group(0, &binds.main, &[]);
             p.dispatch_workgroups(hx, hy, 1);
         }
         {
             let mut p = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("gtao upsample"), timestamp_writes: None });
             p.set_pipeline(&self.pipe_up);
-            p.set_bind_group(0, &bg_up, &[]);
+            p.set_bind_group(0, &binds.up, &[]);
             p.dispatch_workgroups(fx, fy, 1);
         }
     }

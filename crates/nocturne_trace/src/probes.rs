@@ -38,7 +38,11 @@ impl ProbeGrid {
     pub fn coords(&self, index: usize) -> UVec3 {
         let x = self.dims.x.max(1) as usize;
         let z = self.dims.z.max(1) as usize;
-        UVec3::new((index % x) as u32, (index / (x * z)) as u32, ((index / x) % z) as u32)
+        UVec3::new(
+            (index % x) as u32,
+            (index / (x * z)) as u32,
+            ((index / x) % z) as u32,
+        )
     }
     pub fn rest_position(&self, index: usize) -> Vec3 {
         self.origin + self.spacing * self.coords(index).as_vec3()
@@ -68,18 +72,27 @@ pub fn rotation(r: usize) -> Quat {
     let z = 2.0 * u - 1.0;
     let s = (1.0 - z * z).max(0.0).sqrt();
     let a = std::f32::consts::TAU * v;
-    Quat::from_axis_angle(Vec3::new(s * a.cos(), z, s * a.sin()), std::f32::consts::TAU * w)
+    Quat::from_axis_angle(
+        Vec3::new(s * a.cos(), z, s * a.sin()),
+        std::f32::consts::TAU * w,
+    )
 }
 
 /// Which rotation probe `index` uses.
 pub fn rotation_of(index: usize) -> usize {
-    (nocturne_core::rng::splitmix64(index as u64 ^ 0x9E37_79B9_7F4A_7C15) % ROTATIONS as u64) as usize
+    (nocturne_core::rng::splitmix64(index as u64 ^ 0x9E37_79B9_7F4A_7C15) % ROTATIONS as u64)
+        as usize
 }
 
 /// All `ROTATIONS * DIRS` directions, rotation-major: the table a renderer uploads.
 pub fn direction_table() -> Vec<Vec3> {
     let base = base_directions();
-    (0..ROTATIONS).flat_map(|r| { let q = rotation(r); base.map(move |d| (q * d).normalize()) }).collect()
+    (0..ROTATIONS)
+        .flat_map(|r| {
+            let q = rotation(r);
+            base.map(move |d| (q * d).normalize())
+        })
+        .collect()
 }
 
 /// Map a unit vector to the unit square (octahedral mapping) and back. Used for packed normals and for the
@@ -88,7 +101,10 @@ pub fn oct_encode(n: Vec3) -> Vec2 {
     let n = n / (n.x.abs() + n.y.abs() + n.z.abs()).max(1e-20);
     let mut p = Vec2::new(n.x, n.z);
     if n.y < 0.0 {
-        p = Vec2::new((1.0 - p.y.abs()) * p.x.signum_or_one(), (1.0 - p.x.abs()) * p.y.signum_or_one());
+        p = Vec2::new(
+            (1.0 - p.y.abs()) * p.x.signum_or_one(),
+            (1.0 - p.x.abs()) * p.y.signum_or_one(),
+        );
     }
     p * 0.5 + 0.5
 }
@@ -96,14 +112,23 @@ pub fn oct_decode(uv: Vec2) -> Vec3 {
     let p = uv * 2.0 - 1.0;
     let y = 1.0 - p.x.abs() - p.y.abs();
     let t = (-y).max(0.0);
-    Vec3::new(p.x - t * p.x.signum_or_one(), y, p.y - t * p.y.signum_or_one()).normalize_or_zero()
+    Vec3::new(
+        p.x - t * p.x.signum_or_one(),
+        y,
+        p.y - t * p.y.signum_or_one(),
+    )
+    .normalize_or_zero()
 }
 trait SignumOrOne {
     fn signum_or_one(self) -> f32;
 }
 impl SignumOrOne for f32 {
     fn signum_or_one(self) -> f32 {
-        if self < 0.0 { -1.0 } else { 1.0 }
+        if self < 0.0 {
+            -1.0
+        } else {
+            1.0
+        }
     }
 }
 
@@ -127,10 +152,19 @@ impl ProbeTexel {
         self.dist < 0.0
     }
     pub fn albedo(&self) -> Vec3 {
-        Vec3::new((self.albedo_flags & 255) as f32, ((self.albedo_flags >> 8) & 255) as f32, ((self.albedo_flags >> 16) & 255) as f32) / 255.0
+        Vec3::new(
+            (self.albedo_flags & 255) as f32,
+            ((self.albedo_flags >> 8) & 255) as f32,
+            ((self.albedo_flags >> 16) & 255) as f32,
+        ) / 255.0
     }
     pub fn normal(&self) -> Vec3 {
-        oct_decode(Vec2::new((self.normal_oct & 0xFFFF) as f32, (self.normal_oct >> 16) as f32) / 65535.0)
+        oct_decode(
+            Vec2::new(
+                (self.normal_oct & 0xFFFF) as f32,
+                (self.normal_oct >> 16) as f32,
+            ) / 65535.0,
+        )
     }
     fn pack(hit: &Hit, albedo: [f32; 3]) -> Self {
         let q = |x: f32| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
@@ -138,7 +172,10 @@ impl ProbeTexel {
         let s = |x: f32| (x.clamp(0.0, 1.0) * 65535.0 + 0.5) as u32;
         Self {
             dist: hit.t,
-            albedo_flags: q(albedo[0]) | q(albedo[1]) << 8 | q(albedo[2]) << 16 | if hit.back_face { Self::BACK_FACE } else { 0 },
+            albedo_flags: q(albedo[0])
+                | q(albedo[1]) << 8
+                | q(albedo[2]) << 16
+                | if hit.back_face { Self::BACK_FACE } else { 0 },
             normal_oct: s(o.x) | s(o.y) << 16,
             tag: hit.tag,
         }
@@ -170,7 +207,12 @@ pub struct TraceSettings {
 
 impl Default for TraceSettings {
     fn default() -> Self {
-        Self { max_distance: 200.0, back_face_limit: 0.25, min_clearance: 0.2, threads: 3 }
+        Self {
+            max_distance: 200.0,
+            back_face_limit: 0.25,
+            min_clearance: 0.2,
+            threads: 3,
+        }
     }
 }
 
@@ -186,27 +228,52 @@ pub struct ProbeData {
     pub depth_clamp: f32,
 }
 
-fn trace_one(scene: &Scene, pos: Vec3, dirs: &[Vec3], max: f32, albedo: &(dyn Fn(&Hit) -> [f32; 3] + Sync), out: &mut [ProbeTexel]) {
+fn trace_one(
+    scene: &Scene,
+    pos: Vec3,
+    dirs: &[Vec3],
+    max: f32,
+    albedo: &(dyn Fn(&Hit) -> [f32; 3] + Sync),
+    out: &mut [ProbeTexel],
+) {
     for (d, o) in dirs.iter().zip(out.iter_mut()) {
         *o = match scene.intersect(pos, *d, 1e-4, max) {
             Some(h) => ProbeTexel::pack(&h, albedo(&h)),
-            None => ProbeTexel { dist: -1.0, ..Default::default() },
+            None => ProbeTexel {
+                dist: -1.0,
+                ..Default::default()
+            },
         };
     }
 }
 
 /// Trace every probe of `grid` against `scene`. `albedo` returns the linear surface colour at a hit.
-pub fn trace_probes(scene: &Scene, grid: ProbeGrid, settings: &TraceSettings, albedo: &(dyn Fn(&Hit) -> [f32; 3] + Sync)) -> ProbeData {
+pub fn trace_probes(
+    scene: &Scene,
+    grid: ProbeGrid,
+    settings: &TraceSettings,
+    albedo: &(dyn Fn(&Hit) -> [f32; 3] + Sync),
+) -> ProbeData {
     let n = grid.count();
     let table = direction_table();
     let clearance = settings.min_clearance.clamp(0.0, 0.45) * grid.spacing.min_element();
     let depth_clamp = grid.spacing.length() * 1.5;
-    let mut probes = vec![ProbeInfo { position: Vec3::ZERO, valid: true, rotation: 0 }; n];
+    let mut probes = vec![
+        ProbeInfo {
+            position: Vec3::ZERO,
+            valid: true,
+            rotation: 0
+        };
+        n
+    ];
     let mut texels = vec![ProbeTexel::default(); n * DIRS];
     let mut moments = vec![[0f32; 2]; n * DEPTH_RES * DEPTH_RES];
     let threads = settings.threads.max(1).min(n.max(1));
     let chunk = n.div_ceil(threads).max(1);
-    let work = |first: usize, probes: &mut [ProbeInfo], texels: &mut [ProbeTexel], moments: &mut [[f32; 2]]| {
+    let work = |first: usize,
+                probes: &mut [ProbeInfo],
+                texels: &mut [ProbeTexel],
+                moments: &mut [[f32; 2]]| {
         for (k, info) in probes.iter_mut().enumerate() {
             let index = first + k;
             let rot = rotation_of(index);
@@ -216,7 +283,11 @@ pub fn trace_probes(scene: &Scene, grid: ProbeGrid, settings: &TraceSettings, al
             trace_one(scene, pos, dirs, settings.max_distance, albedo, out);
             // Too close to a surface: the probe would light that surface from almost inside it. Step back from
             // the nearest front face, once, and look again.
-            let nearest = out.iter().zip(dirs).filter(|(t, _)| !t.is_sky() && t.albedo_flags & ProbeTexel::BACK_FACE == 0).min_by(|a, b| a.0.dist.total_cmp(&b.0.dist));
+            let nearest = out
+                .iter()
+                .zip(dirs)
+                .filter(|(t, _)| !t.is_sky() && t.albedo_flags & ProbeTexel::BACK_FACE == 0)
+                .min_by(|a, b| a.0.dist.total_cmp(&b.0.dist));
             if let Some((t, d)) = nearest {
                 if t.dist < clearance {
                     let moved = pos - *d * (clearance - t.dist);
@@ -227,22 +298,40 @@ pub fn trace_probes(scene: &Scene, grid: ProbeGrid, settings: &TraceSettings, al
                     }
                 }
             }
-            let back = out.iter().filter(|t| t.albedo_flags & ProbeTexel::BACK_FACE != 0).count();
-            *info = ProbeInfo { position: pos, valid: (back as f32) <= settings.back_face_limit * DIRS as f32, rotation: rot as u8 };
+            let back = out
+                .iter()
+                .filter(|t| t.albedo_flags & ProbeTexel::BACK_FACE != 0)
+                .count();
+            *info = ProbeInfo {
+                position: pos,
+                valid: (back as f32) <= settings.back_face_limit * DIRS as f32,
+                rotation: rot as u8,
+            };
             // Filtered distance map: each cell averages the rays near its direction, weighted by a narrow lobe.
             let m = &mut moments[k * DEPTH_RES * DEPTH_RES..(k + 1) * DEPTH_RES * DEPTH_RES];
             for (cell, o) in m.iter_mut().enumerate() {
-                let uv = Vec2::new((cell % DEPTH_RES) as f32 + 0.5, (cell / DEPTH_RES) as f32 + 0.5) / DEPTH_RES as f32;
+                let uv = Vec2::new(
+                    (cell % DEPTH_RES) as f32 + 0.5,
+                    (cell / DEPTH_RES) as f32 + 0.5,
+                ) / DEPTH_RES as f32;
                 let c = oct_decode(uv);
                 let (mut sw, mut s1, mut s2) = (0f32, 0f32, 0f32);
                 for (t, d) in out.iter().zip(dirs) {
                     let w = c.dot(*d).max(0.0).powi(12);
-                    let dist = if t.is_sky() { depth_clamp } else { t.dist.min(depth_clamp) };
+                    let dist = if t.is_sky() {
+                        depth_clamp
+                    } else {
+                        t.dist.min(depth_clamp)
+                    };
                     sw += w;
                     s1 += w * dist;
                     s2 += w * dist * dist;
                 }
-                *o = if sw > 1e-6 { [s1 / sw, s2 / sw] } else { [depth_clamp, depth_clamp * depth_clamp] };
+                *o = if sw > 1e-6 {
+                    [s1 / sw, s2 / sw]
+                } else {
+                    [depth_clamp, depth_clamp * depth_clamp]
+                };
             }
         }
     };
@@ -261,7 +350,13 @@ pub fn trace_probes(scene: &Scene, grid: ProbeGrid, settings: &TraceSettings, al
             first += take;
         }
     });
-    ProbeData { grid, probes, texels, depth_moments: moments, depth_clamp }
+    ProbeData {
+        grid,
+        probes,
+        texels,
+        depth_moments: moments,
+        depth_clamp,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------- re-lighting
@@ -287,6 +382,63 @@ pub struct ProbeSun<'a> {
     pub sky: &'a (dyn Fn(Vec3) -> Vec3 + Sync),
 }
 
+/// Per-probe face clearances for DDGI thin-wall visibility: six distances in metres for the +X, -X, +Y, -Y,
+/// +Z, -Z axis directions. Invalid probes (inside solid geometry) return 0.0 everywhere so the renderer gives
+/// them zero weight. Valid probes report a cosine-weighted minimum/harmonic clearance of rays facing each axis,
+/// clamped to `[0.15, 64.0]` m with sky rays treated as 64 m. A probe pressed against a thin wall records a tight
+/// clearance toward that wall while an open-air probe records a large one.
+pub fn probe_face_clearances(data: &ProbeData) -> Vec<[f32; 6]> {
+    let axes = [
+        Vec3::X,
+        Vec3::NEG_X,
+        Vec3::Y,
+        Vec3::NEG_Y,
+        Vec3::Z,
+        Vec3::NEG_Z,
+    ];
+    let table = direction_table();
+    let n = data.probes.len();
+    let mut out = vec![[64.0f32; 6]; n];
+    for (pi, clearance) in out.iter_mut().enumerate() {
+        if !data.probes[pi].valid {
+            *clearance = [0.0; 6];
+            continue;
+        }
+        let rot = data.probes[pi].rotation as usize;
+        let dirs = &table[rot * DIRS..(rot + 1) * DIRS];
+        let texels = &data.texels[pi * DIRS..(pi + 1) * DIRS];
+        for (face, axis) in axes.iter().enumerate() {
+            let mut sw = 0.0f32;
+            let mut sh = 0.0f32;
+            let mut near_min = 64.0f32;
+            for (t, d) in texels.iter().zip(dirs) {
+                let c = d.dot(*axis);
+                if c <= 0.25 {
+                    continue;
+                }
+                // Project the hit distance onto the face axis: a wall perpendicular to this axis records its
+                // true clearance even when the ray approaches at an angle. Sky and far hits clamp to 64 m.
+                let dist = if t.is_sky() {
+                    64.0
+                } else {
+                    (t.dist.max(0.0) * c).clamp(0.15, 64.0)
+                };
+                let w = c * c;
+                sw += w;
+                sh += w / dist;
+                if c > 0.7 {
+                    near_min = near_min.min(dist);
+                }
+            }
+            let harmonic = if sw > 1e-6 && sh > 0.0 { sw / sh } else { 64.0 };
+            // Keep the near-axis minimum so a close perpendicular wall reads its actual clearance while the
+            // harmonic mean supplies a smooth fallback for grazing directions.
+            clearance[face] = harmonic.min(near_min).clamp(0.15, 64.0);
+        }
+    }
+    out
+}
+
 /// Light arriving at each probe, as six RGB irradiances (kilolux) for surfaces facing +X, -X, +Y, -Y, +Z, -Z
 /// (an "ambient cube"). The irradiance on a surface with unit normal `n` blends the three faces the normal
 /// points toward, weighted by the squared components of `n`. Unlike low-order spherical harmonics this can never
@@ -301,7 +453,9 @@ pub struct ProbeIrradiance {
 /// Blend of an ambient cube for normal `n`.
 pub fn cube_irradiance(e: &[Vec3; 6], n: Vec3) -> Vec3 {
     let n2 = n * n;
-    n2.x * e[if n.x >= 0.0 { 0 } else { 1 }] + n2.y * e[if n.y >= 0.0 { 2 } else { 3 }] + n2.z * e[if n.z >= 0.0 { 4 } else { 5 }]
+    n2.x * e[if n.x >= 0.0 { 0 } else { 1 }]
+        + n2.y * e[if n.y >= 0.0 { 2 } else { 3 }]
+        + n2.z * e[if n.z >= 0.0 { 4 } else { 5 }]
 }
 
 impl ProbeIrradiance {
@@ -316,9 +470,21 @@ impl ProbeIrradiance {
         let t = f - i0.as_vec3();
         let mut out = Vec3::ZERO;
         for c in 0..8u32 {
-            let (ix, wx) = if c & 1 == 0 { (i0.x, 1.0 - t.x) } else { (i1.x, t.x) };
-            let (iy, wy) = if c & 2 == 0 { (i0.y, 1.0 - t.y) } else { (i1.y, t.y) };
-            let (iz, wz) = if c & 4 == 0 { (i0.z, 1.0 - t.z) } else { (i1.z, t.z) };
+            let (ix, wx) = if c & 1 == 0 {
+                (i0.x, 1.0 - t.x)
+            } else {
+                (i1.x, t.x)
+            };
+            let (iy, wy) = if c & 2 == 0 {
+                (i0.y, 1.0 - t.y)
+            } else {
+                (i1.y, t.y)
+            };
+            let (iz, wz) = if c & 4 == 0 {
+                (i0.z, 1.0 - t.z)
+            } else {
+                (i1.z, t.z)
+            };
             out += cube_irradiance(&self.e[g.index(ix, iy, iz)], n) * (wx * wy * wz);
         }
         out
@@ -327,7 +493,12 @@ impl ProbeIrradiance {
 
 /// Light that never changes, worked out once per trace: what the steady lamps add to the radiance each probe
 /// direction sees (kilonits RGB, already multiplied by the surface colour). `DIRS` entries per probe.
-pub fn lamp_radiance(scene: &Scene, data: &ProbeData, lamps: &[ProbeLamp], threads: usize) -> Vec<Vec3> {
+pub fn lamp_radiance(
+    scene: &Scene,
+    data: &ProbeData,
+    lamps: &[ProbeLamp],
+    threads: usize,
+) -> Vec<Vec3> {
     let table = direction_table();
     let mut out = vec![Vec3::ZERO; data.texels.len()];
     if lamps.is_empty() || data.probes.is_empty() {
@@ -382,7 +553,14 @@ pub fn lamp_radiance(scene: &Scene, data: &ProbeData, lamps: &[ProbeLamp], threa
 /// Re-light every probe for the current sun and sky. `lamps` is the result of [`lamp_radiance`] for the same
 /// `data`. `previous` (the last result for this grid, if any) supplies the light that has already bounced once, so
 /// calling this repeatedly converges on several bounces.
-pub fn relight(scene: &Scene, data: &ProbeData, sun: &ProbeSun, lamps: &[Vec3], previous: Option<&ProbeIrradiance>, threads: usize) -> ProbeIrradiance {
+pub fn relight(
+    scene: &Scene,
+    data: &ProbeData,
+    sun: &ProbeSun,
+    lamps: &[Vec3],
+    previous: Option<&ProbeIrradiance>,
+    threads: usize,
+) -> ProbeIrradiance {
     let table = direction_table();
     let n = data.probes.len();
     let mut e = vec![[Vec3::ZERO; 6]; n];
@@ -417,7 +595,8 @@ pub fn relight(scene: &Scene, data: &ProbeData, sun: &ProbeSun, lamps: &[Vec3], 
                             if let Some(p) = previous {
                                 irr += p.sample(x, nrm);
                             }
-                            texel.albedo() * irr / std::f32::consts::PI + lamps.get(pi * DIRS + d).copied().unwrap_or(Vec3::ZERO)
+                            texel.albedo() * irr / std::f32::consts::PI
+                                + lamps.get(pi * DIRS + d).copied().unwrap_or(Vec3::ZERO)
                         };
                         // Each face collects the light arriving from its own side, weighted by the cosine.
                         acc[if dir.x >= 0.0 { 0 } else { 1 }] += radiance * (dir.x.abs() * w);
@@ -441,7 +620,14 @@ pub fn relight(scene: &Scene, data: &ProbeData, sun: &ProbeSun, lamps: &[Vec3], 
             }
             let c = g.coords(i).as_ivec3();
             let (mut sum, mut cnt) = ([Vec3::ZERO; 6], 0.0);
-            for (dx, dy, dz) in [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] {
+            for (dx, dy, dz) in [
+                (1, 0, 0),
+                (-1, 0, 0),
+                (0, 1, 0),
+                (0, -1, 0),
+                (0, 0, 1),
+                (0, 0, -1),
+            ] {
                 let q = c + glam::IVec3::new(dx, dy, dz);
                 if q.cmplt(glam::IVec3::ZERO).any() || q.cmpge(g.dims.as_ivec3()).any() {
                     continue;
@@ -461,4 +647,76 @@ pub fn relight(scene: &Scene, data: &ProbeData, sun: &ProbeSun, lamps: &[Vec3], 
         }
     }
     ProbeIrradiance { grid: g, e }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Mat4;
+    use nocturne_procgen::meshkit::{prims::box_, MeshExt};
+
+    fn scene_from(mesh: &nocturne_core::MeshData, tag: u32) -> Scene {
+        let bvh = crate::MeshBvh::build(&mesh.positions, &mesh.indices);
+        Scene::build(
+            vec![bvh],
+            &[crate::Instance {
+                mesh: 0,
+                world_from_local: Mat4::IDENTITY,
+                tag,
+            }],
+        )
+    }
+
+    #[test]
+    fn clearances_zero_inside_solid_and_bounded_in_closed_room() {
+        // Probe inside a solid box: every ray sees a back face, so the probe is invalid and gets zero clearance.
+        let solid = box_(Vec3::splat(1.0));
+        let solid_scene = scene_from(&solid, 0);
+        let grid = ProbeGrid {
+            origin: Vec3::ZERO,
+            spacing: Vec3::splat(4.17),
+            dims: UVec3::new(1, 1, 1),
+        };
+        let data = trace_probes(
+            &solid_scene,
+            grid,
+            &TraceSettings {
+                threads: 1,
+                ..Default::default()
+            },
+            &|_| [0.5, 0.5, 0.5],
+        );
+        assert!(
+            !data.probes[0].valid,
+            "probe inside solid box must be invalid"
+        );
+        let c = probe_face_clearances(&data);
+        assert_eq!(c[0], [0.0; 6], "invalid probes must get zero clearance");
+
+        // Probe inside a closed hollow box whose inward-facing shell is visible: valid, clearance <= half extent.
+        let half = 2.0f32;
+        let mut room = box_(Vec3::splat(half));
+        room.flip_winding();
+        let room_scene = scene_from(&room, 0);
+        let data = trace_probes(
+            &room_scene,
+            grid,
+            &TraceSettings {
+                threads: 1,
+                ..Default::default()
+            },
+            &|_| [0.5, 0.5, 0.5],
+        );
+        assert!(
+            data.probes[0].valid,
+            "probe inside hollow room should be valid"
+        );
+        let c = probe_face_clearances(&data);
+        for (face, v) in c[0].iter().enumerate() {
+            assert!(
+                *v > 0.5 && *v <= half + 1e-3,
+                "face {face} clearance {v} outside (0.5, {half}]"
+            );
+        }
+    }
 }

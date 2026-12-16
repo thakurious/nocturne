@@ -7,6 +7,9 @@
 //!   noise, terrain, texgen, scatter  -> "terrain + materials" owner
 //!   meshkit, types                   -> "mesh kit + level layout" owner
 
+#![allow(unused_mut)]
+
+pub mod arch;
 pub mod meshkit;
 pub mod noise;
 pub mod scatter;

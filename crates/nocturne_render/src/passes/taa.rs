@@ -308,4 +308,11 @@ mod tests {
         assert_eq!(jitter_len(0.5, true), 32);
         assert_eq!(jitter_len(0.25, true), 32); // capped
     }
+
+    #[test]
+    fn upscale_jitter_sequence_is_extended() {
+        assert_eq!(jitter_len(0.80, true), 13);
+        assert!(jitter_len(0.80, true) >= 12);
+        assert_eq!(jitter_len(1.0, true), 8);
+    }
 }

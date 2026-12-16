@@ -61,6 +61,9 @@ struct Slot {
 pub struct PostPass {
     private_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// Debug views bypass the spatial upscaler and read the render-resolution buffer with nearest
+    /// sampling, so per-pixel diagnostics (screen-door dither, normals, IDs) stay texel-exact.
+    nearest_sampler: wgpu::Sampler,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     params: wgpu::Buffer,
     // spatial upscale
@@ -148,6 +151,14 @@ impl PostPass {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("post nearest"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
         let params = device.create_buffer(&wgpu::BufferDescriptor { label: Some("post params"), size: std::mem::size_of::<PostParams>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
 
         // spatial upscale
@@ -193,6 +204,7 @@ impl PostPass {
         Self {
             private_layout,
             sampler,
+            nearest_sampler,
             pipelines: HashMap::new(),
             params,
             up_layout,
@@ -332,7 +344,18 @@ impl PostPass {
         if !want_bloom && !want_meter {
             return;
         }
-        let (scene_view, scene_size) = scene.unwrap_or((&ctx.targets.hdr[0].view, ctx.targets.render_size));
+        let (scene_view_default, scene_size_default) = scene.unwrap_or((&ctx.targets.hdr[0].view, ctx.targets.render_size));
+        // Bloom is low-frequency: when the temporal upscaler feeds an output-resolution image (High at
+        // 0.80 scale), run the pyramid at render resolution instead of paying full display-resolution
+        // pixels for both the bloom chain and the exposure meter (hdr[0] still holds the current scene).
+        let use_render_res = ctx.settings.upscaler == crate::settings::Upscaler::Temporal
+            && scene_size_default != ctx.targets.render_size
+            && ctx.settings.debug_view == crate::settings::DebugView::Lit;
+        let (scene_view, scene_size) = if use_render_res {
+            (&ctx.targets.hdr[0].view, ctx.targets.render_size)
+        } else {
+            (scene_view_default, scene_size_default)
+        };
         let levels = self.ensure_bloom(ctx.device, scene_size);
         let (views, base) = {
             let b = self.bloom.as_ref().unwrap();
@@ -390,7 +413,9 @@ impl PostPass {
         let (mut scene_view, scene_size) = taa_out.unwrap_or((&t.hdr[resolved].view, t.render_size));
 
         // Spatial upscale when the scene is smaller than the output (Upscaler::Spatial, or TAA off below render_scale 1).
-        if scene_size != t.output_size {
+        // Debug views skip it and read the render-resolution buffer with nearest sampling (pixel-exact diagnostics).
+        let is_lit = ctx.settings.debug_view == crate::settings::DebugView::Lit;
+        if scene_size != t.output_size && is_lit {
             if self.upscaled.as_ref().map_or(true, |u| u.size != t.output_size) {
                 let tex = simple_2d_texture(ctx.device, "upscaled scene", t.output_size, BLOOM_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
                 let view = tex.create_view(&Default::default());
@@ -431,12 +456,13 @@ impl PostPass {
         };
         ctx.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&pp));
         let bloom_view = if bloom_on { &self.bloom.as_ref().unwrap().views[0] } else { &self.black_view };
+        let hdr_sampler = if is_lit { &self.sampler } else { &self.nearest_sampler };
         let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("post private"),
             layout: &self.private_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(scene_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(hdr_sampler) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&t.depth.view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&t.normal_rough.view) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&t.velocity.view) },
@@ -498,6 +524,14 @@ mod tests {
         assert_eq!(bloom_levels((1280, 800)), 6);
         assert!(bloom_levels((64, 64)) < 6);
         assert_eq!(bloom_levels((8, 8)), 1);
+    }
+
+    #[test]
+    fn bloom_levels_support_temporal_upscale_output_and_render_sizes() {
+        // High (0.80 render scale -> 1536x960) temporally upscales to 1920x1200; bloom and metering
+        // consume the TAA output at display resolution, and both sizes keep the full 6-level pyramid.
+        assert_eq!(bloom_levels((1920, 1200)), 6);
+        assert_eq!(bloom_levels((1536, 960)), 6);
     }
 
     #[test]

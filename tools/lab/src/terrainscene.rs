@@ -14,11 +14,20 @@ use glam::{Mat4, Vec2, Vec3};
 use nocturne_asset::{build_lods, load_glb_file, model_bounds, LodSettings};
 use nocturne_core::time::FixedStep;
 use nocturne_core::{TextureData, TextureKind};
-use nocturne_foliage::{test_ground_foliage, FoliageBlueprint, FoliageCache, GrassSample, SpeciesId};
+use nocturne_foliage::{
+    scatter_tile, test_ground_foliage, FoliageBlueprint, FoliageCache, FoliageClass, GrassSample,
+    SpeciesId,
+};
+use nocturne_procgen::arch::{
+    build_cobble_strip, build_cottage, build_lantern_post, build_stone_well, CottageSpec,
+};
+use nocturne_procgen::meshkit::prims;
 use nocturne_procgen::noise::{pfbm2xy, pworley2xy};
+use nocturne_render::nocturne_trace::probes::ProbeLamp;
 use nocturne_render::*;
 use nocturne_terrain::{
-    OriginShifter, StreamConfig, StreamStats, TerrainConfig, TerrainStreamer, TileCoord, WorldPos, WorldTerrain, MAX_LOD,
+    OriginShifter, StreamConfig, StreamStats, TerrainConfig, TerrainStreamer, TileCoord, WorldPos,
+    WorldTerrain, MAX_LOD,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -176,6 +185,40 @@ pub const VIEWS: &[TerrainView] = &[
         target_dy: 35.0,
         fov_deg: 66.0,
     },
+    TerrainView {
+        name: "village_exterior",
+        eye_xz: (-808.0, 208.0),
+        eye_dy: 6.8,
+        target_xz: (-783.0, 185.0),
+        target_dy: 2.2,
+        fov_deg: 62.0,
+    },
+    TerrainView {
+        name: "village_lane",
+        eye_xz: (-804.0, 203.0),
+        eye_dy: 1.75,
+        target_xz: (-782.0, 187.0),
+        target_dy: 1.8,
+        fov_deg: 66.0,
+    },
+    TerrainView {
+        name: "cottage_interior",
+        // Static entry stays above ground at Cottage A's footprint centre; select_view overrides it with the exact
+        // room-interior camera computed from the placed cottage transform.
+        eye_xz: (-781.0, 178.7),
+        eye_dy: 2.0,
+        target_xz: (-783.5, 176.0),
+        target_dy: 1.5,
+        fov_deg: 72.0,
+    },
+    TerrainView {
+        name: "forest_canopy",
+        eye_xz: (-748.0, 146.0),
+        eye_dy: 1.65,
+        target_xz: (-778.0, 174.0),
+        target_dy: 2.0,
+        fov_deg: 68.0,
+    },
 ];
 
 impl TerrainView {
@@ -183,8 +226,16 @@ impl TerrainView {
     pub fn camera(&self, terrain: &WorldTerrain) -> Camera {
         let eye_h = terrain.sample_height(self.eye_xz.0, self.eye_xz.1);
         let target_h = terrain.sample_height(self.target_xz.0, self.target_xz.1);
-        let eye = Vec3::new(self.eye_xz.0 as f32, eye_h + self.eye_dy, self.eye_xz.1 as f32);
-        let target = Vec3::new(self.target_xz.0 as f32, target_h + self.target_dy, self.target_xz.1 as f32);
+        let eye = Vec3::new(
+            self.eye_xz.0 as f32,
+            eye_h + self.eye_dy,
+            self.eye_xz.1 as f32,
+        );
+        let target = Vec3::new(
+            self.target_xz.0 as f32,
+            target_h + self.target_dy,
+            self.target_xz.1 as f32,
+        );
         Camera::look_at(eye, target, self.fov_deg.to_radians())
     }
 }
@@ -276,19 +327,36 @@ impl GpuTerrainPool {
         let step = self.streamer.update(focus);
         for coord in &step.unloaded {
             if let Some(old) = self.active.remove(coord) {
-                self.mesh_pool.release((old.lod as usize).min(MAX_LOD as usize), old.mesh);
+                self.mesh_pool
+                    .release((old.lod as usize).min(MAX_LOD as usize), old.mesh);
                 self.total_evictions += 1;
             }
         }
         for tile in &step.ready_tiles {
             let lod = tile.lod.min(MAX_LOD);
-            let existing = self.active.get(&tile.coord).map(|old| (old.mesh, old.lod.min(MAX_LOD) as usize));
-            match self.mesh_pool.acquire_or_update(renderer, lod as usize, existing, &tile.mesh) {
+            let existing = self
+                .active
+                .get(&tile.coord)
+                .map(|old| (old.mesh, old.lod.min(MAX_LOD) as usize));
+            match self
+                .mesh_pool
+                .acquire_or_update(renderer, lod as usize, existing, &tile.mesh)
+            {
                 Ok(mesh) => {
-                    self.active.insert(tile.coord, ActiveTile { mesh, lod, origin: tile.origin });
+                    self.active.insert(
+                        tile.coord,
+                        ActiveTile {
+                            mesh,
+                            lod,
+                            origin: tile.origin,
+                        },
+                    );
                 }
                 Err(e) => {
-                    eprintln!("[terrain] mesh pool update failed for tile {:?} LOD {lod}: {e}", tile.coord);
+                    eprintln!(
+                        "[terrain] mesh pool update failed for tile {:?} LOD {lod}: {e}",
+                        tile.coord
+                    );
                 }
             }
         }
@@ -301,7 +369,12 @@ impl GpuTerrainPool {
 
     /// Update the floating render origin and rebuild one camera-relative instance per active tile.
     /// Returns true when the origin snapped this frame (caller must reset history for TAA and shadows).
-    pub fn rebuild_instances(&mut self, focus: WorldPos, material: MaterialId, instances: &mut Vec<MeshInstance>) -> bool {
+    pub fn rebuild_instances(
+        &mut self,
+        focus: WorldPos,
+        material: MaterialId,
+        instances: &mut Vec<MeshInstance>,
+    ) -> bool {
         let shifted = self.shifter.update(WorldPos::new(focus.x, 0.0, focus.z));
         if shifted {
             self.origin_shifts += 1;
@@ -316,7 +389,11 @@ impl GpuTerrainPool {
             let rel = t.origin.relative_to(origin);
             let transform = Mat4::from_translation(rel);
             // On an origin-snap frame previous and current transforms coincide so TAA velocity does not smear.
-            let prev_transform = if shifted { transform } else { Mat4::from_translation(t.origin.relative_to(prev_origin)) };
+            let prev_transform = if shifted {
+                transform
+            } else {
+                Mat4::from_translation(t.origin.relative_to(prev_origin))
+            };
             let mut inst = MeshInstance::new(t.mesh, material, transform);
             inst.prev_transform = prev_transform;
             // Every terrain tile casts shadows so LOD rings never show an artificial shadow boundary.
@@ -361,12 +438,20 @@ fn terrain_pbr_texture(size: u32) -> textures::PbrSet {
             fine_grit[y * n + x] = (0.55 * fine01 + 0.45 * pebble[y * n + x]).clamp(0.0, 1.0);
         }
     }
-    let at = |x: i32, y: i32| heights[(y.rem_euclid(n as i32) as usize) * n + x.rem_euclid(n as i32) as usize];
-    let peb = |x: i32, y: i32| pebble[(y.rem_euclid(n as i32) as usize) * n + x.rem_euclid(n as i32) as usize];
+    let at = |x: i32, y: i32| {
+        heights[(y.rem_euclid(n as i32) as usize) * n + x.rem_euclid(n as i32) as usize]
+    };
+    let peb = |x: i32, y: i32| {
+        pebble[(y.rem_euclid(n as i32) as usize) * n + x.rem_euclid(n as i32) as usize]
+    };
     let enc = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
     let to_srgb = |c: f32| {
         let c = c.clamp(0.0, 1.0);
-        enc(if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 })
+        enc(if c <= 0.0031308 {
+            c * 12.92
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        })
     };
     let mut albedo = TextureData::new(n as u32, n as u32, TextureKind::Srgb);
     let mut normal = TextureData::new(n as u32, n as u32, TextureKind::Linear);
@@ -382,26 +467,46 @@ fn terrain_pbr_texture(size: u32) -> textures::PbrSet {
             let slope = dx * NORMAL_STRENGTH * 10.0;
             let slope_up = dy_up * NORMAL_STRENGTH * 10.0;
             let nv = Vec3::new(-slope, -slope_up, 1.0).normalize();
-            let grit_c = (0.5 + (fine_grit[y as usize * n + x as usize] - 0.5) * 1.15).clamp(0.0, 1.0);
+            let grit_c =
+                (0.5 + (fine_grit[y as usize * n + x as usize] - 0.5) * 1.15).clamp(0.0, 1.0);
             let g = 0.82 + 0.16 * grit_c;
-            albedo.put(x as u32, y as u32, [to_srgb(g * 0.995), to_srgb(g), to_srgb(g * 0.985), 255]);
-            normal.put(x as u32, y as u32, [enc(nv.x * 0.5 + 0.5), enc(nv.y * 0.5 + 0.5), enc(nv.z * 0.5 + 0.5), 255]);
+            albedo.put(
+                x as u32,
+                y as u32,
+                [to_srgb(g * 0.995), to_srgb(g), to_srgb(g * 0.985), 255],
+            );
+            normal.put(
+                x as u32,
+                y as u32,
+                [
+                    enc(nv.x * 0.5 + 0.5),
+                    enc(nv.y * 0.5 + 0.5),
+                    enc(nv.z * 0.5 + 0.5),
+                    255,
+                ],
+            );
             let ao = 0.80 + 0.20 * (0.45 + 0.55 * hc).clamp(0.0, 1.0);
             let rough = (0.78 + 0.16 * (p * 0.6 + (1.0 - hc) * 0.4)).clamp(0.78, 0.94);
             orm.put(x as u32, y as u32, [enc(ao), enc(rough), 0, enc(hc)]);
         }
     }
-    textures::PbrSet { albedo, normal, orm }
+    textures::PbrSet {
+        albedo,
+        normal,
+        orm,
+    }
 }
 
 /// World-space water plane cached at scene start from `WorldTerrain::water_bodies()`.
 #[derive(Clone, Copy, Debug)]
 struct WaterWorld {
+    #[allow(dead_code)]
     level: f32,
     center_x: f64,
     center_z: f64,
     half_extent: Vec2,
     depth: f32,
+    #[allow(dead_code)]
     ocean: bool,
     wave_scale: f32,
 }
@@ -409,6 +514,767 @@ struct WaterWorld {
 /// Largest bounded (lake/oasis/river) water bodies drawn per frame. The water pass draws its full camera-centred
 /// grid for every body, so the scene keeps the major basins and drops the thousands of tiny river micro-patches.
 const MAX_BOUNDED_WATER_BODIES: usize = 2;
+
+const HAMLET_CENTER: (f64, f64) = (-784.0, 188.0);
+const HAMLET_CLEARING_RADIUS: f64 = 28.0;
+const FOREST_CANOPY_CENTER: (f64, f64) = (-748.0, 146.0);
+const WELL_LOCAL: (f64, f64) = (0.5, 2.2);
+const WELL_RADIUS: f32 = 1.25;
+const WELL_YAW: f32 = 0.35;
+const LANE_HALF_WIDTH: f32 = 1.55;
+const LANE_LOCAL: [(f64, f64); 9] = [
+    (-24.0, 18.0),
+    (-18.0, 12.0),
+    (-12.0, 8.5),
+    (-6.0, 7.2),
+    (0.0, 6.6),
+    (6.0, 4.2),
+    (10.5, 0.5),
+    (13.0, -4.5),
+    (13.5, -9.5),
+];
+
+#[derive(Clone, Copy)]
+struct CottagePlacement {
+    local: (f64, f64),
+    yaw: f32,
+    spec: CottageSpec,
+}
+
+const COTTAGES: [CottagePlacement; 3] = [
+    CottagePlacement {
+        local: (3.0, -9.3),
+        yaw: -0.32,
+        spec: CottageSpec {
+            width_m: 7.0,
+            depth_m: 6.0,
+            wall_height_m: 3.1,
+            roof_pitch_m: 2.2,
+            wall_thickness_m: 0.42,
+            door_width_m: 1.35,
+            door_height_m: 2.2,
+            window_count: 3,
+            seed: 101,
+        },
+    },
+    CottagePlacement {
+        local: (15.2, -1.0),
+        yaw: -1.10,
+        spec: CottageSpec {
+            width_m: 6.4,
+            depth_m: 5.6,
+            wall_height_m: 2.95,
+            roof_pitch_m: 1.92,
+            wall_thickness_m: 0.40,
+            door_width_m: 1.22,
+            door_height_m: 2.1,
+            window_count: 3,
+            seed: 102,
+        },
+    },
+    CottagePlacement {
+        local: (-12.8, -2.0),
+        yaw: -0.45,
+        spec: CottageSpec {
+            width_m: 6.8,
+            depth_m: 5.8,
+            wall_height_m: 3.02,
+            roof_pitch_m: 2.04,
+            wall_thickness_m: 0.40,
+            door_width_m: 1.28,
+            door_height_m: 2.15,
+            window_count: 3,
+            seed: 103,
+        },
+    },
+];
+
+fn cottage_center(p: &CottagePlacement) -> (f64, f64) {
+    (HAMLET_CENTER.0 + p.local.0, HAMLET_CENTER.1 + p.local.1)
+}
+
+fn cottage_base_y(terrain: &WorldTerrain, p: &CottagePlacement) -> f32 {
+    let (wx, wz) = cottage_center(p);
+    let (s, c) = p.yaw.sin_cos();
+    let hx = p.spec.width_m * 0.5 + 0.30;
+    let hz = p.spec.depth_m * 0.5 + 0.30;
+    let mut max_h = f32::NEG_INFINITY;
+    for (sx, sz) in [(hx, hz), (-hx, hz), (hx, -hz), (-hx, -hz)] {
+        let rx = wx + (sx * c + sz * s) as f64;
+        let rz = wz + (-sx * s + sz * c) as f64;
+        max_h = max_h.max(terrain.sample_height(rx, rz));
+    }
+    max_h + 0.02
+}
+
+fn well_world() -> (f64, f64) {
+    (
+        HAMLET_CENTER.0 + WELL_LOCAL.0,
+        HAMLET_CENTER.1 + WELL_LOCAL.1,
+    )
+}
+
+fn well_base_y(terrain: &WorldTerrain) -> f32 {
+    let (wx, wz) = well_world();
+    let r = WELL_RADIUS as f64 + 0.35;
+    let mut max_h = f32::NEG_INFINITY;
+    for k in 0..8 {
+        let a = std::f64::consts::TAU * k as f64 / 8.0;
+        max_h = max_h.max(terrain.sample_height(wx + a.cos() * r, wz + a.sin() * r));
+    }
+    max_h + 0.02
+}
+
+/// Sample the winding lane at fraction `t` along its polyline: returns local (x, z) and unit tangent (fx, fz).
+fn lane_sample(t: f64) -> ((f64, f64), (f64, f64)) {
+    let mut lengths = Vec::with_capacity(LANE_LOCAL.len() - 1);
+    let mut total = 0.0;
+    for w in LANE_LOCAL.windows(2) {
+        let l = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+        lengths.push(l);
+        total += l;
+    }
+    let target = t.clamp(0.0, 1.0) * total;
+    let mut acc = 0.0;
+    for (i, len) in lengths.iter().enumerate() {
+        if target <= acc + *len || i + 1 == lengths.len() {
+            let f = ((target - acc) / len.max(1e-9)).clamp(0.0, 1.0);
+            let a = LANE_LOCAL[i];
+            let b = LANE_LOCAL[i + 1];
+            let tx = (b.0 - a.0) / len.max(1e-9);
+            let tz = (b.1 - a.1) / len.max(1e-9);
+            return ((a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f), (tx, tz));
+        }
+        acc += *len;
+    }
+    (LANE_LOCAL[LANE_LOCAL.len() - 1], (0.0, 1.0))
+}
+
+fn dist_point_segment_2d(px: f64, pz: f64, a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = b.0 - a.0;
+    let dz = b.1 - a.1;
+    let l2 = dx * dx + dz * dz;
+    if l2 < 1e-12 {
+        return (px - a.0).hypot(pz - a.1);
+    }
+    let t = (((px - a.0) * dx + (pz - a.1) * dz) / l2).clamp(0.0, 1.0);
+    (px - (a.0 + dx * t)).hypot(pz - (a.1 + dz * t))
+}
+
+/// True when a world point falls inside a cottage footprint, the cobble lane or the stone well (grass is cleared
+/// from these so blades never poke through plank floors or paving).
+fn hamlet_grass_excluded(wx: f64, wz: f64) -> bool {
+    for p in &COTTAGES {
+        let (cx, cz) = cottage_center(p);
+        let dx = wx - cx;
+        let dz = wz - cz;
+        let (s, c) = p.yaw.sin_cos();
+        let lx = dx * c as f64 - dz * s as f64;
+        let lz = dx * s as f64 + dz * c as f64;
+        if lx.abs() < p.spec.width_m as f64 * 0.5 + 0.65
+            && lz.abs() < p.spec.depth_m as f64 * 0.5 + 0.65
+        {
+            return true;
+        }
+    }
+    let lx = wx - HAMLET_CENTER.0;
+    let lz = wz - HAMLET_CENTER.1;
+    let (wwx, wwz) = well_world();
+    if (wx - wwx).hypot(wz - wwz) < WELL_RADIUS as f64 + 1.0 {
+        return true;
+    }
+    for w in LANE_LOCAL.windows(2) {
+        if dist_point_segment_2d(lx, lz, w[0], w[1]) < LANE_HALF_WIDTH as f64 + 0.95 {
+            return true;
+        }
+    }
+    false
+}
+
+struct VillagePart {
+    mesh: MeshId,
+    material: MaterialId,
+    world: Mat4,
+    casts_shadow: bool,
+}
+
+struct VillageGiMesh {
+    positions: Vec<[f32; 3]>,
+    indices: Vec<u32>,
+}
+
+struct VillageGiInstance {
+    mesh: usize,
+    world: Mat4,
+    tag: usize,
+}
+
+struct VillageGiLamp {
+    pos: Vec3,
+    intensity: [f32; 3],
+    radius: f32,
+}
+
+const GI_TAG_TERRAIN: usize = 0;
+const GI_TAG_STONE: usize = 1;
+const GI_TAG_PLASTER: usize = 2;
+const GI_TAG_TIMBER: usize = 3;
+const GI_TAG_ROOF: usize = 4;
+const GI_TAG_CANOPY: usize = 5;
+
+struct Village {
+    parts: Vec<VillagePart>,
+    gi_meshes: Vec<VillageGiMesh>,
+    gi_instances: Vec<VillageGiInstance>,
+    gi_lamps: Vec<VillageGiLamp>,
+    gi_albedo: Vec<[f32; 3]>,
+    light_defs: Vec<Light>,
+    interior_camera: Camera,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_render_gi_part(
+    renderer: &mut Renderer,
+    parts: &mut Vec<VillagePart>,
+    gi_meshes: &mut Vec<VillageGiMesh>,
+    gi_instances: &mut Vec<VillageGiInstance>,
+    mesh: &nocturne_core::MeshData,
+    material: MaterialId,
+    world: Mat4,
+    tag: usize,
+    casts_shadow: bool,
+) {
+    let mesh_id = renderer.upload_mesh(mesh);
+    parts.push(VillagePart {
+        mesh: mesh_id,
+        material,
+        world,
+        casts_shadow,
+    });
+    let gi_index = gi_meshes.len();
+    gi_meshes.push(VillageGiMesh {
+        positions: mesh.positions.clone(),
+        indices: mesh.indices.clone(),
+    });
+    gi_instances.push(VillageGiInstance {
+        mesh: gi_index,
+        world,
+        tag,
+    });
+}
+
+fn add_render_part(
+    renderer: &mut Renderer,
+    parts: &mut Vec<VillagePart>,
+    mesh: &nocturne_core::MeshData,
+    material: MaterialId,
+    world: Mat4,
+    casts_shadow: bool,
+) {
+    let mesh_id = renderer.upload_mesh(mesh);
+    parts.push(VillagePart {
+        mesh: mesh_id,
+        material,
+        world,
+        casts_shadow,
+    });
+}
+
+impl Village {
+    fn new(renderer: &mut Renderer, terrain: &WorldTerrain, blueprint: &FoliageBlueprint) -> Self {
+        let stdmat = |r: &mut Renderer,
+                      set: &textures::PbrSet,
+                      uv_scale: f32,
+                      detail: f32,
+                      f: &dyn Fn(&mut MaterialDesc)|
+         -> MaterialId {
+            let mut d = MaterialDesc::standard(&set.albedo, &set.normal, &set.orm);
+            d.uv_scale = uv_scale;
+            d.triplanar = false;
+            d.detail_strength = detail;
+            d.detail_scale = 4.0;
+            d.height_scale = 0.0;
+            f(&mut d);
+            r.create_material(&d)
+        };
+        let stone_set = textures::make_set(
+            256,
+            textures::Pattern::Bricks { cols: 4, rows: 8 },
+            [0.24, 0.23, 0.21],
+            [0.50, 0.47, 0.42],
+            0.86,
+            0.0,
+            5.0,
+            301,
+        );
+        let plaster_set = textures::make_set(
+            256,
+            textures::Pattern::Noise { scale: 12 },
+            [0.58, 0.50, 0.38],
+            [0.80, 0.73, 0.59],
+            0.90,
+            0.0,
+            2.0,
+            302,
+        );
+        let timber_set = textures::make_set(
+            256,
+            textures::Pattern::Noise { scale: 22 },
+            [0.11, 0.06, 0.03],
+            [0.26, 0.145, 0.07],
+            0.78,
+            0.0,
+            3.5,
+            303,
+        );
+        let roof_set = textures::make_set(
+            256,
+            textures::Pattern::Bricks { cols: 8, rows: 12 },
+            [0.075, 0.09, 0.115],
+            [0.20, 0.23, 0.285],
+            0.72,
+            0.0,
+            4.0,
+            304,
+        );
+        let cobble_set = textures::make_set(
+            256,
+            textures::Pattern::Bricks { cols: 5, rows: 8 },
+            [0.15, 0.145, 0.13],
+            [0.38, 0.36, 0.32],
+            0.84,
+            0.0,
+            6.0,
+            305,
+        );
+        let iron_set = textures::make_set(
+            256,
+            textures::Pattern::Brushed,
+            [0.045, 0.05, 0.055],
+            [0.15, 0.16, 0.17],
+            0.46,
+            0.75,
+            1.5,
+            306,
+        );
+        let flat_set = textures::make_set(
+            64,
+            textures::Pattern::Flat,
+            [1.0; 3],
+            [1.0; 3],
+            1.0,
+            0.0,
+            0.0,
+            307,
+        );
+        let m_stone = stdmat(renderer, &stone_set, 0.45, 0.35, &|_| {});
+        let m_plaster = stdmat(renderer, &plaster_set, 0.40, 0.25, &|_| {});
+        let m_timber = stdmat(renderer, &timber_set, 0.80, 0.30, &|_| {});
+        let m_roof = stdmat(renderer, &roof_set, 0.50, 0.30, &|_| {});
+        let m_cobble = stdmat(renderer, &cobble_set, 0.70, 0.35, &|_| {});
+        let m_iron = stdmat(renderer, &iron_set, 1.0, 0.15, &|d| {
+            d.base_color = [0.72, 0.70, 0.68, 1.0];
+        });
+        let m_ember = stdmat(renderer, &flat_set, 1.0, 0.0, &|d| {
+            d.base_color = [0.16, 0.06, 0.02, 1.0];
+            d.roughness = 0.65;
+            d.metallic = 0.0;
+            d.emissive = [3.2, 1.15, 0.28];
+        });
+        let m_glass = stdmat(renderer, &flat_set, 1.0, 0.0, &|d| {
+            d.base_color = [0.30, 0.20, 0.10, 1.0];
+            d.roughness = 0.35;
+            d.metallic = 0.0;
+            d.emissive = [6.5, 4.2, 1.8];
+        });
+
+        let mut parts = Vec::new();
+        let mut gi_meshes = Vec::new();
+        let mut gi_instances = Vec::new();
+        let mut gi_lamps = Vec::new();
+        let mut light_defs = Vec::new();
+        let mut gi_albedo = vec![[0.10, 0.15, 0.065]; GI_TAG_CANOPY + 1];
+        gi_albedo[GI_TAG_TERRAIN] = [0.105, 0.155, 0.065];
+        gi_albedo[GI_TAG_STONE] = [0.34, 0.32, 0.29];
+        gi_albedo[GI_TAG_PLASTER] = [0.64, 0.565, 0.45];
+        gi_albedo[GI_TAG_TIMBER] = [0.17, 0.10, 0.055];
+        gi_albedo[GI_TAG_ROOF] = [0.14, 0.16, 0.20];
+        gi_albedo[GI_TAG_CANOPY] = [0.045, 0.10, 0.035];
+
+        // ---- local terrain bounce mesh around the hamlet and forest review area (not rendered).
+        let base_y_center = terrain.sample_height(HAMLET_CENTER.0, HAMLET_CENTER.1);
+        let half = 192.0f64;
+        let step = 6.0f64;
+        let n = 65usize;
+        let mut t_positions = Vec::with_capacity(n * n);
+        for j in 0..n {
+            for i in 0..n {
+                let dx = -half + step * i as f64;
+                let dz = -half + step * j as f64;
+                let h = terrain.sample_height(HAMLET_CENTER.0 + dx, HAMLET_CENTER.1 + dz);
+                t_positions.push([dx as f32, h - base_y_center, dz as f32]);
+            }
+        }
+        let mut t_indices = Vec::with_capacity((n - 1) * (n - 1) * 6);
+        for j in 0..n - 1 {
+            for i in 0..n - 1 {
+                let a = (j * n + i) as u32;
+                let b = ((j + 1) * n + i) as u32;
+                let c = ((j + 1) * n + i + 1) as u32;
+                let d = (j * n + i + 1) as u32;
+                t_indices.extend_from_slice(&[a, b, c, a, c, d]);
+            }
+        }
+        let terrain_mesh_idx = gi_meshes.len();
+        gi_meshes.push(VillageGiMesh {
+            positions: t_positions,
+            indices: t_indices,
+        });
+        let terrain_world = Mat4::from_translation(Vec3::new(
+            HAMLET_CENTER.0 as f32,
+            base_y_center,
+            HAMLET_CENTER.1 as f32,
+        ));
+        gi_instances.push(VillageGiInstance {
+            mesh: terrain_mesh_idx,
+            world: terrain_world,
+            tag: GI_TAG_TERRAIN,
+        });
+
+        // ---- cottages: renderable role meshes + GI role meshes + animated lights.
+        let mut interior_camera = None;
+        for (ci, p) in COTTAGES.iter().enumerate() {
+            let (wx, wz) = cottage_center(p);
+            let base_y = cottage_base_y(terrain, p);
+            let world = Mat4::from_translation(Vec3::new(wx as f32, base_y, wz as f32))
+                * Mat4::from_rotation_y(p.yaw);
+            let cms = build_cottage(&p.spec);
+            add_render_gi_part(
+                renderer,
+                &mut parts,
+                &mut gi_meshes,
+                &mut gi_instances,
+                &cms.stone,
+                m_stone,
+                world,
+                GI_TAG_STONE,
+                true,
+            );
+            add_render_gi_part(
+                renderer,
+                &mut parts,
+                &mut gi_meshes,
+                &mut gi_instances,
+                &cms.plaster,
+                m_plaster,
+                world,
+                GI_TAG_PLASTER,
+                true,
+            );
+            add_render_gi_part(
+                renderer,
+                &mut parts,
+                &mut gi_meshes,
+                &mut gi_instances,
+                &cms.timber,
+                m_timber,
+                world,
+                GI_TAG_TIMBER,
+                true,
+            );
+            add_render_gi_part(
+                renderer,
+                &mut parts,
+                &mut gi_meshes,
+                &mut gi_instances,
+                &cms.roof,
+                m_roof,
+                world,
+                GI_TAG_ROOF,
+                true,
+            );
+            add_render_part(
+                renderer,
+                &mut parts,
+                &cms.hearth_ember,
+                m_ember,
+                world,
+                false,
+            );
+            add_render_part(
+                renderer,
+                &mut parts,
+                &cms.lantern_glass,
+                m_glass,
+                world,
+                false,
+            );
+
+            if ci == 0 {
+                let eye_local = Vec3::new(-1.75, 1.92, 1.60);
+                let target_local = Vec3::new(0.75, 1.30, -2.45);
+                let eye_world = world.transform_point3(eye_local);
+                let target_world = world.transform_point3(target_local);
+                interior_camera =
+                    Some(Camera::look_at(eye_world, target_world, 72f32.to_radians()));
+            }
+            let hearth_world = world.transform_point3(cms.hearth_local_pos);
+            let porch_world = world.transform_point3(cms.porch_lantern_local_pos);
+            let hearth_intensity = if ci == 0 { 0.55 } else { 0.45 };
+            light_defs.push(Light::point(
+                hearth_world,
+                [1.0, 0.55, 0.24],
+                hearth_intensity,
+                9.0,
+            ));
+            light_defs.push(Light::point(porch_world, [1.0, 0.70, 0.38], 1.4, 7.5));
+            gi_lamps.push(VillageGiLamp {
+                pos: hearth_world,
+                intensity: [0.18, 0.10, 0.043],
+                radius: 9.0,
+            });
+            gi_lamps.push(VillageGiLamp {
+                pos: porch_world,
+                intensity: [0.12, 0.075, 0.032],
+                radius: 7.5,
+            });
+            if ci == 0 {
+                let spot_pos = world.transform_point3(Vec3::new(0.0, 2.75, -1.4));
+                let spot_target = world.transform_point3(Vec3::new(0.0, 0.9, 3.4));
+                let mut spot = Light::spot(
+                    spot_pos,
+                    spot_target - spot_pos,
+                    0.38,
+                    0.78,
+                    [1.0, 0.63, 0.33],
+                    0.72,
+                    11.0,
+                );
+                spot.casts_shadow = true;
+                light_defs.push(spot);
+            }
+        }
+        let interior_camera = interior_camera.expect("three cottages built");
+
+        // ---- stone village well in the central green.
+        let (well_x, well_z) = well_world();
+        let well_base = well_base_y(terrain);
+        let well_world_mat =
+            Mat4::from_translation(Vec3::new(well_x as f32, well_base, well_z as f32))
+                * Mat4::from_rotation_y(WELL_YAW);
+        let (well_stone, well_timber) = build_stone_well(WELL_RADIUS);
+        add_render_gi_part(
+            renderer,
+            &mut parts,
+            &mut gi_meshes,
+            &mut gi_instances,
+            &well_stone,
+            m_stone,
+            well_world_mat,
+            GI_TAG_STONE,
+            true,
+        );
+        add_render_gi_part(
+            renderer,
+            &mut parts,
+            &mut gi_meshes,
+            &mut gi_instances,
+            &well_timber,
+            m_timber,
+            well_world_mat,
+            GI_TAG_TIMBER,
+            true,
+        );
+
+        // ---- winding cobblestone lane conforming to the hillside.
+        let mut lane_points: Vec<[f32; 3]> = Vec::new();
+        for (wi, w) in LANE_LOCAL.windows(2).enumerate() {
+            let len = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+            let segs = (len / 2.5).ceil().max(1.0) as usize;
+            let is_last_seg = wi + 2 == LANE_LOCAL.len();
+            for k in 0..=segs {
+                if k == segs && !is_last_seg {
+                    continue;
+                }
+                let t = k as f64 / segs as f64;
+                let lx = w[0].0 + (w[1].0 - w[0].0) * t;
+                let lz = w[0].1 + (w[1].1 - w[0].1) * t;
+                let h = terrain.sample_height(HAMLET_CENTER.0 + lx, HAMLET_CENTER.1 + lz);
+                lane_points.push([lx as f32, h, lz as f32]);
+            }
+        }
+        let lane_mesh = build_cobble_strip(&lane_points, LANE_HALF_WIDTH);
+        let lane_world = Mat4::from_translation(Vec3::new(
+            HAMLET_CENTER.0 as f32,
+            0.0,
+            HAMLET_CENTER.1 as f32,
+        ));
+        add_render_part(
+            renderer, &mut parts, &lane_mesh, m_cobble, lane_world, false,
+        );
+
+        // ---- five warm wrought-iron street lanterns lining the lane, three with shadow-casting pools.
+        let fractions = [0.10f64, 0.30, 0.50, 0.70, 0.90];
+        let post_height = 3.3f32;
+        for (i, &t) in fractions.iter().enumerate() {
+            let ((px, pz), (tx, tz)) = lane_sample(t);
+            let side = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let nx = -tz;
+            let nz = tx;
+            let local_x = px + nx * 2.35 * side;
+            let local_z = pz + nz * 2.35 * side;
+            let wx = HAMLET_CENTER.0 + local_x;
+            let wz = HAMLET_CENTER.1 + local_z;
+            let base_y = terrain.sample_height(wx, wz) as f32 - 0.05;
+            // The arm (local +X) reaches toward the lane.
+            let toward = (-nx * side, -nz * side);
+            let yaw = (-toward.1).atan2(toward.0) as f32;
+            let world = Mat4::from_translation(Vec3::new(wx as f32, base_y, wz as f32))
+                * Mat4::from_rotation_y(yaw);
+            let (post_mesh, glass_mesh, light_offset) = build_lantern_post(post_height);
+            add_render_part(renderer, &mut parts, &post_mesh, m_iron, world, true);
+            add_render_part(renderer, &mut parts, &glass_mesh, m_glass, world, false);
+            let light_world = world.transform_point3(light_offset);
+            light_defs.push(Light::point(light_world, [1.0, 0.68, 0.38], 4.5, 13.0));
+            if matches!(i, 1 | 2 | 3) {
+                let mut spot = Light::spot(
+                    light_world + Vec3::new(0.0, -0.12, 0.0),
+                    Vec3::NEG_Y,
+                    0.45,
+                    0.88,
+                    [1.0, 0.66, 0.36],
+                    6.5,
+                    13.0,
+                );
+                spot.casts_shadow = true;
+                light_defs.push(spot);
+            }
+            gi_lamps.push(VillageGiLamp {
+                pos: light_world,
+                intensity: [0.55, 0.34, 0.16],
+                radius: 12.0,
+            });
+        }
+
+        // ---- forest canopy sky-occlusion proxies (GI-only low-poly umbrellas at nearby forest tree crowns).
+        let tree_tile = WorldPos::new(FOREST_CANOPY_CENTER.0, 0.0, FOREST_CANOPY_CENTER.1)
+            .tile_coord(terrain.config().tile_size);
+        let proxy = prims::icosphere(1.0, 0);
+        let canopy_mesh_idx = gi_meshes.len();
+        gi_meshes.push(VillageGiMesh {
+            positions: proxy.positions.clone(),
+            indices: proxy.indices.clone(),
+        });
+        for tz in (tree_tile.tz - 1)..=(tree_tile.tz + 1) {
+            for tx in (tree_tile.tx - 1)..=(tree_tile.tx + 1) {
+                let scattered = scatter_tile(TileCoord::new(tx, tz), terrain, blueprint);
+                for inst in &scattered.instances {
+                    let Some(rule) = blueprint.species(inst.species) else {
+                        continue;
+                    };
+                    if rule.class != FoliageClass::Tree {
+                        continue;
+                    }
+                    let dx = inst.world_pos.x - FOREST_CANOPY_CENTER.0;
+                    let dz = inst.world_pos.z - FOREST_CANOPY_CENTER.1;
+                    if dx * dx + dz * dz > 48.0 * 48.0 {
+                        continue;
+                    }
+                    let ground = terrain.sample_height(inst.world_pos.x, inst.world_pos.z);
+                    let scale = inst.scale.clamp(0.65, 1.6);
+                    let crown = Vec3::new(
+                        inst.world_pos.x as f32,
+                        ground + 5.6 * scale,
+                        inst.world_pos.z as f32,
+                    );
+                    let world = Mat4::from_translation(crown)
+                        * Mat4::from_scale(Vec3::new(4.4 * scale, 3.0 * scale, 4.4 * scale));
+                    gi_instances.push(VillageGiInstance {
+                        mesh: canopy_mesh_idx,
+                        world,
+                        tag: GI_TAG_CANOPY,
+                    });
+                }
+            }
+        }
+
+        Self {
+            parts,
+            gi_meshes,
+            gi_instances,
+            gi_lamps,
+            gi_albedo,
+            light_defs,
+            interior_camera,
+        }
+    }
+
+    fn build_gi_source(&self, origin: WorldPos) -> GiSource {
+        let shift = Vec3::new(-origin.x as f32, -origin.y as f32, -origin.z as f32);
+        let rel = |m: Mat4| Mat4::from_translation(shift) * m;
+        let meshes = self
+            .gi_meshes
+            .iter()
+            .map(|m| (m.positions.as_slice(), m.indices.as_slice()));
+        let instances = self
+            .gi_instances
+            .iter()
+            .map(|i| (i.mesh, rel(i.world), i.tag));
+        let lamps = self
+            .gi_lamps
+            .iter()
+            .map(|l| ProbeLamp {
+                pos: l.pos + shift,
+                intensity: Vec3::from_array(l.intensity),
+                radius: l.radius,
+                spot: None,
+            })
+            .collect();
+        GiSource::build(meshes, instances, self.gi_albedo.clone(), lamps)
+    }
+
+    fn emit_instances(
+        &self,
+        origin: WorldPos,
+        prev_origin: WorldPos,
+        shifted: bool,
+        out: &mut Vec<MeshInstance>,
+    ) {
+        let cur_shift = Vec3::new(-origin.x as f32, -origin.y as f32, -origin.z as f32);
+        let prev_shift = Vec3::new(
+            -prev_origin.x as f32,
+            -prev_origin.y as f32,
+            -prev_origin.z as f32,
+        );
+        let cur_t = Mat4::from_translation(cur_shift);
+        for part in &self.parts {
+            let cur = cur_t * part.world;
+            let prev = if shifted {
+                cur
+            } else {
+                Mat4::from_translation(prev_shift) * part.world
+            };
+            let mut mi = MeshInstance::new(part.mesh, part.material, cur);
+            mi.prev_transform = prev;
+            mi.flags = if part.casts_shadow {
+                InstanceFlags::CAST_SHADOW
+            } else {
+                InstanceFlags::NONE
+            };
+            out.push(mi);
+        }
+    }
+
+    fn render_lights(&self, origin: WorldPos, out: &mut Vec<Light>) {
+        out.clear();
+        let shift = Vec3::new(-origin.x as f32, -origin.y as f32, -origin.z as f32);
+        for l in &self.light_defs {
+            let mut c = *l;
+            c.pos += shift;
+            out.push(c);
+        }
+    }
+}
 
 pub struct TerrainScene {
     pub pool: GpuTerrainPool,
@@ -433,6 +1299,8 @@ pub struct TerrainScene {
     water: Vec<WaterBody>,
     water_world: Vec<WaterWorld>,
     ui: UiDrawList,
+    village: Village,
+    lights: Vec<Light>,
     pub time_of_day: f32,
     render_origin: WorldPos,
     focus: WorldPos,
@@ -485,7 +1353,10 @@ impl TerrainScene {
                         level: body.surface_y,
                         center_x: body.center_world.x,
                         center_z: body.center_world.z,
-                        half_extent: Vec2::new(body.half_extent[0].max(0.5), body.half_extent[1].max(0.5)),
+                        half_extent: Vec2::new(
+                            body.half_extent[0].max(0.5),
+                            body.half_extent[1].max(0.5),
+                        ),
                         depth: body.depth.max(0.5),
                         ocean: false,
                         wave_scale: 0.06,
@@ -498,7 +1369,12 @@ impl TerrainScene {
         if let Some(sea) = sea_world {
             water_world.push(sea);
         }
-        water_world.extend(bounded.into_iter().take(MAX_BOUNDED_WATER_BODIES).map(|(_, w)| w));
+        water_world.extend(
+            bounded
+                .into_iter()
+                .take(MAX_BOUNDED_WATER_BODIES)
+                .map(|(_, w)| w),
+        );
         let pool = GpuTerrainPool::new(terrain, stream_config(), initial_focus);
         let initial_origin = pool.shifter.origin();
 
@@ -525,11 +1401,12 @@ impl TerrainScene {
         let mut total_mats: u32 = 0;
         for rel in &unique_paths {
             let path = asset_root.join(rel);
-            let model = load_glb_file(&path).unwrap_or_else(|e| panic!("terrain foliage asset {}: {e}", path.display()));
+            let model = load_glb_file(&path)
+                .unwrap_or_else(|e| panic!("terrain foliage asset {}: {e}", path.display()));
             total_mats += model.materials.len() as u32;
             models.push(model);
         }
-        renderer.reserve_materials(4);
+        renderer.reserve_materials(16);
         renderer.reserve_hero_materials(total_mats);
         // Tileable 512 px rock/soil micro-relief: vertex biome colours carry the biome look, the normal and ORM
         // give crisp grazing-light detail without the blurry cloth-like look of a low-frequency noise texture.
@@ -567,38 +1444,71 @@ impl TerrainScene {
                 })
                 .collect();
             let mut parts = Vec::with_capacity(model.parts.len());
-            let lod_settings = LodSettings { ratios: vec![0.5, 0.22, 0.09, 0.035], max_error: 0.12, lock_border: false };
+            let lod_settings = LodSettings {
+                ratios: vec![0.5, 0.22, 0.09, 0.035],
+                max_error: 0.12,
+                lock_border: false,
+            };
             for part in &model.parts {
                 // Upload LOD0 plus simplified levels: the renderer picks a level per instance from projected
                 // screen-space error, keeping full-detail trees close to the camera and distant 3D crowns cheap.
                 let lods = build_lods(&part.mesh, &lod_settings);
-                let lod_refs: Vec<&nocturne_core::MeshData> = lods.iter().map(|l| &l.mesh).collect();
-                let mesh = if lods.len() > 1 { renderer.upload_mesh_lods(&lod_refs) } else { renderer.upload_mesh(&part.mesh) };
+                let lod_refs: Vec<&nocturne_core::MeshData> =
+                    lods.iter().map(|l| &l.mesh).collect();
+                let mesh = if lods.len() > 1 {
+                    renderer.upload_mesh_lods(&lod_refs)
+                } else {
+                    renderer.upload_mesh(&part.mesh)
+                };
                 let material = mat_ids
                     .get(part.material)
                     .or_else(|| mat_ids.first())
                     .copied()
-                    .unwrap_or_else(|| panic!("imported foliage model {} has no material", unique_paths[asset_idx]));
-                parts.push(AssetPart { mesh, material, local: placement * part.local.matrix(), has_wind: part.has_wind });
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "imported foliage model {} has no material",
+                            unique_paths[asset_idx]
+                        )
+                    });
+                parts.push(AssetPart {
+                    mesh,
+                    material,
+                    local: placement * part.local.matrix(),
+                    has_wind: part.has_wind,
+                });
             }
-            let needs_impostor = blueprint
-                .species
-                .iter()
-                .any(|r| species_asset_idx.get(&r.id) == Some(&asset_idx) && r.impostor_start_m.is_some());
+            let needs_impostor = blueprint.species.iter().any(|r| {
+                species_asset_idx.get(&r.id) == Some(&asset_idx) && r.impostor_start_m.is_some()
+            });
             if needs_impostor && !parts.is_empty() {
                 let bake_parts: Vec<ImpostorBakePart> = parts
                     .iter()
-                    .map(|p| ImpostorBakePart { mesh: p.mesh, material: p.material, local: p.local })
+                    .map(|p| ImpostorBakePart {
+                        mesh: p.mesh,
+                        material: p.material,
+                        local: p.local,
+                    })
                     .collect();
                 match renderer.bake_impostor(
                     &bake_parts,
-                    &ImpostorDesc { grid: 5, tile_size: 128, yaw_rad: 0.0, alpha_cutoff: 0.45 },
+                    &ImpostorDesc {
+                        grid: 5,
+                        tile_size: 128,
+                        yaw_rad: 0.0,
+                        alpha_cutoff: 0.45,
+                    },
                 ) {
                     Ok(id) => {
-                        eprintln!("[terrain] baked impostor {} for {}", id.0, unique_paths[asset_idx]);
+                        eprintln!(
+                            "[terrain] baked impostor {} for {}",
+                            id.0, unique_paths[asset_idx]
+                        );
                         asset_impostors[asset_idx] = Some(id);
                     }
-                    Err(e) => eprintln!("[terrain] impostor bake failed for {}: {e}", unique_paths[asset_idx]),
+                    Err(e) => eprintln!(
+                        "[terrain] impostor bake failed for {}: {e}",
+                        unique_paths[asset_idx]
+                    ),
                 }
             }
             foliage_assets.push(LoadedAsset { parts });
@@ -607,11 +1517,21 @@ impl TerrainScene {
         let mut impostor_species = 0usize;
         for rule in &blueprint.species {
             let asset_idx = species_asset_idx[&rule.id];
-            let impostor = if rule.impostor_start_m.is_some() { asset_impostors[asset_idx] } else { None };
+            let impostor = if rule.impostor_start_m.is_some() {
+                asset_impostors[asset_idx]
+            } else {
+                None
+            };
             if impostor.is_some() {
                 impostor_species += 1;
             }
-            species_assets.insert(rule.id, SpeciesAsset { asset: asset_idx, impostor });
+            species_assets.insert(
+                rule.id,
+                SpeciesAsset {
+                    asset: asset_idx,
+                    impostor,
+                },
+            );
         }
         eprintln!(
             "[terrain] foliage: {} species, {} unique assets, {} materials, {} impostor species",
@@ -621,13 +1541,19 @@ impl TerrainScene {
             impostor_species
         );
 
-        let grass_patch = Arc::new(GrassPatchData::new(GRASS_MAP_SIZE, [0.0, 0.0], GRASS_SPAN_M));
+        let grass_patch = Arc::new(GrassPatchData::new(
+            GRASS_MAP_SIZE,
+            [0.0, 0.0],
+            GRASS_SPAN_M,
+        ));
         let grass_field = GrassField {
             radius_m: GRASS_RADIUS_M,
             grid_n: GRASS_GRID_N,
             center_xz: [0.0, 0.0],
             patch: None,
         };
+        let village = Village::new(renderer, pool.terrain.as_ref(), &blueprint);
+        renderer.set_gi_source(Some(village.build_gi_source(initial_origin)));
         Self {
             pool,
             material,
@@ -651,6 +1577,8 @@ impl TerrainScene {
             water: Vec::new(),
             water_world,
             ui: UiDrawList::default(),
+            village,
+            lights: Vec::new(),
             time_of_day,
             render_origin: initial_origin,
             focus: initial_focus,
@@ -659,6 +1587,9 @@ impl TerrainScene {
     }
 
     pub fn select_view(&mut self, name: &str) -> Option<Camera> {
+        if name == "cottage_interior" {
+            return Some(self.village.interior_camera);
+        }
         let view = VIEWS.iter().find(|v| v.name == name)?;
         Some(view.camera(self.pool.terrain.as_ref()))
     }
@@ -668,7 +1599,13 @@ impl TerrainScene {
             .iter()
             .find(|v| v.name == "river_lake")
             .map(|v| v.camera(self.pool.terrain.as_ref()))
-            .unwrap_or_else(|| Camera::look_at(Vec3::new(-420.0, 120.0, -420.0), Vec3::ZERO, 62f32.to_radians()))
+            .unwrap_or_else(|| {
+                Camera::look_at(
+                    Vec3::new(-420.0, 120.0, -420.0),
+                    Vec3::ZERO,
+                    62f32.to_radians(),
+                )
+            })
     }
 
     /// A camera on the multi-biome bench spline after `seconds` at 180 m/s (clamped near the route end).
@@ -690,7 +1627,11 @@ impl TerrainScene {
     }
 
     fn max_foliage_radius(&self) -> f32 {
-        self.blueprint.species.iter().map(|s| s.max_draw_distance_m).fold(0.0f32, f32::max)
+        self.blueprint
+            .species
+            .iter()
+            .map(|s| s.max_draw_distance_m)
+            .fold(0.0f32, f32::max)
     }
 
     /// Foliage tiles within `radius` metres of the camera XZ, clipped to the terrain map and sorted nearest-first.
@@ -728,7 +1669,11 @@ impl TerrainScene {
         if all {
             for (_, coord) in &desired {
                 if self.foliage_cache.get(*coord).is_none() {
-                    let _ = self.foliage_cache.get_or_generate(*coord, self.pool.terrain.as_ref(), &self.blueprint);
+                    let _ = self.foliage_cache.get_or_generate(
+                        *coord,
+                        self.pool.terrain.as_ref(),
+                        &self.blueprint,
+                    );
                 }
             }
         } else {
@@ -737,7 +1682,11 @@ impl TerrainScene {
                 .find(|(_, coord)| self.foliage_cache.get(*coord).is_none())
                 .map(|(_, coord)| *coord);
             if let Some(coord) = missing {
-                let _ = self.foliage_cache.get_or_generate(coord, self.pool.terrain.as_ref(), &self.blueprint);
+                let _ = self.foliage_cache.get_or_generate(
+                    coord,
+                    self.pool.terrain.as_ref(),
+                    &self.blueprint,
+                );
             }
         }
         let keep: Vec<TileCoord> = self
@@ -788,7 +1737,12 @@ impl TerrainScene {
                         let wz = origin_z + (iz as f64 + 0.5) * sample_texel_m;
                         for ix in 0..SAMPLE_N {
                             let wx = origin_x + (ix as f64 + 0.5) * sample_texel_m;
-                            rows[local_row * SAMPLE_N + ix] = blueprint.sample_grass_at(terrain, wx, wz);
+                            let mut sample = blueprint.sample_grass_at(terrain, wx, wz);
+                            if hamlet_grass_excluded(wx, wz) {
+                                sample.density = 0.0;
+                                sample.blade_height = 0.0;
+                            }
+                            rows[local_row * SAMPLE_N + ix] = sample;
                         }
                     }
                 });
@@ -830,20 +1784,61 @@ impl TerrainScene {
                             hd[i] = [
                                 bilerp(g00.height_y, g10.height_y, g01.height_y, g11.height_y),
                                 bilerp(g00.density, g10.density, g01.density, g11.density),
-                                bilerp(g00.blade_height, g10.blade_height, g01.blade_height, g11.blade_height),
-                                bilerp(g00.blade_width, g10.blade_width, g01.blade_width, g11.blade_width),
+                                bilerp(
+                                    g00.blade_height,
+                                    g10.blade_height,
+                                    g01.blade_height,
+                                    g11.blade_height,
+                                ),
+                                bilerp(
+                                    g00.blade_width,
+                                    g10.blade_width,
+                                    g01.blade_width,
+                                    g11.blade_width,
+                                ),
                             ];
                             let base = [
-                                bilerp(g00.base_rgb[0], g10.base_rgb[0], g01.base_rgb[0], g11.base_rgb[0]),
-                                bilerp(g00.base_rgb[1], g10.base_rgb[1], g01.base_rgb[1], g11.base_rgb[1]),
-                                bilerp(g00.base_rgb[2], g10.base_rgb[2], g01.base_rgb[2], g11.base_rgb[2]),
+                                bilerp(
+                                    g00.base_rgb[0],
+                                    g10.base_rgb[0],
+                                    g01.base_rgb[0],
+                                    g11.base_rgb[0],
+                                ),
+                                bilerp(
+                                    g00.base_rgb[1],
+                                    g10.base_rgb[1],
+                                    g01.base_rgb[1],
+                                    g11.base_rgb[1],
+                                ),
+                                bilerp(
+                                    g00.base_rgb[2],
+                                    g10.base_rgb[2],
+                                    g01.base_rgb[2],
+                                    g11.base_rgb[2],
+                                ),
                             ];
                             let tip_rgb = [
-                                bilerp(g00.tip_rgb[0], g10.tip_rgb[0], g01.tip_rgb[0], g11.tip_rgb[0]),
-                                bilerp(g00.tip_rgb[1], g10.tip_rgb[1], g01.tip_rgb[1], g11.tip_rgb[1]),
-                                bilerp(g00.tip_rgb[2], g10.tip_rgb[2], g01.tip_rgb[2], g11.tip_rgb[2]),
+                                bilerp(
+                                    g00.tip_rgb[0],
+                                    g10.tip_rgb[0],
+                                    g01.tip_rgb[0],
+                                    g11.tip_rgb[0],
+                                ),
+                                bilerp(
+                                    g00.tip_rgb[1],
+                                    g10.tip_rgb[1],
+                                    g01.tip_rgb[1],
+                                    g11.tip_rgb[1],
+                                ),
+                                bilerp(
+                                    g00.tip_rgb[2],
+                                    g10.tip_rgb[2],
+                                    g01.tip_rgb[2],
+                                    g11.tip_rgb[2],
+                                ),
                             ];
-                            let wind = bilerp(g00.wind_bend, g10.wind_bend, g01.wind_bend, g11.wind_bend);
+                            let wind =
+                                bilerp(g00.wind_bend, g10.wind_bend, g01.wind_bend, g11.wind_bend);
                             cw[i] = [enc(base[0]), enc(base[1]), enc(base[2]), enc(wind)];
                             tip[i] = [enc(tip_rgb[0]), enc(tip_rgb[1]), enc(tip_rgb[2]), 255];
                         }
@@ -892,7 +1887,12 @@ impl TerrainScene {
 
     /// Synchronously pull every desired tile for `focus` into the GPU pool and foliage cache (capture only; the
     /// live bench streams terrain and foliage at its per-frame budget).
-    pub fn prewarm(&mut self, renderer: &mut Renderer, focus: WorldPos, max_wait: Duration) -> StreamStats {
+    pub fn prewarm(
+        &mut self,
+        renderer: &mut Renderer,
+        focus: WorldPos,
+        max_wait: Duration,
+    ) -> StreamStats {
         let deadline = Instant::now() + max_wait;
         const MAX_STEPS: usize = 1200;
         let mut last = self.pool.streamer.stats();
@@ -920,14 +1920,23 @@ impl TerrainScene {
     }
 
     /// Stream around the camera, update the floating origin, water planes and instances, then build the frame.
-    pub fn frame<'a>(&'a mut self, renderer: &mut Renderer, camera_world: Camera, _alpha: f32, time: f32, dt: f32) -> RenderFrame<'a> {
+    pub fn frame<'a>(
+        &'a mut self,
+        renderer: &mut Renderer,
+        camera_world: Camera,
+        _alpha: f32,
+        time: f32,
+        dt: f32,
+    ) -> RenderFrame<'a> {
         let focus = WorldPos::from_vec3(camera_world.pos);
         let t0 = Instant::now();
         let _stats = self.pool.step(renderer, focus);
         self.last_stream_ms = t0.elapsed().as_secs_f32() * 1000.0;
         self.update_foliage_tiles(focus, false);
         self.focus = focus;
-        let shifted = self.pool.rebuild_instances(focus, self.material, &mut self.instances);
+        let shifted = self
+            .pool
+            .rebuild_instances(focus, self.material, &mut self.instances);
         if shifted {
             // Origin snap teleports every relative transform: reset TAA history and shadow layers (including
             // WORLD_SLOT) so neither smears or keeps stale casters across the cut.
@@ -936,6 +1945,9 @@ impl TerrainScene {
         let origin = self.pool.shifter.origin();
         let prev_origin = self.prev_render_origin;
         self.render_origin = origin;
+        if shifted {
+            renderer.set_gi_source(Some(self.village.build_gi_source(origin)));
+        }
         let rel_pos = WorldPos::from_vec3(camera_world.pos).relative_to(origin);
         self.impostors.clear();
         let mut foliage_count = 0usize;
@@ -956,24 +1968,37 @@ impl TerrainScene {
             prev_origin,
             rel_pos,
             shifted,
+            (HAMLET_CENTER.0, HAMLET_CENTER.1, HAMLET_CLEARING_RADIUS),
             &mut self.instances,
             &mut self.impostors,
             &mut foliage_count,
         );
+        self.village
+            .emit_instances(origin, prev_origin, shifted, &mut self.instances);
+        self.village.render_lights(origin, &mut self.lights);
         self.prev_render_origin = origin;
         self.last_foliage_instances = foliage_count;
         self.last_foliage_tiles = self.foliage_cache.active_tiles();
         self.last_impostor_instances = self.impostors.len();
         self.build_water(camera_world, rel_pos);
         self.update_grass(focus, origin, rel_pos);
-        let camera = Camera { pos: rel_pos, ..camera_world };
+        let ground_focus = Vec3::new(
+            rel_pos.x,
+            self.pool.terrain.sample_height(focus.x, focus.z) + 2.0,
+            rel_pos.z,
+        );
+        renderer.set_lighting_focus(Some(ground_focus));
+        let camera = Camera {
+            pos: rel_pos,
+            ..camera_world
+        };
         RenderFrame {
             camera,
             time,
             dt,
             env: Environment::at_time(self.time_of_day),
             instances: &self.instances,
-            lights: &[],
+            lights: &self.lights,
             particles: &[],
             decals: &[],
             lines: &[],
@@ -992,34 +2017,39 @@ impl TerrainScene {
         // Test a fan of rays across the horizontal field of view against each body's XZ rectangle.
         let fwd = camera_world.forward();
         let fl = (fwd.x * fwd.x + fwd.z * fwd.z).sqrt();
-        let (fx, fz) = if fl > 1e-4 { (fwd.x / fl, fwd.z / fl) } else { (0.0, -1.0) };
+        let (fx, fz) = if fl > 1e-4 {
+            (fwd.x / fl, fwd.z / fl)
+        } else {
+            (0.0, -1.0)
+        };
         let aspect = 16.0f32 / 10.0;
         let htan = (camera_world.fov_y * 0.5).tan().abs() * aspect * 1.15 + 0.12;
         let base_ang = fz.atan2(fx);
         let half_ang = htan.atan();
         // Ray/AABB hit in 2D (camera XZ relative to origin; box center + half extent).
-        let ray_hits = |cx: f32, cz: f32, hx: f32, hz: f32, ox: f32, oz: f32, dx: f32, dz: f32| -> bool {
-            let mut tmin = 0.0f32;
-            let mut tmax = 1.0e9f32;
-            for (o, d, c, h) in [(ox, dx, cx, hx), (oz, dz, cz, hz)] {
-                let lo = c - h;
-                let hi = c + h;
-                if d.abs() < 1e-6 {
-                    if o < lo || o > hi {
-                        return false;
-                    }
-                } else {
-                    let t1 = (lo - o) / d;
-                    let t2 = (hi - o) / d;
-                    tmin = tmin.max(t1.min(t2));
-                    tmax = tmax.min(t1.max(t2));
-                    if tmin > tmax {
-                        return false;
+        let ray_hits =
+            |cx: f32, cz: f32, hx: f32, hz: f32, ox: f32, oz: f32, dx: f32, dz: f32| -> bool {
+                let mut tmin = 0.0f32;
+                let mut tmax = 1.0e9f32;
+                for (o, d, c, h) in [(ox, dx, cx, hx), (oz, dz, cz, hz)] {
+                    let lo = c - h;
+                    let hi = c + h;
+                    if d.abs() < 1e-6 {
+                        if o < lo || o > hi {
+                            return false;
+                        }
+                    } else {
+                        let t1 = (lo - o) / d;
+                        let t2 = (hi - o) / d;
+                        tmin = tmin.max(t1.min(t2));
+                        tmax = tmax.min(t1.max(t2));
+                        if tmin > tmax {
+                            return false;
+                        }
                     }
                 }
-            }
-            tmax > 0.0
-        };
+                tmax > 0.0
+            };
         let visible = |cx: f32, cz: f32, hx: f32, hz: f32| -> bool {
             for k in 0..=8 {
                 let a = base_ang + half_ang * (k as f32 / 4.0 - 1.0);
@@ -1070,18 +2100,36 @@ fn emit_foliage(
     prev_origin: WorldPos,
     cam_rel: Vec3,
     shifted: bool,
+    clearing: (f64, f64, f64),
     instances: &mut Vec<MeshInstance>,
     impostors: &mut Vec<ImpostorInstance>,
     foliage_count: &mut usize,
 ) {
     for &coord in coords {
-        let Some(tile) = cache.get(coord) else { continue };
+        let Some(tile) = cache.get(coord) else {
+            continue;
+        };
         for inst in &tile.instances {
-            let Some(rule) = blueprint.species(inst.species) else { continue };
-            let Some(asset_ref) = species_assets.get(&inst.species) else { continue };
-            let Some(asset) = assets.get(asset_ref.asset) else { continue };
+            let cdx = inst.world_pos.x - clearing.0;
+            let cdz = inst.world_pos.z - clearing.1;
+            if cdx * cdx + cdz * cdz < clearing.2 * clearing.2 {
+                continue;
+            }
+            let Some(rule) = blueprint.species(inst.species) else {
+                continue;
+            };
+            let Some(asset_ref) = species_assets.get(&inst.species) else {
+                continue;
+            };
+            let Some(asset) = assets.get(asset_ref.asset) else {
+                continue;
+            };
             let rel = inst.world_pos.relative_to(origin);
-            let prev_rel = if shifted { rel } else { inst.world_pos.relative_to(prev_origin) };
+            let prev_rel = if shifted {
+                rel
+            } else {
+                inst.world_pos.relative_to(prev_origin)
+            };
             let dist = (rel - cam_rel).length();
             if !dist.is_finite() || dist >= rule.max_draw_distance_m {
                 continue;
@@ -1109,7 +2157,9 @@ fn emit_foliage(
                 * Mat4::from_scale(Vec3::splat(inst.scale));
             let base = Mat4::from_translation(rel) * rot_scale;
             let prev_base = Mat4::from_translation(prev_rel) * rot_scale;
-            if let (Some(imp_start), Some(impostor_id)) = (rule.impostor_start_m, asset_ref.impostor) {
+            if let (Some(imp_start), Some(impostor_id)) =
+                (rule.impostor_start_m, asset_ref.impostor)
+            {
                 // The imported tree GLBs are dense (40k-220k triangles); hold full 3D crowns out to 58 m
                 // (24 m IGN cross-fade band 46..70 m) where one 128 px atlas tile still matches the
                 // on-screen texel density, keeping dense forests above 60 FPS while close-ups keep full 3D crowns.
@@ -1145,7 +2195,9 @@ fn emit_foliage(
                     if dist < x1 {
                         imp = imp.with_fade_in(((dist - x0) / (x1 - x0)).clamp(0.0, 1.0));
                     } else if dist > rule.max_draw_distance_m - 100.0 {
-                        imp = imp.with_fade_out(((rule.max_draw_distance_m - dist) / 100.0).clamp(0.0, 1.0));
+                        imp = imp.with_fade_out(
+                            ((rule.max_draw_distance_m - dist) / 100.0).clamp(0.0, 1.0),
+                        );
                     }
                     impostors.push(imp);
                 }
@@ -1187,7 +2239,10 @@ const ROUTE: &[(f64, f64)] = &[
 
 fn catmull_f64(p0: f64, p1: f64, p2: f64, p3: f64, t: f64) -> f64 {
     let (t2, t3) = (t * t, t * t * t);
-    0.5 * ((2.0 * p1) + (-p0 + p2) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+    0.5 * ((2.0 * p1)
+        + (-p0 + p2) * t
+        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
 }
 
 struct Route {
@@ -1208,7 +2263,10 @@ impl Route {
             let p3 = ROUTE[(i + 2).min(n - 1)];
             for s in 0..subdiv {
                 let t = s as f64 / subdiv as f64;
-                pts.push((catmull_f64(p0.0, p1.0, p2.0, p3.0, t), catmull_f64(p0.1, p1.1, p2.1, p3.1, t)));
+                pts.push((
+                    catmull_f64(p0.0, p1.0, p2.0, p3.0, t),
+                    catmull_f64(p0.1, p1.1, p2.1, p3.1, t),
+                ));
             }
         }
         pts.push(*ROUTE.last().unwrap_or(&(0.0, 0.0)));
@@ -1219,7 +2277,11 @@ impl Route {
             acc += ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
             cum.push(acc);
         }
-        Self { pts, cum, length: acc }
+        Self {
+            pts,
+            cum,
+            length: acc,
+        }
     }
 
     fn point_at(&self, dist: f64) -> (f64, f64) {
@@ -1254,7 +2316,12 @@ fn camera_from_route(terrain: &WorldTerrain, route: &Route, dist: f64) -> Camera
     Camera::look_at(eye, target, 65f32.to_radians())
 }
 
-pub fn run_capture(cli: &Cli, view_names: &[String], out: &std::path::Path, warmup: u32) -> Result<(), String> {
+pub fn run_capture(
+    cli: &Cli,
+    view_names: &[String],
+    out: &std::path::Path,
+    warmup: u32,
+) -> Result<(), String> {
     let (w, h) = cli.size.unwrap_or((1280, 800));
     let mut settings = terrain_render_settings(cli.preset.unwrap_or(QualityPreset::High));
     if let Some(d) = cli.debug_view {
@@ -1277,11 +2344,16 @@ pub fn run_capture(cli: &Cli, view_names: &[String], out: &std::path::Path, warm
             .iter()
             .find(|v| v.name == name.as_str())
             .ok_or_else(|| format!("unknown view '{name}' (see --list-views)"))?;
-        let cam = scene.select_view(name).ok_or_else(|| format!("unknown view '{name}' (see --list-views)"))?;
+        let cam = scene
+            .select_view(name)
+            .ok_or_else(|| format!("unknown view '{name}' (see --list-views)"))?;
         let focus = WorldPos::from_vec3(cam.pos);
         let stats = scene.prewarm(&mut renderer, focus, Duration::from_secs(6));
         let mesh_stats = scene.pool.mesh_stats();
-        println!("  terrain {name}: {} active tiles, {} uploaded, {} reused, {} evicted", stats.active_tiles, mesh_stats.allocated, mesh_stats.reused, scene.pool.total_evictions);
+        println!(
+            "  terrain {name}: {} active tiles, {} uploaded, {} reused, {} evicted",
+            stats.active_tiles, mesh_stats.allocated, mesh_stats.reused, scene.pool.total_evictions
+        );
         for _ in 0..warmup {
             step.advance(0.0);
             scene.tick();
@@ -1290,6 +2362,24 @@ pub fn run_capture(cli: &Cli, view_names: &[String], out: &std::path::Path, warm
         scene.reset_history();
         let t = step.sim_time() as f32;
         let dt = step.dt();
+        // Settle multi-bounce GI before the stills (bounded loop so captures always show settled probe light).
+        let t_gi = Instant::now();
+        let mut gi_iters = 0u32;
+        loop {
+            let f = scene.frame(&mut renderer, cam, 1.0, t, dt);
+            let _ = renderer.render_to_rgba8(&f);
+            gi_iters += 1;
+            if !renderer.gi_pending() || gi_iters >= 40 || t_gi.elapsed().as_secs_f32() >= 3.0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        println!(
+            "  gi {name}: {} iterations ({:.2}s, pending {})",
+            gi_iters,
+            t_gi.elapsed().as_secs_f32(),
+            renderer.gi_pending()
+        );
         for _ in 0..cli.converge.max(1) {
             let f = scene.frame(&mut renderer, cam, 1.0, t, dt);
             let _ = renderer.render_to_rgba8(&f);
@@ -1327,7 +2417,11 @@ pub fn run_capture(cli: &Cli, view_names: &[String], out: &std::path::Path, warm
             let (fwd_x, fwd_z) = (dx / len, dz / len);
             let (mut wx, mut wz) = view_def.eye_xz;
             let target_h = terrain.sample_height(view_def.target_xz.0, view_def.target_xz.1);
-            let target = Vec3::new(view_def.target_xz.0 as f32, target_h + view_def.target_dy, view_def.target_xz.1 as f32);
+            let target = Vec3::new(
+                view_def.target_xz.0 as f32,
+                target_h + view_def.target_dy,
+                view_def.target_xz.1 as f32,
+            );
             for k in 0..motion_frames {
                 let (cam_k, t_k) = if k == 0 {
                     (cam, t)
@@ -1339,7 +2433,11 @@ pub fn run_capture(cli: &Cli, view_names: &[String], out: &std::path::Path, warm
                     let eye_h = terrain.sample_height(wx, wz);
                     let eye = Vec3::new(wx as f32, eye_h + view_def.eye_dy, wz as f32);
                     let cam_k = Camera::look_at(eye, target, view_def.fov_deg.to_radians());
-                    scene.prewarm(&mut renderer, WorldPos::from_vec3(cam_k.pos), Duration::from_secs(2));
+                    scene.prewarm(
+                        &mut renderer,
+                        WorldPos::from_vec3(cam_k.pos),
+                        Duration::from_secs(2),
+                    );
                     (cam_k, step.sim_time() as f32)
                 };
                 let px_k = {
@@ -1373,7 +2471,11 @@ pub fn run_bench(cli: &Cli, seconds: f32) -> Result<(), String> {
     let mut scene = TerrainScene::new(&mut renderer, cli.time_of_day.unwrap_or(10.0));
     let target = renderer.device().create_texture(&wgpu::TextureDescriptor {
         label: Some("terrain bench target"),
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -1399,10 +2501,20 @@ pub fn run_bench(cli: &Cli, seconds: f32) -> Result<(), String> {
     for fi in 0..total {
         let k = fi.saturating_sub(WARMUP_FRAMES);
         // Warm up only the starting point (camera held at route distance 0); then stream live while flying.
-        let route_seconds = if fi < WARMUP_FRAMES { 0.0 } else { k as f32 * nocturne_core::SIM_DT };
+        let route_seconds = if fi < WARMUP_FRAMES {
+            0.0
+        } else {
+            k as f32 * nocturne_core::SIM_DT
+        };
         let cam = scene.bench_camera(route_seconds);
         let t0 = Instant::now();
-        let frame = scene.frame(&mut renderer, cam, 1.0, route_seconds, nocturne_core::SIM_DT);
+        let frame = scene.frame(
+            &mut renderer,
+            cam,
+            1.0,
+            route_seconds,
+            nocturne_core::SIM_DT,
+        );
         let stats = renderer.render(&frame, &view);
         let ms = if pipelined {
             submitted += 1;
@@ -1436,9 +2548,21 @@ pub fn run_bench(cli: &Cli, seconds: f32) -> Result<(), String> {
         renderer.wait_idle();
     }
     let errs = gpu.errors();
-    let active_avg = if active_n > 0 { active_sum / active_n as f64 } else { 0.0 };
-    let foliage_mesh_avg = if active_n > 0 { foliage_mesh_sum / active_n as f64 } else { 0.0 };
-    let impostor_avg = if active_n > 0 { impostor_sum / active_n as f64 } else { 0.0 };
+    let active_avg = if active_n > 0 {
+        active_sum / active_n as f64
+    } else {
+        0.0
+    };
+    let foliage_mesh_avg = if active_n > 0 {
+        foliage_mesh_sum / active_n as f64
+    } else {
+        0.0
+    };
+    let impostor_avg = if active_n > 0 {
+        impostor_sum / active_n as f64
+    } else {
+        0.0
+    };
     let mesh_stats = scene.pool.mesh_stats();
     let extra = format!(
         "\"terrain_streaming\": {{\"active_tiles_avg\": {:.1}, \"tiles_uploaded\": {}, \"tiles_reused\": {}, \"tiles_evicted\": {}, \"origin_shifts\": {}, \"mesh_pool_count\": {}, \"peak_upload_ms\": {:.3}}}, \"foliage\": {{\"tiles_cached\": {}, \"mesh_instances_avg\": {:.1}, \"impostor_instances_avg\": {:.1}, \"grass_blades\": {}, \"grass_rebuilds\": {}, \"impostor_species\": {}}}",
@@ -1456,7 +2580,18 @@ pub fn run_bench(cli: &Cli, seconds: f32) -> Result<(), String> {
         scene.grass_rebuilds,
         scene.impostor_species
     );
-    println!("{}", rec.json_with_extra(&gpu.info.name, &settings, (w, h), render_size, seconds, false, &extra));
+    println!(
+        "{}",
+        rec.json_with_extra(
+            &gpu.info.name,
+            &settings,
+            (w, h),
+            render_size,
+            seconds,
+            false,
+            &extra
+        )
+    );
     if errs > 0 {
         return Err(format!("{errs} wgpu errors during bench"));
     }
@@ -1468,9 +2603,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn view_names_are_unique_and_include_all_twelve_shots() {
+    fn view_names_are_unique_and_include_all_sixteen_shots() {
         let names: Vec<&str> = VIEWS.iter().map(|v| v.name).collect();
-        assert_eq!(names.len(), 12);
+        assert_eq!(names.len(), 16);
         for (i, a) in names.iter().enumerate() {
             for b in &names[i + 1..] {
                 assert_ne!(a, b);
@@ -1489,6 +2624,10 @@ mod tests {
             "grassland_low",
             "desert_close",
             "mountain_pines",
+            "village_exterior",
+            "village_lane",
+            "cottage_interior",
+            "forest_canopy",
         ] {
             assert!(names.contains(&want), "missing view {want}");
         }
@@ -1507,23 +2646,42 @@ mod tests {
             ("mountain_pines", BiomeKind::Mountains),
         ];
         for (name, biome) in expected {
-            let v = VIEWS.iter().find(|v| v.name == name).expect("close-up view present");
+            let v = VIEWS
+                .iter()
+                .find(|v| v.name == name)
+                .expect("close-up view present");
             let s = terrain.sample_biome(v.eye_xz.0, v.eye_xz.1);
-            assert_eq!(s.dominant, biome, "{name} eye sits in {:?}, expected {biome:?}", s.dominant);
+            assert_eq!(
+                s.dominant, biome,
+                "{name} eye sits in {:?}, expected {biome:?}",
+                s.dominant
+            );
             assert_eq!(s.road_blend, 0.0, "{name} eye is on a road");
             assert_eq!(s.water_depth, 0.0, "{name} eye is underwater");
-            let tile = WorldPos::new(v.eye_xz.0, 0.0, v.eye_xz.1).tile_coord(terrain.config().tile_size);
+            let tile =
+                WorldPos::new(v.eye_xz.0, 0.0, v.eye_xz.1).tile_coord(terrain.config().tile_size);
             let scattered = scatter_tile(tile, &terrain, &bp);
-            assert!(!scattered.instances.is_empty(), "{name} tile has no scattered foliage");
+            assert!(
+                !scattered.instances.is_empty(),
+                "{name} tile has no scattered foliage"
+            );
             let g = bp.sample_grass_at(&terrain, v.eye_xz.0, v.eye_xz.1);
             if biome != BiomeKind::Desert {
-                assert!(g.density > 0.25, "{name} ground grass density {} too low", g.density);
+                assert!(
+                    g.density > 0.25,
+                    "{name} ground grass density {} too low",
+                    g.density
+                );
             }
         }
         // Grassland close-up is a full-density meadow.
         let gv = VIEWS.iter().find(|v| v.name == "grassland_low").unwrap();
         let gg = bp.sample_grass_at(&terrain, gv.eye_xz.0, gv.eye_xz.1);
-        assert!(gg.density > 0.8, "grassland_low grass density {}", gg.density);
+        assert!(
+            gg.density > 0.8,
+            "grassland_low grass density {}",
+            gg.density
+        );
     }
 
     #[test]
@@ -1531,8 +2689,16 @@ mod tests {
         use nocturne_foliage::{scatter_tile, test_ground_foliage, FoliageClass};
         let terrain = WorldTerrain::new(TerrainConfig::default());
         let bp = test_ground_foliage(42);
-        for name in ["forest_floor", "grassland_low", "desert_close", "mountain_pines"] {
-            let v = VIEWS.iter().find(|v| v.name == name).expect("close-up view present");
+        for name in [
+            "forest_floor",
+            "grassland_low",
+            "desert_close",
+            "mountain_pines",
+        ] {
+            let v = VIEWS
+                .iter()
+                .find(|v| v.name == name)
+                .expect("close-up view present");
             let cam = v.camera(&terrain);
             let fwd = cam.forward();
             let flen = (fwd.x * fwd.x + fwd.z * fwd.z).sqrt().max(1e-6);
@@ -1543,7 +2709,9 @@ mod tests {
                 for tx in (eye_tile.tx - 1)..=(eye_tile.tx + 1) {
                     let tile = scatter_tile(TileCoord::new(tx, tz), &terrain, &bp);
                     for inst in &tile.instances {
-                        let Some(rule) = bp.species(inst.species) else { continue };
+                        let Some(rule) = bp.species(inst.species) else {
+                            continue;
+                        };
                         if rule.class != FoliageClass::Tree {
                             continue;
                         }
@@ -1575,9 +2743,19 @@ mod tests {
         for v in VIEWS {
             let cam = v.camera(&terrain);
             let gh = terrain.sample_height(cam.pos.x as f64, cam.pos.z as f64);
-            assert!(cam.pos.y >= gh + 1.0, "{} eye y {} below ground {}", v.name, cam.pos.y, gh);
+            assert!(
+                cam.pos.y >= gh + 1.0,
+                "{} eye y {} below ground {}",
+                v.name,
+                cam.pos.y,
+                gh
+            );
             let target_dir = (v.target_xz.0 as f32, v.target_xz.1 as f32);
-            assert!((target_dir.0 - cam.pos.x).abs() + (target_dir.1 - cam.pos.z).abs() > 1.0, "{} coincident eye/target", v.name);
+            assert!(
+                (target_dir.0 - cam.pos.x).abs() + (target_dir.1 - cam.pos.z).abs() > 1.0,
+                "{} coincident eye/target",
+                v.name
+            );
             assert!(cam.forward().is_finite());
         }
     }
@@ -1594,13 +2772,20 @@ mod tests {
             "assets/plants/blue-agave/blue-agave-41.glb",
         ] {
             let path = root.join(rel);
-            let model = load_glb_file(&path).unwrap_or_else(|e| panic!("{} failed to load: {e}", path.display()));
+            let model = load_glb_file(&path)
+                .unwrap_or_else(|e| panic!("{} failed to load: {e}", path.display()));
             let tris: usize = model.parts.iter().map(|p| p.mesh.triangle_count()).sum();
             assert!(tris > 0, "{rel} has zero triangles");
             let bounds = model_bounds(&model);
             let finite = bounds.min.is_finite() && bounds.max.is_finite();
             assert!(finite, "{rel} has non-finite bounds: {:?}", bounds);
-            println!("{rel}: {} parts, {} materials, {tris} tris, bounds {:?}..{:?}", model.parts.len(), model.materials.len(), bounds.min, bounds.max);
+            println!(
+                "{rel}: {} parts, {} materials, {tris} tris, bounds {:?}..{:?}",
+                model.parts.len(),
+                model.materials.len(),
+                bounds.min,
+                bounds.max
+            );
         }
     }
 
@@ -1610,7 +2795,11 @@ mod tests {
         let terrain = WorldTerrain::new(TerrainConfig::default());
         let scene_terrain = &terrain;
         let route = Route::new();
-        assert!(route.length > 650.0 && route.length < 900.0, "route length {}", route.length);
+        assert!(
+            route.length > 650.0 && route.length < 900.0,
+            "route length {}",
+            route.length
+        );
         let mut kinds = std::collections::HashSet::new();
         for i in 0..=40 {
             let dist = 720.0 * i as f64 / 40.0;
@@ -1618,18 +2807,100 @@ mod tests {
             kinds.insert(terrain.sample_biome(x, z).dominant);
             let cam = camera_from_route(scene_terrain, &route, dist);
             let gh = terrain.sample_height(cam.pos.x as f64, cam.pos.z as f64);
-            assert!((cam.pos.y - (gh + 60.0)).abs() < 0.05, "camera height off route at {dist}");
+            assert!(
+                (cam.pos.y - (gh + 60.0)).abs() < 0.05,
+                "camera height off route at {dist}"
+            );
         }
-        assert!(kinds.contains(&BiomeKind::ProvingGround), "route biomes: {kinds:?}");
-        assert!(kinds.len() >= 3, "expected several biomes along the route, got {kinds:?}");
+        assert!(
+            kinds.contains(&BiomeKind::ProvingGround),
+            "route biomes: {kinds:?}"
+        );
+        assert!(
+            kinds.len() >= 3,
+            "expected several biomes along the route, got {kinds:?}"
+        );
     }
 
+    #[test]
+    fn village_site_is_gentle_grounded_and_clearing_keeps_cottages_clear() {
+        use nocturne_foliage::{scatter_tile, test_ground_foliage};
+        use nocturne_terrain::TerrainConfig;
+        let terrain = WorldTerrain::new(TerrainConfig::default());
+        let bp = test_ground_foliage(42);
+        for (i, p) in COTTAGES.iter().enumerate() {
+            let (wx, wz) = cottage_center(p);
+            let (s, c) = p.yaw.sin_cos();
+            let hx = p.spec.width_m * 0.5 + 0.30;
+            let hz = p.spec.depth_m * 0.5 + 0.30;
+            let mut hmin = f32::INFINITY;
+            let mut hmax = f32::NEG_INFINITY;
+            for (sx, sz) in [(hx, hz), (-hx, hz), (hx, -hz), (-hx, -hz)] {
+                let rx = wx + (sx * c + sz * s) as f64;
+                let rz = wz + (-sx * s + sz * c) as f64;
+                let h = terrain.sample_height(rx, rz);
+                hmin = hmin.min(h);
+                hmax = hmax.max(h);
+            }
+            let base = cottage_base_y(&terrain, p);
+            assert!(
+                hmin - (base - 1.0) > -0.05,
+                "cottage {i} floating corner: min {hmin} base-1 {}",
+                base - 1.0
+            );
+            assert!(
+                hmax <= base && base - hmax < 0.08,
+                "cottage {i} sits below terrain"
+            );
+            let b = terrain.sample_biome(wx, wz);
+            assert!(
+                b.road_blend == 0.0 && b.dirt_track_blend == 0.0 && b.water_depth == 0.0,
+                "cottage {i} on road/water"
+            );
+            let n = terrain.sample_normal(wx, wz, 2.0);
+            let slope = n.y.clamp(-1.0, 1.0).acos().to_degrees();
+            assert!(slope < 12.0, "cottage {i} slope {slope:.1} deg");
+        }
+        assert!(hamlet_grass_excluded(
+            cottage_center(&COTTAGES[0]).0,
+            cottage_center(&COTTAGES[0]).1
+        ));
+        assert!(!hamlet_grass_excluded(
+            HAMLET_CENTER.0 - 40.0,
+            HAMLET_CENTER.1
+        ));
+        // Foliage scatter clears the hamlet radius but forest remains nearby.
+        let mut trees_near = 0;
+        let tile = WorldPos::new(FOREST_CANOPY_CENTER.0, 0.0, FOREST_CANOPY_CENTER.1)
+            .tile_coord(terrain.config().tile_size);
+        for tz in (tile.tz - 1)..=(tile.tz + 1) {
+            for tx in (tile.tx - 1)..=(tile.tx + 1) {
+                let st = scatter_tile(TileCoord::new(tx, tz), &terrain, &bp);
+                for inst in &st.instances {
+                    if let Some(rule) = bp.species(inst.species) {
+                        if rule.class == FoliageClass::Tree {
+                            let dx = inst.world_pos.x - FOREST_CANOPY_CENTER.0;
+                            let dz = inst.world_pos.z - FOREST_CANOPY_CENTER.1;
+                            if dx * dx + dz * dz < 35.0 * 35.0 {
+                                trees_near += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            trees_near >= 10,
+            "forest_canopy view has only {trees_near} nearby trees"
+        );
+    }
 
-
-
-
-
-
-
+    #[test]
+    fn legacy_views_catalog_remains_described() {
+        assert!(!crate::views::VIEWS.is_empty());
+        for view in crate::views::VIEWS {
+            assert!(!view.name.is_empty() && !view.about.is_empty(), "view {} lost its description", view.name);
+        }
+    }
 
 }

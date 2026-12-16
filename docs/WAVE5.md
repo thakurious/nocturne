@@ -6,8 +6,8 @@ Following the owner's decisions in `docs/ENGINE_REVIEW.md` (15 Dec 2026):
 - **Target:** any 3D genre (RPG, open world, FPS, driving, etc.), high-detail grounded realism, agent-drivable and checkable without a screen, optimised for integrated and handheld GPUs (High preset upscaled from ~80%, Ultra native), Linux + Windows + macOS (`wgpu::Backends::PRIMARY` with capability checks and fallbacks).
 - **Deferred (out of scope for Wave 5):** sound recordings/new synthesis system (later), multiplayer/co-op (5.8 deferred), 2D toolkit (later).
 
-`R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
-Backup bare repo: `/data/nocturne.git`. Tar snapshot before wave 5: `/data/kestrel-scratch/backups/pre-wave5-2026-12-15.tar`.
+`R` = `/data/nocturne` (standalone 100% Kestrel-free engine repo; Kestrel Range showcase lives separately in `/data/kestrel-range`).
+Backup bare repos: `/data/nocturne.git` (engine) and `/data/kestrel-range.git` (showcase game). Tar snapshot before wave 5: `/data/kestrel-scratch/backups/pre-wave5-2026-12-15.tar`.
 
 ## 1. Completed opening steps (orchestrator, 15 Dec 2026)
 
@@ -66,12 +66,12 @@ Strict anti-flicker & optimization gates: mip alpha-coverage preservation (no di
 | W5-9f/9g | Procedural 4-layer botanical fountain-fan fine grass tuft cards (mip alpha-coverage preserved, ~4.6M fine blades) + physically grounded linear PBR chlorophyll colors harmonized with ferns & terrain | `docs/wave5/W5-9g-botanical-grass-tufts-and-pbr-color.md` | done (`e875b0c`, 90.3 FPS @ 1920×1200, superseded by W5-9h–9j) |
 | W5-9h–9j | *Ghost of Tsushima*–style pure smooth 7-vertex quadratic Bézier grass: dual-ring frustum-biased toroidal rings (Ring 0 ~336 blades/m² 2-tier under-carpet + crest, Ring 1 60.7 m reach, full-height stochastic handoff, seamless terrain horizon melt), sign-aligned ribbons + AA width floor, alpine snow-onset fade, and disabling Kestrel's desert-dust overlay on multi-biome terrain | `docs/wave5/W5-9j-seamless-ring-handoff-and-horizon-melt.md` | done (232 tests, 0 wgpu errors; AC 73.95 FPS / battery 15 W 46.2 FPS @ 1920×1200 High DRS-off) |
 
-### Batch 4 (Planned — Upscaling, 24h Dynamic World/Interior Lighting, World, Facade, Nav & CLI)
+### Batch 4 (In progress — Upscaling, 24h Dynamic World/Interior Lighting, World, Facade, Nav & CLI)
 | ID | Task | Notes |
 |---|---|---|
-| W5-10 | Temporal upscaling (High preset ~80% → 1920×1200) + pass-budget shrink (AO/clouds/post) | Measured with `--ab` bench + FLIP comparison |
-| W5-10b | Dynamic 24-hour World, Forest & Interior Lighting (zero per-house baking) + Fantasy Village Proof | Engine part (`nocturne_render` + `nocturne_procgen`): terrain-following / origin-shifting relightable `GiVolume` with DDGI thin-wall leak guard, shadow-casting local point/spot light atlas, forest canopy sky-occlusion proxies, `ambient_irradiance` + `eval_local_lights` in `grass.wgsl` & `impostor.wgsl`, plus generic procedural cottage/timber/lantern building blocks. Proof part (`terrainscene`): a cozy Lord of the Rings–inspired hillside village (stone-and-timber cottages with enterable interiors, windows, cobble lane, lanterns, well) on the 5×5 km test ground, verified visually across a 24-hour sweep (06:30 dawn, 12:00 noon, 17:30 dusk, 23:00 night) from village exterior, cottage interior, and forest canopy views. |
-| W5-11 | `nocturne_world` + `nocturne` facade crate + `nocturne` CLI (ROADMAP 5.9) + tiled navmesh (`navmesh-rs`, ROADMAP 5.5) | Games link only `nocturne`. Incorporates Wave 5 engine-framework patterns inspired by `Tristan578/project-forge`: unified typed JSON command/event bus (`handle_command` style) with strict finite/range validation and actionable error responses; automated architecture-boundary gate ensuring zero `kestrel*` leakage into `engine/`; honest capability matrix separating real end-to-end `proven` features (no mocked substitutions) from `partial`/`planned`; schema-checked CLI/API docs. |
+| W5-10 | Temporal upscaling (High preset `0.80` → 1920×1200, Ultra native `1.0`) + pass-budget shrink (`clouds` 1/3 res Medium, cached `gtao`/`clouds` bind groups, bloom/debug fixes) | **done** (0 warnings, PSNR 33.35 dB / MAE 1.91 vs native 1.0, `clouds` -75% to 0.32 ms, `gtao` -36%, +19.2% FPS on battery) |
+| W5-10b | Dynamic 24-hour World, Forest & Interior Lighting (zero per-house baking) + LotR-inspired Hillside Village Proof (`nocturne_procgen::arch`, terrain-following GI, DDGI `.a` thin-wall clearance leak guard, `set_lighting_focus` for top-down/isometric, grass & impostor GI + local lights) | **done** (224 tests, 0 warnings, 0 wgpu errors, **83.50 FPS** @ 1920×1200 High DRS-off with 15 live lights; 16-shot 24h sweep 06:30/12:00/17:30/23:00 verified) |
+| W5-11 | `nocturne_world` + `nocturne` facade crate + `nocturne` CLI (ROADMAP 5.9) + tiled navmesh (`nocturne_ai`, ROADMAP 5.5) + `check_arch.py` + `CAPABILITY_MATRIX.md` | **in progress** — games link only `nocturne`; incorporates `project-forge` typed JSON command/event bus + strict validation + architecture gate + honest capability matrix |
 
 ## 4. Future Exploration & External Reference Repos
 

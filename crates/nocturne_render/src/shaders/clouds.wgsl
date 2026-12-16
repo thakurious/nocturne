@@ -1,10 +1,10 @@
 // clouds.wgsl: volumetric cumulus, Medium/High only (Low/Off stay cirrus-only, see sky.wgsl).
 // OWNER: atmosphere engineer. docs/references/atmosphere-clouds-desert.md 3.3.
-// cs_clouds: one compute dispatch per frame at a fixed half-render-resolution buffer (reduced cost; temporal
-// stability comes from the engine's existing TAA resolve, which runs AFTER this composites into scene_color
-// (frame order step 8 clouds -> step 10 TAA) -- a per-frame IGN jitter on the march start plus TAA's own
-// history accumulation stands in for a dedicated half-res history/EMA buffer (a deliberate scope cut from the
-// brief's own temporal-reprojection scheme; see the final report).
+// cs_clouds: one compute dispatch per frame at a quality-scaled buffer (Medium = 1/3 render size, High =
+// 1/2; reduced cost; temporal stability comes from the engine's existing TAA resolve, which runs AFTER this
+// composites into scene_color (frame order step 8 clouds -> step 10 TAA) -- a per-frame IGN jitter on the
+// march start plus TAA's own history accumulation stands in for a dedicated low-res history/EMA buffer (a
+// deliberate scope cut from the brief's own temporal-reprojection scheme; see the final report).
 // fs_clouds_composite: fullscreen triangle, bilinear-upsamples the low-res buffer onto scene_color, masked by
 // full-resolution depth (clouds are always behind terrain) and the viewmodel's compressed depth range.
 #ifdef KERNEL_CLOUDS_COMPUTE
@@ -95,12 +95,14 @@ fn powder(od: f32, view_sun: f32) -> f32 {
     return mix(1.0, p, clamp(1.0 - view_sun * 0.5 - 0.5, 0.0, 1.0));
 }
 
-// Light march toward the sun/moon: 3 exponentially-growing steps, cheap density only (shape, no detail).
+// Light march toward the sun/moon: exponentially-growing steps (2 at Medium, 3 at High), cheap density only
+// (shape, no detail).
 fn light_transmittance(p_km: vec3f, dir: vec3f) -> f32 {
     var od = 0.0;
     let dists_km = array<f32, 3>(0.03, 0.12, 0.35);
+    let n_steps = clamp(u32(cu.params.y), 1u, 3u);
     var prev = 0.0;
-    for (var i = 0; i < 3; i = i + 1) {
+    for (var i = 0u; i < n_steps; i = i + 1u) {
         let t = dists_km[i];
         let seg = t - prev;
         prev = t;
@@ -123,7 +125,9 @@ fn cs_clouds(@builtin(global_invocation_id) gid: vec3u) {
     let far_pt = far_h.xyz / far_h.w;
     let cam = cu.camera_pos_r.xyz;
     let dir = normalize(far_pt - cam);
-    if (dir.y <= 0.001) {
+    // Horizon early-out before any boundary math or 3D noise fetches: rays at/below the horizon can never
+    // hit the cloud slab, so most of the lower screen costs only this branch.
+    if (dir.y <= 0.005) {
         textureStore(cloud_out, vec2i(gid.xy), vec4f(0.0, 0.0, 0.0, 1.0));
         return;
     }

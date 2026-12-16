@@ -188,7 +188,8 @@ vsync (by the app). Present but unused (their passes come later): shadows.*, gta
 
 | | Low | Medium | High | Ultra |
 |---|---|---|---|---|
-| render_scale | 1.0 (native) | 1.0 | 1.0 | 1.0 (dynamic res allowed) |
+| render_scale / upscaler | 1.0 (native) / temporal | 0.80 / temporal | 0.80 / temporal | 1.0 (native) / temporal |
+| sharpen / drs_min_scale | 0.5 / 0.60 | 0.38 / 0.60 | 0.36 / 0.65 | 0.20 / 0.85 |
 | lod_bias / parallax / aniso / texture_detail | 0.6 / off / 4x / -1 mip | 0.85 / offset / 8x / full | 1.0 / POM / 16x / full | 1.4 / POM / 16x / full |
 | shadows | 1024 x2 @80 m | 2048 x3 @110 | 2048 x4 @150 | 4096 x4 @220 |
 | gtao, contact, gi, vol fog, ssr | off | low, off, off, low, off | medium, low, low, medium, low | high, high, medium, high, high |
@@ -392,3 +393,30 @@ Modules (`crates/nocturne_render/src/`):
   `renderer::tests::gpu_impostor_bake_orientation_lighting_silhouette_and_batching` verifies grid 3/64 and grid 5/128
   metadata/VRAM, upright green-above-brown orientation, ±25% silhouette match at azimuths 0/90/210 and elevation 35,
   noon vs dusk luminance change, byte-stable renderer state across baking, and 50 instances in 1 draw call.
+
+## W5-10: High preset temporal upscaling & pass-budget shrink
+
+- **High preset (`settings.rs`)**: renders at `render_scale = 0.80` (1536x960 -> 64% pixel shading cost at
+  1920x1200) and reconstructs to display resolution through `Upscaler::Temporal` (TAAU-lite) with
+  `sharpen = 0.36`, `drs_min_scale = 0.65`. **Ultra** stays native (`render_scale = 1.0`, `sharpen = 0.20`,
+  `drs_min_scale = 0.85`). Medium also upsamples temporally (`0.80`, sharpen `0.38`, `drs_min = 0.60`);
+  Low stays native (`1.0`) because its heavy passes are off. The temporal jitter sequence scales with the
+  render/display ratio (`jitter_len(0.80, true) == 13`, native `8`).
+- **TAAU-lite (`passes/taa.rs`, `shaders/taa.wgsl`)**: history lives at output size; the resolve samples
+  `hdr[0]` at render size with the jittered 3x3 kernel centred on output pixel footprints, uses weighted
+  moments for variance clipping, and shortens history across depth discontinuities so thin grass tips and
+  dark tree silhouettes against bright sky stay crisp instead of shimmering or halo-ing.
+- **Clouds quality scaling (`passes/clouds.rs`, `shaders/clouds.wgsl`)**: `CloudsPass` tracks
+  `(render_size, quality)` and picks the cloud buffer resolution per tier: `Medium` (used by High) raymarches
+  at `render_size / 3` with 14 primary + 2 light steps; `High`/Ultra uses `render_size / 2` with 28 + 3
+  steps. Rays below the horizon (`ray_dir.y <= 0.005`) early-out before any noise fetch, and the composite
+  bind group + compute bind group are cached (rebuilt only when target/cloud views change), with zero
+  per-frame allocations.
+- **GTAO (`passes/gtao.rs`)**: compute bind groups are cached keyed on target/resource view identity
+  (rebuilt only on resize/render-scale change); the dead `stub` field warning is fixed and the pass runs at
+  the 0.80 render size (768x480 half-res at 1920x1200).
+- **Post (`passes/post.rs`)**: bloom pyramid and exposure metering work at `render_scale = 0.80`
+  (validated for 1536x960 and 1920x1200). When temporal upscaling feeds an output-resolution image, the
+  low-frequency bloom/meter chain runs at render resolution (`hdr[0]`) to save pixels; debug views bypass
+  the spatial upscaler and sample the render-resolution buffer with a nearest sampler so per-pixel
+  diagnostics (screen-door dither, normals, IDs) stay texel-exact.

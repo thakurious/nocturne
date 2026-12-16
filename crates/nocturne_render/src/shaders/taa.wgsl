@@ -66,34 +66,11 @@ fn clip_to_box(bmin: vec3f, bmax: vec3f, h: vec3f) -> vec3f {
     return select(h, centre + v / m, m > 1.0);
 }
 
-// Catmull-Rom 5-tap history fetch (corner taps dropped), filtered in the weighted space. Returns weighted-YCoCg and the
-// bilinear alpha (sample count) is read separately from the nearest texel.
-fn sample_history(uv: vec2f) -> vec3f {
-    let size = P.out_size.xy;
-    let pos = uv * size;
-    let centre = floor(pos - 0.5) + 0.5;
-    let f = pos - centre;
-    let f2 = f * f;
-    let f3 = f2 * f;
-    let w0 = -0.5 * f3 + f2 - 0.5 * f;
-    let w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
-    let w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
-    let w3 = 0.5 * f3 - 0.5 * f2;
-    let w12 = w1 + w2;
-    let tc12 = (centre + w2 / w12) * P.out_size.zw;
-    let tc0 = (centre - 1.0) * P.out_size.zw;
-    let tc3 = (centre + 2.0) * P.out_size.zw;
-    let wa = w12.x * w0.y;
-    let wb = w0.x * w12.y;
-    let wc = w12.x * w12.y;
-    let wd = w3.x * w12.y;
-    let we = w12.x * w3.y;
-    var acc = to_t(textureSampleLevel(hist_tex, hist_samp, vec2f(tc12.x, tc0.y), 0.0).rgb) * wa;
-    acc += to_t(textureSampleLevel(hist_tex, hist_samp, vec2f(tc0.x, tc12.y), 0.0).rgb) * wb;
-    acc += to_t(textureSampleLevel(hist_tex, hist_samp, tc12, 0.0).rgb) * wc;
-    acc += to_t(textureSampleLevel(hist_tex, hist_samp, vec2f(tc3.x, tc12.y), 0.0).rgb) * wd;
-    acc += to_t(textureSampleLevel(hist_tex, hist_samp, vec2f(tc12.x, tc3.y), 0.0).rgb) * we;
-    return acc / (wa + wb + wc + wd + we);
+// Bilinear history fetch (one hardware-filtered tap, returning raw RGBA so the alpha sample count comes
+// for free). History is already at output resolution so the reprojection offset is small; doing the
+// weighted-YCoCg conversion once after filtering is much cheaper than five Catmull converts per pixel.
+fn sample_history(uv: vec2f) -> vec4f {
+    return textureSampleLevel(hist_tex, hist_samp, uv, 0.0);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -121,6 +98,19 @@ fn taa_resolve(@builtin(global_invocation_id) gid: vec3u) {
     var bmax = vec3f(-1e9);
     let beta = P.cfg1.z;
     let native = P.flags.y != 0u;
+    // Separable Gaussian reconstruction weights for upscaling (3 x-weights + 3 y-weights instead of
+    // nine 2D exp2 calls per output pixel). Native mode uses the precomputed uniform table.
+    var wxs = array<f32, 3>(0.0, 0.0, 0.0);
+    var wys = array<f32, 3>(0.0, 0.0, 0.0);
+    if (!native) {
+        let frac = rho - vec2f(q0);
+        for (var a = -1; a <= 1; a++) {
+            let df = f32(a) - frac;
+            let e = exp2(-2.29 * 1.4427 * df * df * beta);
+            wxs[a + 1] = e.x;
+            wys[a + 1] = e.y;
+        }
+    }
     for (var j = -1; j <= 1; j++) {
         for (var i = -1; i <= 1; i++) {
             let qr = q0 + vec2i(i, j);
@@ -129,32 +119,38 @@ fn taa_resolve(@builtin(global_invocation_id) gid: vec3u) {
             let k = u32((j + 1) * 3 + (i + 1));
             var w = P.wk[k / 4u][k % 4u];
             if (!native) {
-                let dd = vec2f(qr) - rho;
-                w = exp2(-2.29 * 1.4427 * dot(dd, dd) * beta);
+                w = wxs[i + 1] * wys[j + 1];
             }
             cur += t * w;
             wsum += w;
-            m1 += t;
-            m2 += t * t;
+            m1 += t * w;
+            m2 += t * t * w;
             bmin = min(bmin, t);
             bmax = max(bmax, t);
         }
     }
-    // Nearest-depth tap for velocity dilation: centre + 4 neighbours (cross).
+    // Nearest-depth tap for velocity dilation: centre + 4 neighbours (cross). Also track the far end of the
+    // same cross so high-contrast silhouettes (dark tree against bright sky) can shorten temporal history
+    // instead of ringing / halo-ing across the edge.
     var near_d = -1.0;
+    var near_min_d = 2.0;
     var near_q = q0;
     for (var n = 0; n < 5; n++) {
         let off = select(select(vec2i(1, 0), vec2i(-1, 0), n == 1), select(vec2i(0, 1), vec2i(0, -1), n == 3), n >= 2);
         let q = clamp(q0 + select(off, vec2i(0), n == 4), vec2i(0), rsz - vec2i(1));
         let d = textureLoad(depth_tex, q, 0);
+        near_min_d = min(near_min_d, d);
         if (d > near_d) {
             near_d = d;
             near_q = q;
         }
     }
     cur = cur / max(wsum, 1e-4);
-    let mu = m1 / 9.0;
-    let sigma = sqrt(max(m2 / 9.0 - mu * mu, vec3f(0.0)));
+    // Weighted moments: in upscaling mode the reconstruction kernel is centred on the output pixel's
+    // footprint, so the variance box hugs the actual shaded samples instead of being widened by the far
+    // ring of the 3x3 neighbourhood (which caused bright-sky bleeding around thin dark silhouettes).
+    let mu = m1 / max(wsum, 1e-4);
+    let sigma = sqrt(max(m2 / max(wsum, 1e-4) - mu * mu, vec3f(0.0)));
 
     // Velocity of the nearest surface (dilation). Sky (depth 0) has none in the buffer: reproject from camera rotation.
     var vel = textureLoad(vel_tex, near_q, 0).xy;
@@ -178,10 +174,10 @@ fn taa_resolve(@builtin(global_invocation_id) gid: vec3u) {
     var out_rgb = from_t(cur);
     var out_n = 1.0;
     if (P.flags.x != 0u && in_screen) {
-        let hraw = textureLoad(hist_tex, clamp(vec2i(uv_h * P.out_size.xy), vec2i(0), osz - vec2i(1)), 0);
-        var h = sample_history(uv_h);
-        // History is stored in the pre-exposure units of the frame that wrote it: rescale to this frame's.
-        h = to_t(from_t(h) * P.cfg0.x);
+        let hraw = sample_history(uv_h);
+        // History is stored in the pre-exposure units of the frame that wrote it: rescale to this frame's
+        // before converting to the weighted-YCoCg clipping space (single conversion, no round trip).
+        var h = to_t(hraw.rgb * P.cfg0.x);
         let gamma = select(P.cfg0.z, P.cfg1.y, is_vm);
         var bmin2 = max(mu - sigma * gamma, bmin);
         var bmax2 = min(mu + sigma * gamma, bmax);
@@ -197,6 +193,12 @@ fn taa_resolve(@builtin(global_invocation_id) gid: vec3u) {
         var n = clamp(floor(hraw.a), 1.0, P.cfg0.w);
         if (h_was_vm != is_vm) {
             n = 0.0;
+        }
+        // Depth discontinuity in the current neighbourhood (e.g. tree silhouette over sky): do not let
+        // bright/dark history bleed across the edge, which reads as a halo around hard outlines.
+        let depth_edge = near_d > 1e-7 && (near_d - near_min_d) > 0.2 * near_d;
+        if (depth_edge) {
+            n = min(n, 2.0);
         }
         // History that had to be clipped far (shading change, disocclusion): shorten the accumulation, softly.
         let moved = abs(h.x - hc.x) / (max(h.x, hc.x) + 0.02);
