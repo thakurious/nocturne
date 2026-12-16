@@ -9,11 +9,6 @@ pub enum Mode {
     Capture { views: Vec<String>, out: PathBuf, warmup: u32 },
     Bench { seconds: f32, windowed: bool },
     ListViews,
-    /// No GPU: compress the level's materials and print quality, encode time and cache behaviour.
-    BcReport,
-    /// Effects + HUD demo (docs/WAVE3.md "VERIFY BY LOOKING"): scripted `GameEvent`s and a synthetic `Snapshot`
-    /// fed to a real `kestrel_present::Presenter`, rendered through the real transparents pipeline.
-    Fx { scenario: String, out: PathBuf, warmup: u32 },
 }
 
 #[derive(Debug, Clone)]
@@ -106,10 +101,7 @@ pub const USAGE: &str = "nocturne_lab [OPTIONS]
   --capture V[,V...]             headless deterministic PNG capture of named views  (--out DIR --size WxH --warmup N --converge N)
   --bench                        scripted-route benchmark, prints one JSON object   (--seconds S --size WxH --windowed)
   --list-views                   print the named camera views
-  --bc-report                    compress the level's materials (no GPU): PSNR / angular error, encode time, cache check
-  --fx SCENARIO                  effects + HUD demo (--out DIR --size WxH --warmup N); scenarios:
-                                    firefight, explosion, sparks, sand, hud, menu-spawn, menu-sandbox, help, pause
-common: --scene level|test|water|terrain (default level)   --tex 256|512|1024|2048 (level texture size, default 512)
+common: --scene terrain|water|test (default test)
         --preset low|medium|high|ultra   --debug-view lit|albedo|normals|roughness|metallic|depth|velocity|ao|batch
         --time-of-day H   --no-vsync   --drs on|off   --pipelined (2 frames in flight)
         --exit-after FRAMES (windowed runs: quit by itself, never grabs the mouse)";
@@ -124,8 +116,8 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
 }
 
 pub fn parse(args: &[String]) -> Result<Cli, String> {
-    let mut cli = Cli { mode: Mode::Play, size: None, preset: None, debug_view: None, exit_after: None, no_vsync: false, time_of_day: None, scene_test: false, scene_terrain: false, pipelined: false, texture_size: 512, overrides: Vec::new(), ab: Vec::new(), converge: 8, seq_frames: 0, seq_yaw: 4.0 };
-    let (mut capture, mut bench, mut list, mut bc_report, mut fx) = (None::<Vec<String>>, false, false, false, None::<String>);
+    let mut cli = Cli { mode: Mode::Play, size: None, preset: None, debug_view: None, exit_after: None, no_vsync: false, time_of_day: None, scene_test: true, scene_terrain: false, pipelined: false, texture_size: 512, overrides: Vec::new(), ab: Vec::new(), converge: 8, seq_frames: 0, seq_yaw: 4.0 };
+    let (mut capture, mut bench, mut list) = (None::<Vec<String>>, false, false);
     let (mut out, mut warmup, mut seconds, mut windowed) = (PathBuf::from("captures"), 30u32, 10.0f32, false);
     let mut it = args.iter();
     let val = |it: &mut std::slice::Iter<String>, flag: &str| it.next().cloned().ok_or_else(|| format!("{flag} needs a value"));
@@ -150,8 +142,6 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             "--windowed" => windowed = true,
             "--no-vsync" => cli.no_vsync = true,
             "--list-views" => list = true,
-            "--bc-report" => bc_report = true,
-            "--fx" => fx = Some(val(&mut it, a)?),
             "--pipelined" => cli.pipelined = true,
             "--drs" => {
                 let v = val(&mut it, a)?;
@@ -168,10 +158,9 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 cli.scene_terrain = false;
                 cli.scene_test = match v.as_str() {
                     "test" => true,
-                    "level" => false,
                     "water" => { cli.overrides.push(("__scene_water".to_string(), 1.0)); false } // W4-W1
                     "terrain" => { cli.scene_terrain = true; false } // W5-3c
-                    _ => return Err(format!("unknown scene '{v}' (test|level|water|terrain)")),
+                    _ => return Err(format!("unknown scene '{v}' (test|water|terrain)")),
                 };
             }
             "--set" => {
@@ -194,10 +183,6 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
     }
     cli.mode = if list {
         Mode::ListViews
-    } else if bc_report {
-        Mode::BcReport
-    } else if let Some(scenario) = fx {
-        Mode::Fx { scenario, out, warmup }
     } else if let Some(views) = capture {
         if views.is_empty() {
             return Err("--capture needs at least one view name".into());

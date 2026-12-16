@@ -773,98 +773,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kestrel"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "glam",
- "kestrel_content",
- "kestrel_present",
- "kestrel_proto",
- "kestrel_sim",
- "kestrel_sound",
- "nocturne_ai",
- "nocturne_asset",
- "nocturne_audio",
- "nocturne_core",
- "nocturne_gameplay",
- "nocturne_physics",
- "nocturne_platform",
- "nocturne_procgen",
- "nocturne_render",
- "nocturne_trace",
- "png",
- "pollster",
- "wgpu",
- "winit",
-]
-
-[[package]]
-name = "kestrel_content"
-version = "0.1.0"
-dependencies = [
- "glam",
- "nocturne_core",
- "nocturne_procgen",
-]
-
-[[package]]
-name = "kestrel_enemies"
-version = "0.1.0"
-dependencies = [
- "glam",
- "kestrel_content",
- "kestrel_proto",
- "nocturne_ai",
- "nocturne_core",
- "nocturne_procgen",
-]
-
-[[package]]
-name = "kestrel_present"
-version = "0.1.0"
-dependencies = [
- "glam",
- "kestrel_proto",
- "nocturne_core",
- "nocturne_procgen",
- "nocturne_render",
- "nocturne_ui",
-]
-
-[[package]]
-name = "kestrel_proto"
-version = "0.1.0"
-dependencies = [
- "glam",
- "nocturne_core",
-]
-
-[[package]]
-name = "kestrel_sim"
-version = "0.1.0"
-dependencies = [
- "glam",
- "kestrel_content",
- "kestrel_enemies",
- "kestrel_proto",
- "nocturne_ai",
- "nocturne_core",
- "nocturne_physics",
- "nocturne_procgen",
-]
-
-[[package]]
-name = "kestrel_sound"
-version = "0.1.0"
-dependencies = [
- "glam",
- "kestrel_proto",
- "nocturne_audio",
- "nocturne_core",
-]
-
-[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1167,9 +1075,6 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "glam",
- "kestrel_content",
- "kestrel_present",
- "kestrel_proto",
  "nocturne_ai",
  "nocturne_app",
  "nocturne_asset",

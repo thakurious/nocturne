@@ -22,9 +22,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 def discover_crates():
     """Return {crate_name: rel_dir} for every workspace member crate."""
     patterns = [
-        os.path.join(ROOT, "engine", "crates", "*", "Cargo.toml"),
-        os.path.join(ROOT, "engine", "samples", "Cargo.toml"),
-        os.path.join(ROOT, "games", "*", "crates", "*", "Cargo.toml"),
+        os.path.join(ROOT, "crates", "*", "Cargo.toml"),
+        os.path.join(ROOT, "samples", "Cargo.toml"),
         os.path.join(ROOT, "tools", "lab", "Cargo.toml"),
         os.path.join(ROOT, "tools", "cli", "Cargo.toml"),
     ]

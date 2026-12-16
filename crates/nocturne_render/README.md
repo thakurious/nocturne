@@ -1,0 +1,394 @@
+# nocturne_render handbook
+
+The renderer takes a `RenderFrame` (borrowed description of one frame) and draws it. It does not own the window:
+`kestrel` makes the surface and hands a target view per frame; headless modes call `render_to_rgba8`.
+Read this file before touching anything. Six people extend this crate in parallel, each in their OWN files (table in section 9).
+
+Conventions: right-handed, +Y up, -Z forward, metres, linear colour, **reverse-Z infinite projection** (depth 1 = near, 0 = infinity,
+`Depth32Float`, clear 0.0, compare `Greater`). Scene colour is linear HDR `Rgba16Float`; only `post` writes the display format.
+
+## 1. Public API (src/lib.rs re-exports)
+
+```rust
+pub fn create_device(compatible_surface: Option<&wgpu::Surface>) -> Result<Gpu, String>;      // headless: None
+pub fn create_instance() -> wgpu::Instance;                                                    // windowed: instance first,
+pub fn create_device_with(instance: wgpu::Instance, surface: Option<&wgpu::Surface>) -> Result<Gpu, String>; // then surface, then this
+impl Renderer {
+  pub fn new(gpu: &Gpu, output_format: wgpu::TextureFormat, width: u32, height: u32, settings: RenderSettings) -> Self;
+  pub fn resize(&mut self, width: u32, height: u32);
+  pub fn settings(&self) -> &RenderSettings;  pub fn set_settings(&mut self, s: RenderSettings);   // applied next frame
+  pub fn upload_mesh(&mut self, mesh: &MeshData) -> MeshId;
+  pub fn upload_mesh_lods(&mut self, lods: &[&MeshData]) -> MeshId;                              // LOD0 first, max 4
+  pub fn update_mesh(&mut self, id: MeshId, mesh: &MeshData) -> Result<(), String>;              // in-place slot reuse; Err if larger than upload
+  // DynamicMeshPool: zero-leak per-bucket mesh slot reuse for streaming (see section 1b)
+  pub fn new(bucket_count: usize) -> DynamicMeshPool;
+  pub fn acquire_or_update(&mut self, r: &mut Renderer, bucket: usize, existing: Option<(MeshId, usize)>, mesh: &MeshData) -> Result<MeshId, String>;
+  pub fn release(&mut self, bucket: usize, id: MeshId);
+  pub fn stats(&self) -> DynamicMeshPoolStats;                                                   // allocated, reused, released, free_slots
+  pub fn create_material(&mut self, desc: &MaterialDesc) -> MaterialId;
+  pub fn render(&mut self, frame: &RenderFrame, target: &wgpu::TextureView) -> FrameStats;
+  pub fn render_to_rgba8(&mut self, frame: &RenderFrame) -> Vec<u8>;                             // sRGB bytes, output size
+  pub fn render_to_rgba8_with_stats(&mut self, frame: &RenderFrame) -> (Vec<u8>, FrameStats);
+  pub fn reset_history(&mut self);            // camera cut: previous matrices := current (velocity 0)
+  pub fn set_sync_timings(&mut self, on: bool); pub fn wait_idle(&self);                         // benchmarks
+}
+```
+Deviations from ARCHITECTURE 5.5: `create_instance`/`create_device_with` exist because a surface must be created from the same
+instance as the adapter; `upload_mesh_lods`, `update_mesh`, `reset_history`, sync-timing helpers added. `update_mesh` overwrites an
+existing mesh's LOD 0 vertex/index slot via `queue.write_buffer` (bounded by the upload-time capacities in `LodRange`), refreshes its
+bounds and rejects an oversized mesh with `Err` without touching neighbouring slots or changing `mesh_count()`. `Renderer::new` panics (with a file:line
+shader message) if a shader fails to compile; wgpu validation errors panic via the uncaptured-error handler (set `NOCTURNE_WGPU_LENIENT=1`
+to log instead; `Gpu::errors()` counts them).
+
+### 1b. `DynamicMeshPool` (streaming mesh slots)
+
+`DynamicMeshPool::new(bucket_count)` holds one free-list per caller-chosen bucket index (for example one per terrain LOD level).
+`acquire_or_update(renderer, bucket, existing, mesh)` reuses `existing` in place when it belongs to `bucket`; otherwise it returns the
+old slot to its own bucket's free-list and pops a slot from `bucket` (updating it in place with `renderer.update_mesh`), or calls
+`renderer.upload_mesh` only when that free-list is empty. `release(bucket, id)` returns an evicted/unloaded slot; `stats()` reports
+`DynamicMeshPoolStats { allocated, reused, released, free_slots }`. The pool is generic over bucket meaning and keeps zero leaked
+GPU slots during streaming. The lab terrain scene (`tools/lab/src/terrainscene.rs`) drives it directly.
+
+Frame types (all in `types.rs`): `Camera`, `MeshInstance {mesh, material, transform, prev_transform, tint, emissive, flags}`,
+`InstanceFlags::{CAST_SHADOW, VIEWMODEL, NO_CULL_FRUSTUM, WIND, UNLIT}`, `Light {pos, radius, color, intensity, kind: Point|Spot{dir,inner,outer}, casts_shadow}`,
+`ParticleSprite`, `Decal`, `DebugLine`, `UiDrawList {vertices: UiVertex, indices, commands: UiCmd}`, `Environment`, `RenderFrame`, `MaterialDesc`.
+Only debug lines and the UI list are drawn today; particles/decals are delivered every frame and ignored (their pass owner implements them).
+
+### Content conventions
+- `MeshData`: CCW; **tangent.w sign is chosen so the bitangent `cross(n,t)*w` points toward image-UP (decreasing uv.y)** (glTF style, green-up normal maps).
+- Vertex colour: Standard material rgb = albedo tint; Terrain material rgb = layer weights; **alpha multiplies AO for every material**
+  (for `WIND` instances alpha is also the sway weight: 0 = rooted, 1 = free tip). Stored unorm8.
+- Textures: albedo sRGB (hardware decode, mips averaged in linear light), normal linear +Y up (mips renormalised), ORM linear:
+  r = AO, g = roughness, b = metallic, **a = height (0.5 = mean surface)**. `MaterialDesc.roughness/metallic` are FACTORS on ORM g/b.
+- Material texture size = first material's size rounded up to a power of two (<= 2048); later materials are bilinear-resampled to it.
+  Block compression (bcn.rs, from scratch): albedo BC7 sRGB, normal BC5 (x, y; z rebuilt in the shader), ORM + height BC7 linear; mips are made
+  in linear light on the CPU and the encoded chains are cached in `target/nocturne_cache/` (key = content hash, `NOCTURNE_CACHE_DIR`, `NOCTURNE_NO_CACHE`,
+  `NOCTURNE_CACHE_MAX_MB` default 1024, `NOCTURNE_MAX_THREADS`). Adapters without `TEXTURE_COMPRESSION_BC` (or `NOCTURNE_NO_BC=1`) get RGBA8 arrays and the same shader.
+  Arrays are allocated at `reserve_materials(n) + 1` layers (granularity 8): 33 layers at 1024 = 168 MB compressed (671 MB plain). One layer is the shared detail texture.
+- Imported assets (wave 3, owner: game shell): `Renderer::create_imported_material(&ImportedMaterialDesc)` takes textures of ANY size (any subset). A material with at
+  least one texture is a **hero** material: its maps go into a second set of arrays (`hero_*`, group 2 bindings 6 to 8, same formats as the tiling arrays, edge length =
+  first hero texture set rounded up to a power of two, up to 2048; `reserve_hero_materials(n)` allocates once). `Material.params.w = 1` selects them and `ids.x` is the
+  hero layer; plain UV sampling, no parallax, no detail layer, factors multiply the textures like glTF (pass roughness = metallic = 1 when an ORM map carries them).
+  A material with no texture is factor-only and shares one flat layer of the tiling arrays. Why a second array set and not resampling: a 2048 px weapon set resampled
+  to the 512 px tiling layers visibly softens its decals and engraving (PSNR against the original: 32 / 29 / 27 dB for albedo / normal / ORM after a 512 round trip, 36 / 33 / 32 dB after 1024; see
+  `/data/kestrel-range/crates/kestrel/examples/texture_loss.rs`), and a 2048 tiling array would cost about 550 MB for 33 layers. One hero set costs 16.8 MB (BC7/BC5, mips included).
+- LODs: `upload_mesh_lods(&[lod0, lod1, ..])`. At upload `lod.rs` measures each level's object-space surface error against LOD 0. The cull step picks
+  the coarsest level whose projected error `err * scale / distance * H_out / (2 tan(fov/2))` stays under `LOD_TAU_PX / lod_bias` pixels (1 px at High),
+  with hysteresis (0.85 / 1.1) from a per-view table indexed by instance slot; H_out is the OUTPUT height so render scale never moves LODs.
+  Instances whose bounding sphere projects below `RenderSettings::min_instance_px` are dropped. Batches are per (mesh, lod). Shadow views are given the
+  camera's tolerance (never coarser): a caster simplified differently from the surface it shades self-shadows by the LOD error.
+- `height_scale` (uv units, typ. 0.02-0.06) enables parallax for a material; `detail_scale`/`detail_strength` drive the
+  distance-faded detail normal+roughness layer (array layer `Material.ids.w`, procedurally generated by the renderer, tileable).
+- Material overlays (all in `material_textures.wgsl::world_overlays`, ALU + 2 grunge fetches, 0.3 ms at High): macro tone variation (terrain and every
+  triplanar material), dust on upward faces, dirt skirt on vertical faces near the floor (`Renderer::set_ground_level(y, radius)` tells it where the floor is).
+- Parallax: height scale is in tile units; physical relief = `height_scale / uv_scale` metres. The march uses ONE explicit mip level, 4..12 steps by march length in texels,
+  one bisection step + secant for the hit. Materials with `height_scale == 0` skip it entirely.
+- Units of `Environment`: a white Lambertian surface lit head-on by illuminance E has radiance E/pi; exposure = 2^exposure_bias.
+
+## 2. Bind groups (frozen numbering; stay within default limits: 4 groups, 16 sampled textures/stage)
+
+| group | contents | built |
+|---|---|---|
+| 0 frame | globals, instance buffer, material table | rebuilt only when the instance buffer grows |
+| 1 lighting | shadows, lights, clusters, AO, sky LUT slots | **every frame** from the pass structs (so passes may reallocate freely) |
+| 2 material | the three texture arrays + sampler | when materials/sampler change |
+| 3 private | each pass defines its own (sky: depth; post: hdr/depth/normal/velocity; ui: texture) | by the pass |
+
+Group 0 (`shaders/common.wgsl`, visible vertex+fragment):
+```wgsl
+@group(0) @binding(0) var<uniform> G: Globals;
+@group(0) @binding(1) var<storage, read> instances: array<InstanceData>;   // 128 B each (culling.rs InstanceGpu)
+@group(0) @binding(2) var<storage, read> materials: array<Material>;       // 96 B each (resources.rs MaterialGpu)
+```
+Group 1 (`shaders/lighting_bindings.wgsl`, fragment):
+```wgsl
+@group(1) @binding(0) var shadow_map: texture_depth_2d_array;     // passes/shadows.rs   (stub 1x1x1)
+@group(1) @binding(1) var shadow_samp: sampler_comparison;        // GreaterEqual (reverse-Z)
+@group(1) @binding(2) var<uniform> shadow: ShadowData;            // view_proj[4], splits, params(x cascades, y texel, z bias, w normal bias)
+@group(1) @binding(3) var<storage, read> light_buf: LightBuffer;  // passes/clusters.rs: count + array<GpuLight> (cap 256 buffer, 64 used)
+@group(1) @binding(4) var<storage, read> clusters: ClusterBuffer; // dims + data: array<u32>  (stub)
+@group(1) @binding(5) var ao_tex: texture_2d<f32>;                // passes/gtao.rs R8Unorm, render res (stub 1x1 white)
+@group(1) @binding(6) var lin_samp: sampler;                      // linear clamp
+@group(1) @binding(7) var sky_lut_a: texture_2d<f32>;             // passes/sky.rs  (stub)
+@group(1) @binding(8) var sky_lut_b: texture_2d<f32>;
+@group(1) @binding(9) var aerial_lut: texture_3d<f32>;
+```
+Group 2 (`shaders/material_textures.wgsl`): `tex_albedo` (Bc7 sRGB or Rgba8UnormSrgb), `tex_normal` (Bc5 or Rgba8, xy only), `tex_orm` (Bc7 or Rgba8) as
+`texture_2d_array<f32>` at bindings 0-2, `mat_samp` at 3 (trilinear, anisotropy and mip clamp from `RenderSettings::anisotropy` / `texture_detail`),
+`MK: MatKnobs` uniform at 4 (`RenderSettings::material`: detail, macro variation, dust, skirt, ablation bits; 64 B written every frame),
+`tex_grunge` at 5 (256x256 tileable noise atlas generated by `resources::make_grunge`, feeds the world overlays).
+
+## 3. Globals (`globals.rs` `GlobalsGpu` == WGSL `Globals`, 928 B)
+All matrices column-major. `proj/view_proj/inv_*` are JITTERED (what the rasteriser uses); `*_nj` are unjittered and are what velocity uses.
+
+| field | meaning |
+|---|---|
+| view, inv_view | world->view (view looks down -Z) and inverse |
+| proj, inv_proj | reverse-Z infinite perspective incl. jitter (jitter = NDC translation `T(jx,jy)*proj`) |
+| view_proj, inv_view_proj | jittered |
+| view_proj_nj, prev_view_proj_nj | unjittered current / previous frame |
+| vm_view_proj, vm_view_proj_nj, prev_vm_view_proj_nj | same with the viewmodel FOV (`viewmodel_fov_deg`); VIEWMODEL instances also compress clip depth into [0.9,1] |
+| camera_pos | xyz world position, w = near plane |
+| camera_fwd | xyz forward, w = tan(fov_y/2) |
+| sun_dir | xyz unit vector TOWARDS the sun |
+| sun_illum | xyz linear illuminance, w = exposure scale 2^bias |
+| sky_zenith / sky_horizon / ground_ambient | xyz radiance; w = cloud coverage / fog density (1/m) / time of day (h) |
+| wind | xy world XZ wind velocity m/s |
+| render_size / output_size | (w, h, 1/w, 1/h) |
+| jitter | xy current NDC jitter, zw previous (written by `taa.rs::jitter`, zero today) |
+| time | x seconds, y dt, z render_scale |
+| params (u32x4) | frame index, debug view, local light count, shadow cascade count |
+| quality (u32x4) | parallax_quality, contact_shadows, gi_quality, ssr_quality |
+
+## 4. Render targets (`targets.rs`, render resolution = output * render_scale; rebuilt on resize/scale change)
+| target | format | contents |
+|---|---|---|
+| depth | Depth32Float | reverse-Z |
+| normal_rough | Rgba16Float | xyz world GEOMETRIC normal, w material roughness factor (prepass) |
+| velocity | Rg16Float | `uv_current - uv_previous`, unjittered, static background 0 (reproject sky from depth/camera yourself) |
+| hdr[0] | Rgba16Float | scene colour (forward writes, sky/fog/lines composite into it) |
+| hdr[1] | Rgba16Float | TAA output/history. `TaaPass::record` returns `true` when its result is in hdr[1]; post then reads it |
+Output: whatever format the caller passes (offscreen = `Rgba8UnormSrgb`). Post/UI pipelines are cached per format and add the sRGB OETF when the format is not `*Srgb`.
+
+## 5. Frame order and where each pass is called (`renderer.rs::render_impl`, markers `// [n]`)
+1. cull + batch (main camera, viewmodel) + globals + instance upload (`culling.rs`); `clusters.prepare` runs first (its light count feeds globals)
+2. `shadows.prepare` (CPU: cascade fit + per-cascade cull appended to the shared arena) then `shadows.record`
+3. `prepass.record`   4. `gtao.record`   5. `clusters.record` (GPU part)   6. `sky.update_luts`
+7. `forward.record` (depth-EQUAL against the prepass; depth is bit-identical because both use `instance_position` + `@invariant`)
+8. `sky.record` (sky where depth==0, fog over geometry) then `clouds.record`   9. `particles.record` (debug lines today)
+10. `taa.record`   11. `post.record` -> target   12. `ui.record` on the target at output resolution
+Sky/clouds/particles are skipped for non-Lit debug views. Every pass is wrapped by `timer.begin/end` (CPU encode time + GPU timestamp pair), stable names in `timing::pass_names`.
+
+**New pass in <10 lines:** (1) `passes/foo.rs` with `pub struct FooPass; new(); record(&mut self, ctx:&mut PassCtx, enc:&mut CommandEncoder)`;
+(2) `pub mod foo;` in `passes/mod.rs`; (3) `foo: FooPass` field + `FooPass::new(..)` in `Renderer::new`;
+(4) in `render_impl`: `let s = self.timer.begin(&mut enc, pass_names::FOO); self.foo.record(&mut ctx, &mut enc); self.timer.end(&mut enc, s);`
+(5) add `pub const FOO: &str` to `pass_names`; (6) shader: `shaders/foo.wgsl`, add to `shader::FILES` and a `Variant` in `shader::VARIANTS`
+(the unit test then validates it with naga, no GPU) and `shader::module(device, "foo.wgsl", shader::NO_DEFINES)`. Use `layouts.pipeline_layout(device, label, g0, g1, g2, private)`.
+
+## 6. Hook functions (WGSL) the forward shader calls
+```wgsl
+fn sun_shadow(world_pos: vec3f, world_normal: vec3f, view_depth: f32) -> f32;                 // shadow_sampling.wgsl  (stub: 1.0)
+fn eval_local_lights(world_pos: vec3f, n: vec3f, v: vec3f, s: Surface) -> vec3f;               // local_lights.wgsl     (brute force <= 64)
+fn ambient_light(n: vec3f, v: vec3f, s: Surface, ao: f32) -> vec3f;                            // ambient.wgsl          (hemisphere + spec)
+fn sky_radiance(dir: vec3f) -> vec3f;  fn sun_disc(dir: vec3f) -> vec3f;                       // sky_model.wgsl        (placeholder)
+```
+`Surface` (surface.wgsl): albedo, roughness (>=0.045), metallic, ao, f0, diffuse, ng (geometric normal), energy_comp (multiscatter), dfg (split-sum). Add new fields at the END only.
+AO from the AO texture is sampled in forward.wgsl by screen UV and multiplied with material AO * vertex alpha before `make_surface`.
+
+Shading: GGX + height-correlated Smith + Schlick, Lambert diffuse weighted by (1-F), Fdez-Aguera multiscatter compensation on specular, Karis split-sum
+env BRDF, Lagarde specular occlusion from AO, Jimenez horizon occlusion from the geometric normal. Nothing is clamped before tonemap (only `max(0)`).
+Tonemap (post.wgsl): Hill ACES fit per channel blended 45% with a hue-preserving peak-channel variant, 6% pre-desaturation, TPDF dither, sRGB encode.
+TODO(post engineer): AgX/tuned display transform; the current curve is neutral-ish but not final.
+
+## 7. RenderSettings (settings.rs) and what each preset does
+`render_scale, shadows{size,cascades,distance}, gtao_quality, taa, bloom, clouds_quality, fog_quality, ssr, sharpen, max_lights, grass_density, vsync,
+viewmodel_fov_deg, debug_view, lod_bias, parallax_quality(0/1/2), anisotropy, texture_detail, contact_shadows, gi_quality, volumetric_fog_quality, ssr_quality`.
+Consumed today: render_scale, max_lights, viewmodel_fov_deg, debug_view, lod_bias, parallax_quality, anisotropy, texture_detail, taa (jitter gate), fog_quality (fog on/off),
+vsync (by the app). Present but unused (their passes come later): shadows.*, gtao_quality, bloom, clouds_quality, ssr*, sharpen, grass_density, contact_shadows, gi_quality, volumetric_fog_quality.
+
+| | Low | Medium | High | Ultra |
+|---|---|---|---|---|
+| render_scale | 1.0 (native) | 1.0 | 1.0 | 1.0 (dynamic res allowed) |
+| lod_bias / parallax / aniso / texture_detail | 0.6 / off / 4x / -1 mip | 0.85 / offset / 8x / full | 1.0 / POM / 16x / full | 1.4 / POM / 16x / full |
+| shadows | 1024 x2 @80 m | 2048 x3 @110 | 2048 x4 @150 | 4096 x4 @220 |
+| gtao, contact, gi, vol fog, ssr | off | low, off, off, low, off | medium, low, low, medium, low | high, high, medium, high, high |
+
+Debug views (keys 0-8 in the game): lit, albedo, normals (shading), roughness, metallic, depth, velocity, ao, batch id.
+
+## 8. Tools and tests
+- `cargo test --release -p nocturne_render`: naga validation of every shader variant (no GPU), culling/frustum/radix/LOD, mip generation, GPU integration
+  tests (every preset x debug view, UI, 20k instance cull timing; skip if no adapter; serialised because Mesa crashes with concurrent devices).
+- Culling stats: 20,000 instances (16 meshes) = ~1 ms cull+sort+upload on this machine. GPU pass timing: timestamp queries, 4-slot readback ring.
+- Preprocessor: `#include "x.wgsl"` (once), `#define NAME [value]`, `#undef`, `#ifdef/#ifndef/#else/#endif`. Errors report original file:line.
+
+## 9. File -> owner feature (edit only your row)
+| file | owner |
+|---|---|
+| passes/shadows.rs, shaders/shadow_sampling.wgsl (+ new shadow_depth.wgsl) | shadows |
+| passes/clusters.rs, shaders/local_lights.wgsl | clustered lights |
+| passes/sky.rs, shaders/sky.wgsl, sky_model.wgsl, ambient.wgsl | atmosphere / sky / aerial perspective / fog |
+| passes/clouds.rs (+ shaders/clouds.wgsl) | clouds |
+| passes/gtao.rs (+ shaders/gtao.wgsl) | GTAO |
+| passes/taa.rs (+ shaders/taa.wgsl) | TAA (jitter lives here) |
+| passes/post.rs, shaders/post.wgsl | bloom, exposure, grade, sharpen, tonemap |
+| passes/particles.rs (+ particles.wgsl, decals.wgsl) | particles, decals, tracers, debug lines |
+| passes/ui.rs, shaders/ui.wgsl | UI / font atlas |
+| everything else (renderer.rs, culling.rs, resources.rs, globals.rs, layouts.rs, targets.rs, timing.rs, shader.rs, types.rs, settings.rs, common/material/pbr/surface/forward/prepass wgsl) | render foundation: ask before editing; additive edits to `settings.rs`/`types.rs`/`shader::FILES|VARIANTS`/`pass_names`/`renderer.rs` glue lines are expected |
+
+## 10. Known limitations (be aware)
+- No shadows, AO, clouds, TAA, bloom, particles, decals yet (stubs with valid default resources). Lighting without shadows is flat in places.
+- Opaque only: instance tint alpha and material alpha are ignored; no alpha test.
+- Triplanar projection is world-space (slides on moving objects; use UV mapping for dynamic props).
+- POM does not write depth (silhouettes are not displaced); parallax fades out between 12 and 28 m; detail layer fades 6 to 28 m.
+- LOD: error-based with hysteresis, no dithered cross-fade. The error measure ignores shading changes: merged Jersey-barrier groups change their shadow terminator between LOD0 and LOD1.
+- Terrain chunk LOD error is dominated by real micro-relief (0.03 to 0.3 m at stride 2), so chunks switch to LOD1 only beyond about 100 to 250 m.
+- Texture compression is mode-6-only BC7 (no partitions): PSNR 48 to 58 dB on albedo, 31 to 56 dB per ORM channel, mean normal error 0.36 degrees; cold encode 6.7 s for 31 materials at 1024 on 3 threads.
+- `FrameStats` GPU numbers are 2-4 frames latent unless `set_sync_timings(true)`.
+- Mesa: creating several wgpu devices concurrently in one process can SIGSEGV (tests serialise).
+
+## Particles and decals (S4b, wave 3) — current state
+
+(The older lines above that say particles/decals are ignored predate wave 3.)
+
+- `ParticleSprite` (additive fields `age`, `heat`, `density`): `kind` Smoke + `shape` 0 = volumetric puff (smoke, dust, fire
+  body: noise-eroded sphere impostor lit by key light + ambient cube + the 8 strongest point lights, blackbody emission by
+  `heat`), Smoke + shape 2 = solid debris chip (`length` = aspect), Additive shape 1 glow / 3 irregular flash / 4 ring,
+  Stretched = thin streak (`length` along `axis`, `size` = width; the vertex shader never draws it narrower than 3 px and
+  dims it by the same factor). Colour for lit sprites is albedo; for unlit ones it is radiance in kilonits (a spark is
+  hundreds, daylight sand is ~15).
+- Pass layout (`passes/particles.rs`): soft layer (puffs) -> RGBA16F target at 1/2, 1/3 or 1/4 resolution (picked per frame
+  from the projected pixel count against `SOFT_FILL_BUDGET`; culls the least opaque puffs when even 1/4 is too much) ->
+  depth-aware composite; then chips (premultiplied), then additive family. `NOCTURNE_FX_LOG=1` prints the layer's fill and
+  divisor each frame. Noise volume: `build_noise` (64^3 RGBA8, deterministic, 100 ms).
+- Decals (`passes/decals.rs`): back faces of the projector box only; patterns per `SurfaceKind` from a baked 256^2 noise
+  texture; the CPU seed is reduced to 16 bits (a full 32-bit seed makes every noise constant). Keep projector boxes thin.
+- Cost (1920x1200 High, shared machine): ~1 ns per soft-layer pixel; one explosion at 8 m 0.3 to 0.8 ms, firefight ~0.2 ms.
+
+## W4 appendix: nocturne_render modules, entry points and checks
+
+Modules (`crates/nocturne_render/src/`):
+
+- `lib.rs`: public re-exports (including `wgpu`); `gpu.rs` device/instance bootstrap; `renderer.rs` `Renderer` and `FrameStats`.
+- `types.rs`: frame description types (`RenderFrame`, `Camera`, `MeshInstance`, `InstanceFlags`, `Light`, `ParticleSprite`, `Decal`, `DebugLine`, `UiDrawList`, `Environment`, `MaterialDesc`, `WaterBody`).
+- `settings.rs`: `RenderSettings`, `QualityPreset`, `DebugView`, `PostSettings`, `MaterialSettings`, `ShadowSettings`, `Tonemapper`, `Upscaler`.
+- `resources.rs`: mesh pool, `DynamicMeshPool` streaming slot reuse, material table, texture arrays, BC7/BC5 path, imported hero materials, `ImportedMaterialDesc`.
+- `passes/`: shadows, prepass, gtao, clusters, sky, forward, water (in progress, `docs/WAVE4.md`), clouds, taa, decals, particles, post, ui.
+- `shaders/`: WGSL shader sources loaded through the `#include` preprocessor in `shader.rs`.
+- `culling.rs` (frustum/LOD batching), `lod.rs`, `timing.rs` (pass timers), `targets.rs`, `globals.rs`, `layouts.rs`, `math.rs`.
+- `bcn.rs` (BC4/BC5/BC7 encoders and cache), `atmosphere.rs`, `lighting.rs`, `exposure.rs`, `drs.rs` (dynamic resolution), `atmo_noise.rs`.
+
+### Entry points
+
+| Name | Signature | When to use |
+|---|---|---|
+| `create_device` | `pub fn create_device(compatible_surface: Option<&wgpu::Surface>) -> Result<Gpu, String>` | Headless or surface-less GPU bootstrap; pass `None` for offscreen/headless. |
+| `create_device_with` | `pub fn create_device_with(instance: wgpu::Instance, compatible_surface: Option<&wgpu::Surface>) -> Result<Gpu, String>` | Windowed bootstrap after creating the instance and surface. |
+| `create_instance` | `pub fn create_instance() -> wgpu::Instance` | Create the Vulkan instance before a window surface. |
+| `Renderer::new` | `pub fn new(gpu: &Gpu, output_format: wgpu::TextureFormat, width: u32, height: u32, settings: RenderSettings) -> Self` | Create the renderer for an output format and size. |
+| `Renderer::upload_mesh` | `pub fn upload_mesh(&mut self, mesh: &MeshData) -> MeshId` | Upload a CPU mesh; `upload_mesh_lods` accepts up to 4 LODs. |
+| `DynamicMeshPool` | `pub struct DynamicMeshPool` | Per-bucket GPU mesh slot pool for streaming content: acquire/reuse/release without leaking slots. |
+| `DynamicMeshPool::new` | `pub fn new(bucket_count: usize) -> Self` | Create a pool with independent free-lists (e.g. one per LOD). |
+| `DynamicMeshPool::acquire_or_update` | `pub fn acquire_or_update(&mut self, renderer: &mut Renderer, bucket: usize, existing: Option<(MeshId, usize)>, mesh: &MeshData) -> Result<MeshId, String>` | Reuse a same-bucket slot in place, recycle/swap a slot from the bucket free-list, or upload once when empty. |
+| `DynamicMeshPool::release` | `pub fn release(&mut self, bucket: usize, id: MeshId)` | Return an evicted/unloaded slot to its bucket's free-list. |
+| `DynamicMeshPool::stats` | `pub fn stats(&self) -> DynamicMeshPoolStats` | Counters: allocated, reused, released, free_slots. |
+| `DynamicMeshPoolStats` | `pub struct DynamicMeshPoolStats { pub allocated: u64, pub reused: u64, pub released: u64, pub free_slots: usize }` | Snapshot of `DynamicMeshPool` counters. |
+| `Renderer::create_material` | `pub fn create_material(&mut self, desc: &MaterialDesc) -> MaterialId` | Create a material from albedo/normal/ORM textures and factors. |
+| `Renderer::render_to_rgba8_with_stats` | `pub fn render_to_rgba8_with_stats(&mut self, frame: &RenderFrame) -> (Vec<u8>, FrameStats)` | Headless render + readback to sRGB RGBA8 plus stats (captures, tests). |
+| `Renderer::render` | `pub fn render(&mut self, frame: &RenderFrame, target: &wgpu::TextureView) -> FrameStats` | Windowed/presented render into a caller-provided target view. |
+| `RenderSettings` | `pub struct RenderSettings` | Quality knobs: scale, shadows, GTAO, TAA, bloom, fog, LOD bias, materials, post, DRS. |
+| `RenderSettings::preset` | `pub fn preset(p: QualityPreset) -> Self` | Start from Low/Medium/High/Ultra defaults. |
+| `Camera` | `pub struct Camera` | View pose and lens; `Camera::look_at(eye, target, fov_y)` builds one. |
+| `MaterialDesc::standard` | `pub fn standard(albedo: &'a nocturne_core::TextureData, normal: &'a nocturne_core::TextureData, orm: &'a nocturne_core::TextureData) -> Self` | Standard opaque PBR material descriptor from three same-purpose textures. |
+
+### Tests (measured by W4)
+
+- `flock /data/nocturne/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render`
+  — 91 unit tests + 7 foliage + 5 headless + 31 water integration tests passed, 1 doc-test ignored; about 20 s wall time under the lock.
+- Sample `render_scene` measured 4 instances / 9 draw calls / 6000 triangles / 0.555 ms CPU / 3.706 ms GPU at 640x400 High on the Intel integrated GPU.
+- Limitations are listed in section 10 above; water/fluid passes are in progress (`docs/WAVE4.md`).
+
+## W5-8: anti-flicker mip alpha coverage + GPU toroidal Bézier grass
+
+### Cut-out mip alpha-coverage preservation (`resources.rs`)
+
+- `pub fn preserve_alpha_coverage(mip: &mut [u8], target_coverage: f32, cutoff: f32)` — scales one mip level's
+  alpha channel by a scalar in `[0.5, 4.0]` chosen with ten binary-search iterations so the fraction of texels
+  with `alpha / 255 >= cutoff` matches `target_coverage` as closely as possible. RGB is untouched.
+- `pub fn build_mips_cutout(base: Vec<u8>, size: u32, kind: MipKind, alpha_cutoff: f32) -> Vec<Vec<u8>>` — builds
+  the full mip chain with `build_mips` and applies `preserve_alpha_coverage` to levels `1..` using mip 0's
+  passing fraction as the target. Opaque textures still use `build_mips` unchanged.
+- `MaterialTable::create_imported` (via `ImportedMaterialDesc::alpha_cutoff: Some(cutoff)`) and the tiling cut-out
+  path encode albedo mips with `build_mips_cutout`, for both BC7 and uncompressed RGBA8 uploads. Distant crowns keep
+  their base coverage instead of thinning/strobing with mip transitions.
+
+### GPU toroidal Bézier grass (`passes/grass.rs`, `shaders/grass.wgsl`)
+
+- `GrassPatchData { map_size, origin_xz, span_m, height_density, color_wind, tip_color, revision }` (in `types.rs`):
+  a camera-centred square 2D data map covering `[origin_xz .. origin_xz + span_m]`. `height_density` is
+  `[ground_y, density 0..1, blade_height_m, blade_width_m]` per texel (`Rgba32Float`); `color_wind` is
+  `[base_r, base_g, base_b, wind_bend_u8]` and `tip_color` is `[tip_r, tip_g, tip_b, 255]`, both LINEAR unorm8
+  (matching vertex colour, not sRGB) uploaded as `Rgba8Unorm`. The CPU bumps `revision` when texels change; the
+  GPU re-uploads the three small textures only when `revision` (or the map identity/size) changes.
+- `GrassField { radius_m, grid_n, center_xz, patch: Option<Arc<GrassPatchData>> }` (default `radius_m = 55.0`,
+  `grid_n = 224` -> 50,176 blades, `grid_n` clamped to `32..=320`). Pass it as
+  `RenderFrame::grass: Option<&GrassField>` (`None` by default; `RenderFrame::new(camera, env)` / `Default` exist).
+- One persistent static anchor buffer (`grid_n * grid_n` jittered `[ax, az, rand_h, rand_yaw]` instances) is
+  rebuilt only when `grid_n` or `radius_m` changes. Moving `center_xz` (camera motion) writes only the small
+  uniform when values change: zero vertex uploads, zero texture uploads, zero buffer reallocation.
+- Shader: per-blade floor-based toroidal wrap `rel = anchor - center + S/2; wrapped = center + (rel - floor(rel/S)*S) - S/2`
+  with `S = 2 * radius_m`; bilinear patch sampling collapses out-of-map / density `< 0.04` blades to degenerate
+  zero-area clip-out vertices; smooth outer fade `1 - smoothstep(0.68 * radius, 0.96 * radius, dist)`; 5-vertex,
+  3-triangle curved tapered ribbon (`9` indices, instanced `draw_indexed(0..9, 0, 0..blade_count)`); camera-facing
+  twist; quadratic Bézier bend with clump variation and dual-wave wind gusts evaluated at current and previous
+  time (`G.time.x`, `G.time.x - G.time.y`) for exact TAA velocity. Lighting matches `forward.wgsl` units: sun
+  `G.sun_illum` with `sun_shadow` PCF, warm translucent backlight, `G.ambient_cube` sky ambient,
+  `albedo/PI`, root AO `mix(0.45, 1.0, h_frac)`, pre-exposed by `G.exposure.x`. (Aerial perspective/fog is applied
+  by the existing `sky_fog` composite over the depth this pass writes.)
+- Renderer integration: `GrassPass` is drawn as pass `"grass"` after forward and before water/sky, with LOAD on
+  `hdr[0]`, `velocity` (Rg16Float, exact motion vectors) and reverse-Z `depth` (compare `Greater`, depth write on);
+  it refreshes `depth_copy` and uses a group-1 lighting bind group that samples `depth_copy` so live depth is
+  never bound as both attachment and sampled texture. Pass timing is reported under `"grass"` in `FrameStats`.
+
+### Tests (W5-8)
+
+- Unit: `resources::tests::cutout_mips_preserve_alpha_coverage_where_naive_mips_drift_down` (64x64 synthetic
+  leaf mask ~42% coverage at cutoff 0.43; cutout mips stay within ±0.05 while naive mips drift to 0 at mip 4),
+  `passes::grass::tests::toroidal_wrap_matches_blueprint_bin_fixture` (S=40, centre (-2,3), anchor (19,-19) ->
+  (-21,21); +20/-20 -> -20; -21 -> +19), `passes::grass::tests::anchor_grid_is_deterministic_and_inside_the_torus`.
+- GPU headless: `renderer::tests::gpu_grass_renders_toroidal_field_and_center_motion_does_not_reallocate`
+  (384x256, flat ground + 128 x 128 grass patch, radius 40, zero-density road stripe; 2 frames, checks green
+  pixels, `"grass"` pass timing, and that moving `center_xz` by 10 m keeps anchor rebuilds = 1 and patch
+  uploads = 1 with 0 GPU errors).
+
+## W5-9a: hemisphere octahedral impostors + screen-door dither fade
+
+### Screen-door dither fade (`inst.tint[3]`)
+
+- `MeshInstance::tint[3]` is the screen-door fade alpha in `[0, 1]`. `1.0` is the opaque fast path (zero change for
+  existing callers); `(0, 1)` discards a deterministic 4x4 Bayer pattern (`bayer4x4` / `dither_discard` in
+  `shaders/common.wgsl`) in both `prepass.wgsl` and `forward.wgsl` using the same `@builtin(position) @invariant`
+  pixel coordinate, so the depth-EQUAL forward test stays consistent; `<= 0.001` is skipped by `culling.rs`
+  (treated as culled, zero draw calls). The complementary helper `dither_discard_complementary(t, p)` is the exact
+  boolean complement of `dither_discard(1 - t, p)` for gap-free 3D-to-impostor cross-fades. Dither discards run
+  after derivative computation in `forward.wgsl` so `dpdx`/`dpdy` stay in uniform control flow.
+- `ImpostorInstance::with_fade_out(alpha)` sets standard fade-out; `with_fade_in(alpha)` sets negative fade for the
+  complementary fade-in (`fade = 0.0` is culled, `fade = 1.0` opaque).
+
+### Hemisphere octahedral impostors (`impostor.rs`, `passes/impostor.rs`, `shaders/impostor_bake.wgsl`, `shaders/impostor.wgsl`)
+
+- `ImpostorDesc { grid, tile_size, yaw_rad, alpha_cutoff }` defaults to `5` x `128 px` tiles (a `640 x 640` atlas),
+  `yaw_rad = 0`, `alpha_cutoff = 0.45`; `grid` is clamped to `3..=13` and `tile_size` to `32..=512`.
+  `ImpostorBakePart { mesh, material, local }` supplies any uploaded mesh/material pairs in impostor object space.
+- `Renderer::bake_impostor(&parts, &desc) -> Result<ImpostorId, String>` computes the combined transformed AABB
+  (`center`, padded `radius = half_diagonal * 1.04`), renders every hemisphere view direction
+  `hemisphere_capture_dir(i, j, grid, yaw_rad)` (`x = (i+j)/(g-1) - 1`, `z = (i-j)/(g-1)`, `y = max(0, 1-|x|-|z|)`,
+  normalised and yawed around `+Y`) from an orthographic camera at `center + dir * 2 * radius` into an
+  `Rgba8UnormSrgb` lighting-independent albedo+alpha atlas (hardware sRGB encodes linear albedo; alpha is 1 for
+  covered texels, 0 transparent) and an `Rgba8Unorm` object-space normal+AO atlas, then runs a 5x5 cell-clamped
+  edge-bleed pass (transparent texels copy the nearest opaque neighbour's RGB/normal/AO inside their own tile while
+  keeping alpha 0, preventing dark halos and cross-cell bleed). `Renderer::impostor_meta(id)` returns
+  `ImpostorMeta { center, radius, grid, tile_size, yaw_rad, alpha_cutoff, vram_bytes }`, with
+  `vram_bytes = 2 * (grid * tile_size)^2 * 4` (e.g. 294,912 for 3x64, 3,276,800 for 5x128). The bake submits its
+  own encoder and never mutates frame targets, history, globals, the shared instance buffer or pass state.
+- `RenderFrame::impostors: &[ImpostorInstance]` (default `&[]`) draws through pass `[7a2]` right after `grass` and
+  before `water`/`sky_fog`/`taa`, timed as `pass_names::IMPOSTORS` (`"impostors"`). It reuses a group-1 lighting
+  bind group built over `targets.depth_copy` while writing `targets.depth.view` (same hazard-free pattern as
+  `GrassPass`), loads `hdr[0]` + `velocity`, writes reverse-Z depth and exact unjittered TAA velocity, and is
+  skipped (0 draws) when `frame.impostors` is empty or `debug_view != Lit`.
+- CPU preparation frustum-culls each instance (sphere at `position + rot_yaw(meta.center, yaw) * scale` with radius
+  `meta.radius * scale`), skips `|fade| <= 0.001` and invalid ids, groups survivors by `ImpostorId` in stable order,
+  uploads one growable vertex buffer and issues **one instanced draw call per active `ImpostorId`** (2 triangles
+  per impostor). The vertex shader builds the billboard basis from `to_cam` with the same `capture_basis` rule
+  (signed `+Z` up reference for near-vertical views) and maps `+right -> +u`, `+up -> -v`. The fragment shader
+  folds the object-space view direction onto the octahedral grid, blends the 2x2 neighbouring tiles weighted by
+  alpha (albedo/normal/AO weighted by `w * a`, normalised by `a`), discards below `alpha_cutoff`, applies the
+  screen-door fade, rotates the baked object normal by instance yaw, and shades with the forward lighting helpers
+  (`make_surface` roughness 0.82, `sun_shadow`, `brdf_cos`, `0.22/PI` foliage translucency, `ambient_light`,
+  `G.exposure.x`). Fog is applied by the existing `sky_fog` composite over the written depth.
+- Tests: CPU `impostor::tests` cover the grid-3 worked blueprint case (centre straight up, corners on the horizon,
+  degree round-trip across grids 3/5/7 and yaws 0/0.73/-1.9, orthonormal `capture_basis`, Bayer 0..15 coverage and
+  exact complementary partition); GPU `renderer::tests::gpu_dither_fade_partial_and_zero_alpha_cull` measures the
+  0.5 dither coverage (~50%) and zero-alpha cull (0 draws); GPU
+  `renderer::tests::gpu_impostor_bake_orientation_lighting_silhouette_and_batching` verifies grid 3/64 and grid 5/128
+  metadata/VRAM, upright green-above-brown orientation, ±25% silhouette match at azimuths 0/90/210 and elevation 35,
+  noon vs dusk luminance change, byte-stable renderer state across baking, and 50 instances in 1 draw call.

@@ -13,11 +13,8 @@ nocturne_terrain = { workspace = true }
 nocturne_foliage = { workspace = true }
 nocturne_asset = { workspace = true }
 nocturne_app = { workspace = true }
-kestrel_content = { workspace = true }
 nocturne_ai = { workspace = true }
 nocturne_render = { workspace = true }
-kestrel_proto = { workspace = true }
-kestrel_present = { workspace = true }
 glam = { workspace = true }
 bytemuck = { workspace = true }
 wgpu = { workspace = true }
