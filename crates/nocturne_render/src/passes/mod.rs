@@ -18,6 +18,8 @@ pub mod sky;
 pub mod taa;
 pub mod ui;
 pub mod water;
+pub mod weather;
+pub mod tracks;
 
 use crate::culling::{CullContext, DrawBatch};
 use crate::globals::GlobalsGpu;

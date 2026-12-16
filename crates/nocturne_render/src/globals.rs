@@ -2,7 +2,9 @@
 
 use crate::settings::RenderSettings;
 use crate::types::{Camera, Environment};
+use crate::weather::{WeatherState, MAX_SHELTER_BOXES};
 use glam::{Mat4, Vec2, Vec4};
+use nocturne_core::Aabb;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
@@ -49,6 +51,18 @@ pub struct GlobalsGpu {
     pub gi_origin: [Vec4; 2],
     /// x = how much probe light replaces the global ambient (0..1); yzw unused.
     pub gi_params: Vec4,
+    /// x rain intensity, y snow intensity, z wetness, w puddle level.
+    pub weather: Vec4,
+    /// x snow cover, y lightning flash, z track window origin X, w track window origin Z (render space).
+    pub weather2: Vec4,
+    /// x track window size in metres, y 1 / size, z track strength, w active (1 = tracks present).
+    pub track_params: Vec4,
+    /// x = number of valid shelter exclusion boxes (0..=16); yzw unused.
+    pub shelter_count: [u32; 4],
+    /// Up to 16 axis-aligned shelter boxes as interleaved min/max pairs (2 vec4f per box, xyz used).
+    pub shelter_box: [Vec4; 2 * MAX_SHELTER_BOXES],
+    /// xyz = foliage seasonal tint (linear RGB, default 1,1,1), w = storm wind gust strength 0..1.
+    pub foliage_season_tint: Vec4,
 }
 
 /// Camera matrices that survive to the next frame (previous-frame matrices for velocity).
@@ -75,6 +89,20 @@ pub struct GlobalsInput<'a> {
     pub exposure: (f32, f32),
     /// Probe grids and blend weight from `GiVolume::uniforms`.
     pub gi: ([Vec4; 2], f32),
+    /// Surface weather state for this frame.
+    pub weather: WeatherState,
+    /// Render-space centre of the toroidal ground-track window.
+    pub track_origin_xz: Vec2,
+    /// Toroidal ground-track window side in metres and strength/active flag.
+    pub track_size_m: f32,
+    pub track_strength: f32,
+    pub track_active: bool,
+    /// World-space (render-space) indoor/roof exclusion volumes; interiors stay 100% dry.
+    pub shelter_boxes: &'a [Aabb],
+    /// Multiplicative foliage/grass seasonal tint (linear RGB; `[1, 1, 1]` is the neutral default).
+    pub foliage_season_tint: [f32; 3],
+    /// Normalised storm wind gust strength `0..1` (drives stronger grass gust waves and bend).
+    pub wind_gust_strength: f32,
 }
 
 impl GlobalsGpu {
@@ -93,6 +121,20 @@ impl GlobalsGpu {
         let hist = i.history.unwrap_or(HistoryMatrices { view_proj_nj, vm_view_proj_nj, jitter: i.jitter });
         let fwd = i.camera.forward();
         let e = i.env;
+        let w = &i.weather;
+        let mut shelter_count = [0u32; 4];
+        let mut shelter_box = [Vec4::ZERO; 2 * MAX_SHELTER_BOXES];
+        let mut n = 0usize;
+        for b in i.shelter_boxes.iter().take(MAX_SHELTER_BOXES) {
+            if !b.is_valid() || !b.min.is_finite() || !b.max.is_finite() {
+                continue;
+            }
+            shelter_box[2 * n] = Vec4::new(b.min.x, b.min.y, b.min.z, 0.0);
+            shelter_box[2 * n + 1] = Vec4::new(b.max.x, b.max.y, b.max.z, 0.0);
+            n += 1;
+        }
+        shelter_count[0] = n as u32;
+        let track_size = if i.track_size_m.is_finite() && i.track_size_m > 0.0 { i.track_size_m } else { 64.0 };
         let g = Self {
             view,
             inv_view: view.inverse(),
@@ -127,6 +169,17 @@ impl GlobalsGpu {
             ambient_cube: [0, 1, 2, 3, 4, 5].map(|i| e.ambient_cube[i].extend(0.0)),
             gi_origin: i.gi.0,
             gi_params: Vec4::new(i.gi.1, 0.0, 0.0, 0.0),
+            weather: Vec4::new(w.rain_intensity.clamp(0.0, 1.0), w.snow_intensity.clamp(0.0, 1.0), w.wetness.clamp(0.0, 1.0), w.puddle_level.clamp(0.0, 1.0)),
+            weather2: Vec4::new(w.snow_cover.clamp(0.0, 1.0), w.lightning_flash.clamp(0.0, 1.0), i.track_origin_xz.x, i.track_origin_xz.y),
+            track_params: Vec4::new(track_size, 1.0 / track_size, i.track_strength.max(0.0), if i.track_active { 1.0 } else { 0.0 }),
+            shelter_count,
+            shelter_box,
+            foliage_season_tint: Vec4::new(
+                i.foliage_season_tint[0],
+                i.foliage_season_tint[1],
+                i.foliage_season_tint[2],
+                i.wind_gust_strength.clamp(0.0, 1.0),
+            ),
         };
         (g, HistoryMatrices { view_proj_nj, vm_view_proj_nj, jitter: i.jitter })
     }
@@ -138,6 +191,7 @@ mod tests {
     #[test]
     fn size_is_multiple_of_16() {
         assert_eq!(std::mem::size_of::<GlobalsGpu>() % 16, 0);
-        assert_eq!(std::mem::size_of::<GlobalsGpu>(), 11 * 64 + 26 * 16 + 32);
+        assert_eq!(std::mem::size_of::<GlobalsGpu>(), 11 * 64 + 26 * 16 + 32 + 3 * 16 + 16 + 32 * 16 + 16);
+        assert_eq!(std::mem::size_of::<GlobalsGpu>(), 109 * 16);
     }
 }

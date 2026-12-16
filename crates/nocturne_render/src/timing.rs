@@ -32,6 +32,8 @@ pub mod pass_names {
     pub const CLOUDS: &str = "clouds";
     pub const SHAFTS: &str = "shafts";
     pub const TRANSPARENT: &str = "transparent";
+    pub const WEATHER: &str = "weather";
+    pub const TRACKS: &str = "tracks";
     pub const TAA: &str = "taa";
     pub const BLOOM: &str = "bloom_meter";
     pub const POST: &str = "post";

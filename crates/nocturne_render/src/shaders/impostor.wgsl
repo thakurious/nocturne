@@ -266,7 +266,13 @@ fn fs_main(in: FsIn) -> FsOut {
     let view_depth = dot(in.world - G.camera_pos.xyz, G.camera_fwd.xyz);
     let sun_l = G.sun_dir.xyz;
     let sun_vis = impostor_sun_shadow(in.world, n, view_depth, in.cloud_vis);
-    let albedo = albedo_s * in.tint;
+    var albedo = season_foliage_tint(albedo_s * in.tint, G.foliage_season_tint.rgb);
+    // Upward-facing snow dusting on impostor canopies (blizzard/winter forests read snow-laden).
+    let snow_cover = clamp(G.weather2.x, 0.0, 1.0);
+    if (snow_cover > 0.1) {
+        let snow_mask = snow_cover * (0.26 + 0.74 * smoothstep(0.25, 0.80, n.y));
+        albedo = mix(albedo, vec3f(0.78, 0.83, 0.89) * 0.88, snow_mask * 0.90);
+    }
     // Matte foliage diffuse (imported leaf cards are rough ~0.8 with tiny specular): cheap Lambert key +
     // backlit transmission + upward-blended ambient cube, matching 3D cutout-foliage tone and luminance.
     let direct = albedo * (G.sun_illum.xyz / PI) * (max(dot(n, sun_l), 0.0) * sun_vis);

@@ -16,6 +16,10 @@
 @group(2) @binding(6) var tex_hero_albedo: texture_2d_array<f32>;
 @group(2) @binding(7) var tex_hero_normal: texture_2d_array<f32>;
 @group(2) @binding(8) var tex_hero_orm: texture_2d_array<f32>;
+// Toroidal ground-track map (R = depression depth m, G = displaced rim height m; 512x512 covering 64x64 m).
+@group(2) @binding(9) var tex_tracks: texture_2d<f32>;
+
+#include "lib/hash_noise.wgsl"
 
 // Material quality knobs (RenderSettings::material). a = (detail 0|1, hex tiling, macro variation, dust), b = (skirt, ablate bits, 0, 0),
 // c = (floor height y, compound radius m, skirt height m, 0).
@@ -390,15 +394,240 @@ fn world_overlays(o_in: MatOut, p: vec3f, ng: vec3f, ddx_p: vec3f, ddy_p: vec3f,
     return o;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 6 W6-4 dynamic weather: porous surface wetness, mirror-like rain-rippled puddles, organic upward-facing
+// snow cover and toroidal ground-deformation track shading (carved ruts + displaced rims + mud/water sheen).
+// Driven entirely by G.weather / G.weather2 / G.track_params. When everything is zero and no tracks are active,
+// eval_weather_tracks returns immediately with zero texture fetches (bit-identical Clear visuals).
+// Any point inside a shelter AABB has outdoor_exposure() == 0 and stays 100% warm, dry, puddle-free and snow-free.
+
+struct TrackSample {
+    depth: f32,
+    rim: f32,
+    grad: vec2f,   // world-space d(height)/d(xz) of (rim - depth)
+    mask: f32,
+}
+
+const TRACK_TEX_N: f32 = 512.0;
+
+fn sample_track_map(p_xz: vec2f) -> TrackSample {
+    var s = TrackSample(0.0, 0.0, vec2f(0.0), 0.0);
+    let size = max(G.track_params.x, 1e-3);
+    let inv = G.track_params.y;
+    let uv_raw = (p_xz - G.weather2.zw) * inv + vec2f(0.5);
+    if (any(uv_raw < vec2f(0.0)) || any(uv_raw > vec2f(1.0))) { return s; }
+    let edge = min(min(uv_raw.x, 1.0 - uv_raw.x), min(uv_raw.y, 1.0 - uv_raw.y));
+    let mask = smoothstep(0.0, 0.04, edge) * clamp(G.track_params.z, 0.0, 1.0);
+    if (mask <= 0.001) { return s; }
+    let off = 1.0 / TRACK_TEX_N;
+    let c = textureSampleLevel(tex_tracks, mat_samp, uv_raw, 0.0).rg;
+    let cx = textureSampleLevel(tex_tracks, mat_samp, uv_raw + vec2f(off, 0.0), 0.0).rg;
+    let cx2 = textureSampleLevel(tex_tracks, mat_samp, uv_raw - vec2f(off, 0.0), 0.0).rg;
+    let cy = textureSampleLevel(tex_tracks, mat_samp, uv_raw + vec2f(0.0, off), 0.0).rg;
+    let cy2 = textureSampleLevel(tex_tracks, mat_samp, uv_raw - vec2f(0.0, off), 0.0).rg;
+    let inv_two_texel_m = 1.0 / (2.0 * off * size);
+    let hx = ((cx.g - cx.r) - (cx2.g - cx2.r)) * inv_two_texel_m;
+    let hz = ((cy.g - cy.r) - (cy2.g - cy2.r)) * inv_two_texel_m;
+    s.depth = c.r * mask;
+    s.rim = c.g * mask;
+    s.grad = vec2f(hx, hz) * mask;
+    s.mask = mask;
+    return s;
+}
+
+// Organic puddle shapes ported from bevy_atmos wet.wgsl (MIT/Apache-2.0): gradient noise (no grid-aligned
+// edges, unlike value noise), its domain warped by a larger one, four octaves. 0..1, ~0.5 on average.
+fn puddle_grad(c: vec2f) -> vec2f {
+    var p3 = fract(vec3f(c.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    let a = fract((p3.x + p3.y) * p3.z) * 6.2831853;
+    return vec2f(cos(a), sin(a));
+}
+fn puddle_gnoise(p: vec2f) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let a = dot(puddle_grad(i), f);
+    let b = dot(puddle_grad(i + vec2f(1.0, 0.0)), f - vec2f(1.0, 0.0));
+    let c = dot(puddle_grad(i + vec2f(0.0, 1.0)), f - vec2f(0.0, 1.0));
+    let d = dot(puddle_grad(i + vec2f(1.0, 1.0)), f - vec2f(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+fn puddle_field(p: vec2f) -> f32 {
+    let warp = vec2f(puddle_gnoise(p * 0.19 + vec2f(3.1, 1.7)), puddle_gnoise(p * 0.19 + vec2f(7.7, 4.2))) * 2.2;
+    let q = p + warp;
+    let n = puddle_gnoise(q * 0.33) * 0.62 + puddle_gnoise(q * 0.87) * 0.26 + puddle_gnoise(q * 2.3) * 0.11 + puddle_gnoise(q * 5.9) * 0.05;
+    return clamp(0.5 + n * 0.95, 0.0, 1.0);
+}
+
+// Concentric expanding raindrop ripple rings in tiled jittered cells + gentle wind capillary undulation.
+fn puddle_ripple_gradient(p: vec2f, t: f32, rain: f32) -> vec2f {
+    var g = vec2f(0.0);
+    for (var layer = 0u; layer < 2u; layer = layer + 1u) {
+        let cs = 0.42 + 0.25 * f32(layer);
+        let q = p / cs + vec2f(f32(layer) * 13.7, f32(layer) * 7.3);
+        let c = floor(q);
+        let f = fract(q);
+        let h = std_hash22(c + vec2f(f32(layer) * 17.0, 31.0));
+        let h2 = std_hash22(c + vec2f(57.0, 13.0 + f32(layer) * 5.0));
+        let center = vec2f(0.28) + 0.44 * h;
+        let cycle = 0.85 + 0.65 * h2.x;
+        let phase = fract(t / cycle + h2.y * 3.17);
+        let dv = f - center;
+        let r = length(dv);
+        let radius = phase * 0.33;
+        let u = r - radius;
+        let sigma = 0.020 + 0.026 * phase;
+        let env = smoothstep(0.0, 0.08, phase) * (1.0 - smoothstep(0.70, 1.0, phase));
+        let e = exp(-(u * u) / (sigma * sigma));
+        let k = 118.0;
+        let wave = e * sin(u * k) * env;
+        let dwave = env * e * (cos(u * k) * k - (2.0 * u / (sigma * sigma)) * sin(u * k));
+        g += select(vec2f(0.0), (dv / max(r, 1e-4)) * dwave, r > 1e-4);
+    }
+    let wd = std_value_noise2_d(p * 6.5 + vec2f(t * 0.55, -t * 0.37));
+    g += wd.yz * 0.22;
+    return g * rain;
+}
+
+fn eval_weather_tracks(o_in: MatOut, p: vec3f, ng: vec3f, ddx_p: vec3f, ddy_p: vec3f, dist: f32, is_ground: bool) -> MatOut {
+    var o = o_in;
+    let rain = clamp(G.weather.x, 0.0, 1.0);
+    let snow_fall = clamp(G.weather.y, 0.0, 1.0);
+    let wet = clamp(G.weather.z, 0.0, 1.0);
+    let puddle_lvl = clamp(G.weather.w, 0.0, 1.0);
+    let snow_cover = clamp(G.weather2.x, 0.0, 1.0);
+    let tracks_on = G.track_params.w > 0.5 && G.track_params.z > 0.001 && ng.y > 0.55;
+    if (wet + puddle_lvl + snow_cover + rain + snow_fall <= 1e-4 && !tracks_on) {
+        return o;
+    }
+    // Shelter / indoor exclusion: sheltered interiors see zero weather or track effects.
+    if (outdoor_exposure(p) <= 0.001) {
+        return o;
+    }
+
+    // Shared grunge noise (coarse basins + micro breakup) only fetched when weather actually needs it.
+    var g_macro = 0.5;
+    var g_break = 0.5;
+    if (wet + puddle_lvl + snow_cover > 0.001) {
+        let uv = grunge_uv(p, ng);
+        let dx = grunge_dx(ddx_p, ng);
+        let dy = grunge_dx(ddy_p, ng);
+        g_macro = textureSampleGrad(tex_grunge, mat_samp, uv * GRUNGE_MACRO_SCALE, dx * GRUNGE_MACRO_SCALE, dy * GRUNGE_MACRO_SCALE).r;
+        let micro = textureSampleGrad(tex_grunge, mat_samp, uv * GRUNGE_MICRO_SCALE, dx * GRUNGE_MICRO_SCALE, dy * GRUNGE_MICRO_SCALE);
+        g_break = 0.60 * micro.g + 0.40 * micro.b;
+    }
+
+    // Pre-wet relative greenness mask (linear dark meadow turf has low absolute G ~0.12 but high (G - max(R,B))/G ~0.40).
+    let max_rb = max(o.albedo.r, o.albedo.b);
+    let green_ratio = (o.albedo.g - max_rb) / max(o.albedo.g, 0.02);
+    let pre_wet_veg = smoothstep(0.08, 0.30, green_ratio);
+
+    // Toroidal ground tracks (zero fetches unless active).
+    var tr = TrackSample(0.0, 0.0, vec2f(0.0), 0.0);
+    if (tracks_on) {
+        tr = sample_track_map(p.xz);
+    }
+    let tr_amt = clamp((tr.depth + tr.rim) * 12.0, 0.0, 1.0);
+    let trough = clamp(tr.depth / 0.10, 0.0, 1.0);
+
+    // ---- porous wetness: darkens porous surfaces and drops roughness into a wet sheen ----
+    // Cobbles/stone/wood go glossy (0.18), while porous terrain earth/turf stays rich damp soil (0.48).
+    let up = clamp(ng.y, 0.0, 1.0);
+    if (wet > 0.001) {
+        let porosity = (1.0 - o.metallic) * clamp(o.roughness, 0.2, 1.0);
+        o.albedo *= mix(vec3f(1.0), vec3f(0.48), porosity * wet);
+        let wet_rough_floor = select(0.18, 0.48, is_ground);
+        o.roughness = mix(o.roughness, min(o.roughness, wet_rough_floor), wet * (0.65 + 0.35 * up));
+    }
+
+    // ---- organic domain-warped puddles on flat upward faces, gated OFF green vegetated ground ----
+    // Puddles pool crisply on cobbles, stone paths and plazas (mirror water with concentric raindrop ripples),
+    // while triplanar terrain only gathers occasional puddles in dead-flat bare-earth hollows and never on meadow turf.
+    if (puddle_lvl > 0.001 && wet > 0.02) {
+        let flat = select(smoothstep(0.86, 0.96, ng.y), smoothstep(0.97, 0.996, ng.y), is_ground);
+        let n = puddle_field(p.xz) + (puddle_lvl - 0.6) * 0.55 + (wet - 0.6) * 0.25;
+        let soft = max(0.025, fwidth(n) * 1.5);
+        let p_thresh = select(0.64, 0.84, is_ground);
+        let field = smoothstep(p_thresh - soft, p_thresh + soft, n);
+        let not_veg = 1.0 - 0.98 * pre_wet_veg;
+        let terrain_cap = select(1.0, 0.55, is_ground);
+        let puddle = field * flat * smoothstep(0.02, 0.35, puddle_lvl) * not_veg * terrain_cap;
+        // Tracks that sit inside puddles slightly deepen the pooled water look (still suppressed on meadow grass).
+        let pd = max(puddle, trough * tr.mask * puddle_lvl * 0.85 * flat * not_veg);
+        if (pd > 0.001) {
+            o.normal = normalize(mix(o.normal, normalize(ng), pd * 0.94));
+            if (rain > 0.001) {
+                let rg = puddle_ripple_gradient(p.xz, G.time.x, rain);
+                o.normal = normalize(o.normal + vec3f(rg.x, 0.0, rg.y) * (0.011 * pd));
+            }
+            o.roughness = mix(o.roughness, 0.03, pd);
+            o.metallic = mix(o.metallic, 0.0, pd);
+            o.albedo = mix(o.albedo, o.albedo * 0.68 + vec3f(0.004, 0.005, 0.007), pd * 0.88);
+            o.ao = mix(o.ao, 1.0, pd * 0.35);
+        }
+    }
+
+    // ---- ground deformation tracks: carved normals, dark muddy troughs, wet rut sheen ----
+    if (tr.mask > 0.001) {
+        let slope_k = 0.9;
+        o.normal = normalize(vec3f(o.normal.x - tr.grad.x * slope_k, o.normal.y, o.normal.z - tr.grad.y * slope_k));
+        let mud = vec3f(0.085, 0.062, 0.040);
+        o.albedo = mix(o.albedo, mud, trough * 0.62 * tr.mask);
+        o.roughness = mix(o.roughness, 0.82, trough * 0.40 * tr.mask);
+        if (wet > 0.4 && tr.depth > 0.004) {
+            let sheen = smoothstep(0.4, 0.85, wet) * smoothstep(0.015, 0.075, tr.depth) * tr.mask;
+            o.roughness = mix(o.roughness, 0.06, sheen);
+            o.albedo = mix(o.albedo, vec3f(0.032, 0.038, 0.045), sheen * 0.48);
+        }
+    }
+
+    // ---- upward-facing snow accumulation, broken up organically and cut by compressed tracks ----
+    if (snow_cover > 0.001) {
+        let slope = smoothstep(0.45, 0.82, ng.y);
+        let organic = clamp(0.5 + 0.9 * (g_macro * 0.55 + g_break * 0.45 - 0.5), 0.0, 1.0);
+        let arg = snow_cover * 1.25 - (1.0 - organic) * 0.45 - tr_amt * 0.95;
+        let snow_mask = smoothstep(0.22, 0.68, arg) * slope * (1.0 - tr_amt * 0.55);
+        if (snow_mask > 0.001) {
+            let sparkle = clamp(std_value_noise2(p.xz * 7.0) * 0.6 + 0.4 * g_break, 0.0, 1.0);
+            let snow_col = vec3f(0.78, 0.83, 0.89) * 0.88;
+            o.albedo = mix(o.albedo, snow_col, snow_mask);
+            o.roughness = mix(o.roughness, mix(0.38, 0.55, sparkle), snow_mask);
+            o.metallic = mix(o.metallic, 0.0, snow_mask);
+            o.normal = normalize(mix(o.normal, ng, snow_mask * 0.55));
+            o.ao = mix(o.ao, max(o.ao, 0.82), snow_mask);
+        }
+        if (tr.mask > 0.001) {
+            // Compressed snow tracks expose dark earth / mud along the rut floor.
+            let compress = clamp(tr_amt * (0.45 + 0.55 * smoothstep(0.02, 0.32, snow_cover)), 0.0, 1.0);
+            o.albedo = mix(o.albedo, vec3f(0.115, 0.085, 0.055), compress * 0.62);
+            o.roughness = mix(o.roughness, 0.72, compress * 0.5);
+            o.normal = normalize(mix(o.normal, vec3f(0.0, 1.0, 0.0), compress * 0.25));
+        }
+    }
+    return o;
+}
+
 // Evaluate a material at a fragment: sampling core + world overlays when any overlay knob is on.
 fn eval_material(mid: u32, p: vec3f, n: vec3f, t: vec4f, uv: vec2f, ddx_p: vec3f, ddy_p: vec3f,
                  duvdx: vec2f, duvdy: vec2f, vcol: vec4f, tint: vec3f) -> MatOut {
     var o = eval_material_core(mid, p, n, t, uv, ddx_p, ddy_p, duvdx, duvdy, vcol, tint);
+    let dist = length(G.camera_pos.xyz - p);
+    let m = materials[mid];
+    let is_terrain = m.ids.y == 1u;
+    let is_ground = is_terrain || m.ids.z == 1u;
     if (MK.a.z + MK.a.w + MK.b.x > 0.0) {
-        let m = materials[mid];
-        let is_terrain = m.ids.y == 1u;
-        let is_static = is_terrain || m.ids.z == 1u;
-        o = world_overlays(o, p, n, ddx_p, ddy_p, is_terrain, is_static, length(G.camera_pos.xyz - p));
+        o = world_overlays(o, p, n, ddx_p, ddy_p, is_terrain, is_ground, dist);
     }
+    if (is_ground) {
+        // Apply seasonal foliage tint to vegetated (green) terrain turf so autumn/winter meadow borders
+        // match the 3D grass blades and forest canopies (exact no-op when foliage_season_tint == 1,1,1).
+        let max_rb = max(o.albedo.r, o.albedo.b);
+        let green_ratio = (o.albedo.g - max_rb) / max(o.albedo.g, 0.02);
+        let veg_mask = smoothstep(0.08, 0.30, green_ratio);
+        let tinted = season_foliage_tint(o.albedo, G.foliage_season_tint.rgb);
+        o.albedo = mix(o.albedo, tinted, veg_mask * 0.88);
+    }
+    o = eval_weather_tracks(o, p, n, ddx_p, ddy_p, dist, is_ground);
     return o;
 }

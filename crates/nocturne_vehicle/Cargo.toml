@@ -1,0 +1,16 @@
+[package]
+name = "nocturne_vehicle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nocturne_core.workspace = true
+nocturne_physics.workspace = true
+nocturne_gameplay.workspace = true
+nocturne_render.workspace = true
+glam.workspace = true
+
+[dev-dependencies]
+nocturne_procgen.workspace = true
+png.workspace = true

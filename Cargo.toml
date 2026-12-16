@@ -17,6 +17,9 @@ members = [
     "crates/nocturne_app",
     "crates/nocturne_foliage",
     "crates/nocturne_world",
+    "crates/nocturne_cloth",
+    "crates/nocturne_vehicle",
+    "crates/nocturne_fracture",
     "crates/nocturne",
     "samples",
     "tools/lab",
@@ -58,6 +61,9 @@ nocturne_platform = { path = "crates/nocturne_platform" }
 nocturne_app = { path = "crates/nocturne_app" }
 nocturne_foliage = { path = "crates/nocturne_foliage" }
 nocturne_world = { path = "crates/nocturne_world" }
+nocturne_cloth = { path = "crates/nocturne_cloth" }
+nocturne_vehicle = { path = "crates/nocturne_vehicle" }
+nocturne_fracture = { path = "crates/nocturne_fracture" }
 nocturne = { path = "crates/nocturne" }
 nocturne_cli = { path = "tools/cli" }
 

@@ -26,7 +26,10 @@ pub mod targets;
 pub mod timing;
 pub mod types;
 pub mod water; // W4-W1: CPU wave model and GPU band tiles
+pub mod weather; // W6-4: dynamic weather state, presets and ground-track stamps
 pub use water::{Wave, WaveSet}; // W4-W1
+pub use weather::{GroundTrackStamp, WeatherPreset, WeatherState}; // W6-4
+pub use nocturne_core::Aabb;
 
 pub use gi::{mean_albedo, GiSource};
 pub use impostor::{ImpostorBakePart, ImpostorDesc, ImpostorId, ImpostorInstance, ImpostorMeta};

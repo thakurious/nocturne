@@ -1223,6 +1223,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nocturne_cloth"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam 0.34.3",
+ "nocturne_core",
+ "nocturne_procgen",
+ "nocturne_render",
+ "png",
+ "pollster",
+ "rayon",
+ "wgpu",
+]
+
+[[package]]
 name = "nocturne_core"
 version = "0.1.0"
 dependencies = [
@@ -1247,6 +1262,18 @@ dependencies = [
  "glam 0.34.3",
  "nocturne_core",
  "nocturne_terrain",
+]
+
+[[package]]
+name = "nocturne_fracture"
+version = "0.1.0"
+dependencies = [
+ "glam 0.34.3",
+ "nocturne_core",
+ "nocturne_physics",
+ "nocturne_procgen",
+ "nocturne_render",
+ "png",
 ]
 
 [[package]]
@@ -1364,6 +1391,19 @@ name = "nocturne_ui"
 version = "0.1.0"
 dependencies = [
  "nocturne_render",
+]
+
+[[package]]
+name = "nocturne_vehicle"
+version = "0.1.0"
+dependencies = [
+ "glam 0.34.3",
+ "nocturne_core",
+ "nocturne_gameplay",
+ "nocturne_physics",
+ "nocturne_procgen",
+ "nocturne_render",
+ "png",
 ]
 
 [[package]]

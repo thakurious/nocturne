@@ -7,6 +7,7 @@
 
 pub mod command;
 pub mod entity;
+pub mod environment;
 pub mod scene;
 
 pub use command::{
@@ -17,6 +18,9 @@ pub use command::{
 pub use entity::{
     Bounds, ColliderRef, Component, EntityId, Kind, LightComponent, LightNode, MeshRef, Name,
     SparseSet, TagSet, Tags, Transform, Velocity, World, WorldStats,
+};
+pub use environment::{
+    ClimateProfile, EnvironmentController, Season, WeatherPreset, WorldEnvironmentSnapshot,
 };
 pub use scene::{EntitySpec, SceneDesc};
 

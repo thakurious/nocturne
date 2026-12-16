@@ -19,6 +19,10 @@ Built-in components: `Name`, `Transform`, `Bounds`, `Tags`, `Kind`, `Velocity`, 
 - `src/scene.rs`: `SceneDesc` and `EntitySpec` with deterministic `apply_to` and `snapshot`.
 - `src/command.rs`: `Command`, `CommandBus`, `CommandResult`, `CommandError`, `WorldEvent`, the
   zero-dependency `JsonValue` parser/serializer and strict validation/execution helpers.
+- `src/environment.rs`: the unified top/bottom **Environment & Weather Framework** (wave 6 W6-4b):
+  `EnvironmentController`, `Season`, `ClimateProfile`, `WeatherPreset` and the per-tick
+  `WorldEnvironmentSnapshot` integration outputs for renderer, vegetation, cloth, vehicles and audio.
+  Pure CPU with only `glam` (no `nocturne_render` dependency, preserving foundation layering).
 - `src/lib.rs`: public re-exports and unit tests.
 
 ## Entry points
@@ -59,6 +63,18 @@ Built-in components: `Name`, `Transform`, `Bounds`, `Tags`, `Kind`, `Velocity`, 
 | `WorldStats` | `pub struct WorldStats` | Entity/slot/component counters with `to_json`. |
 | `MAX_STEP_TICKS` | `pub const MAX_STEP_TICKS: u32 = 10_000` | Maximum ticks allowed in one `step` command. |
 | `MAX_STEP_DT` | `pub const MAX_STEP_DT: f32 = 1.0` | Maximum `dt` in seconds allowed in one `step` command. |
+| `EnvironmentController` | `pub struct EnvironmentController` | Deterministic time/calendar/season/climate/weather controller; pure CPU, renderer-agnostic. |
+| `EnvironmentController::advance` | `pub fn advance(&mut self, dt: f32) -> WorldEnvironmentSnapshot` | Integrate time, weather transitions, wetness/puddle/snow lags, gust envelope and lightning schedule. |
+| `EnvironmentController::snapshot` | `pub fn snapshot(&self) -> WorldEnvironmentSnapshot` | Read the current world-integration outputs without advancing. |
+| `EnvironmentController::set_weather` | `pub fn set_weather(&mut self, preset: WeatherPreset)` | Begin a smooth transition to a weather preset (soak/dry, puddle and snow lags). |
+| `EnvironmentController::set_weather_instant` | `pub fn set_weather_instant(&mut self, preset: WeatherPreset)` | Jump to a preset's steady-state targets for deterministic captures. |
+| `EnvironmentController::set_season` | `pub fn set_season(&mut self, season: Season)` | Select the season driving foliage tint, daylight bias, temperature and snowline. |
+| `EnvironmentController::set_climate` | `pub fn set_climate(&mut self, climate: ClimateProfile)` | Select the climate profile driving weather probabilities, wind, fog and temperature. |
+| `EnvironmentController::sample_weather_preset` | `pub fn sample_weather_preset(&self, roll: f32) -> WeatherPreset` | Deterministic weighted preset choice in `0..1`. |
+| `Season` | `pub enum Season { Spring, Summer, Autumn, Winter }` | Seasonal tint, daylight bias, base temperature and snowline. |
+| `ClimateProfile` | `pub enum ClimateProfile { Temperate, Alpine, Arid, Coastal }` | Climate weights, wind baseline, fog tendency and temperature curve. |
+| `WeatherPreset` | `pub enum WeatherPreset` | Clear, Overcast, LightRain, HeavyRain, Thunderstorm, LightSnow, Blizzard, DustStorm. |
+| `WorldEnvironmentSnapshot` | `pub struct WorldEnvironmentSnapshot` | Per-tick outputs: weather/wetness/puddles/snow/fog/cloud/lightning, wind + gust, season tint, grip scale, audio levels/trigger. |
 
 ## JSON command shapes
 
@@ -80,11 +96,13 @@ out-of-range `ticks > 10000`, and `dt` outside `(0, 1]`. Errors never panic and 
 
 ## Tests
 
-- `nice -n 10 cargo test --release -p nocturne_world` — 26 unit tests: generational reuse and stale-id
+- `nice -n 10 cargo test --release -p nocturne_world` — 33 unit tests: generational reuse and stale-id
   rejection, dense component insert/get/remove, deterministic sorted-slot iteration, scene apply/snapshot
   round-trip, valid and invalid JSON commands (NaN, Inf, out-of-range dt/ticks, dead/stale/unknown entities,
   malformed JSON, unknown command, invalid scale/rotation/light), JSON parser escapes/duplicate keys/depth,
-  and bit-deterministic fixed-step velocity integration.
+  bit-deterministic fixed-step velocity integration, plus 7 environment tests covering season tints/daylight,
+  climate weights, rain soak/dry and puddle lag, snow accumulation/melt and vehicle grip scaling, storm gust
+  sweep envelope, deterministic lightning/thunder triggers and time/calendar determinism.
 
 ## Feature limits
 

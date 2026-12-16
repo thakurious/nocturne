@@ -63,6 +63,14 @@ fn vs_main(in: VsIn) -> VsOut {
     return o;
 }
 
+#ifdef FOLIAGE_CUTOUT
+#define FOLIAGE_SEASON_WEATHER 1
+#endif
+#ifndef FOLIAGE_SEASON_WEATHER
+#ifdef FOLIAGE_TWO_SIDED
+#define FOLIAGE_SEASON_WEATHER 1
+#endif
+#endif
 #ifdef FOLIAGE_TWO_SIDED
 @fragment
 fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
@@ -92,7 +100,20 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
 #else
     let ng = normalize(in.normal);
 #endif
-    let mo = eval_material(inst.material, in.world, ng, in.tangent, in.uv, ddx_p, ddy_p, duvdx, duvdy, in.color, inst.tint.rgb);
+    var mo = eval_material(inst.material, in.world, ng, in.tangent, in.uv, ddx_p, ddy_p, duvdx, duvdy, in.color, inst.tint.rgb);
+#ifdef FOLIAGE_SEASON_WEATHER
+    // Seasonal foliage tint (default [1,1,1] = neutral) + upward-facing snow dusting on boughs/leaves so
+    // blizzard/winter forests read snow-laden instead of summer dark-green.
+    mo.albedo = season_foliage_tint(mo.albedo, G.foliage_season_tint.rgb);
+    let foliage_snow = clamp(G.weather2.x, 0.0, 1.0);
+    if (foliage_snow > 0.1) {
+        let snow_mask = foliage_snow * (0.26 + 0.74 * smoothstep(0.25, 0.80, ng.y));
+        let snow_col = vec3f(0.78, 0.83, 0.89) * 0.88;
+        mo.albedo = mix(mo.albedo, snow_col, snow_mask * 0.90);
+        mo.roughness = mix(mo.roughness, 0.55, snow_mask * 0.8);
+        mo.normal = normalize(mix(mo.normal, ng, snow_mask * 0.35));
+    }
+#endif
 
     let dbg = G.params.y;
     if (dbg == DEBUG_ALBEDO) { return vec4f(mo.albedo, 1.0); }
@@ -151,7 +172,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
         if (dbg == DEBUG_AMBIENT_ONLY) { return vec4f(max(ambient, vec3f(0.0)) * G.exposure.x, 1.0); }
         if (dbg == DEBUG_LOCAL_ONLY) { return vec4f(max(local, vec3f(0.0)) * G.exposure.x, 1.0); }
     }
-    var lo = direct + local + ambient + emissive;
+    // Storm lightning flash: brief cool-white key light (diffuse + PBR specular glints on wet puddles).
+    var flash_light = vec3f(0.0);
+    let flash = clamp(G.weather2.y, 0.0, 1.0);
+    if (flash > 0.001) {
+        let flash_dir = normalize(vec3f(-0.30, 0.82, 0.35));
+        // Scale the brief lightning illuminance so the flash stays readable at night and day alike.
+        let flash_illum = vec3f(0.62, 0.76, 1.0) * (0.68 / max(G.exposure.x, 1e-4));
+        flash_light = brdf_cos(n, v, flash_dir, s) * flash_illum * flash + ambient * (0.9 * flash);
+    }
+    var lo = direct + local + ambient + emissive + flash_light;
 #ifdef FOLIAGE_CUTOUT
 #ifdef FOLIAGE_TWO_SIDED
     // Transmitted sunlight through thin two-sided cut-out leaves; n is the shading normal facing the viewer.

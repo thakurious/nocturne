@@ -251,7 +251,13 @@ fn fs_shafts_composite(in: ShaftsCompOut) -> @location(0) vec4f {
     let raw = acc / max(ws, 1e-6);
     let finite_rgb = select(vec3f(0.0), raw, raw == raw);
     let safe = min(max(finite_rgb, vec3f(0.0)), vec3f(16.0));
+    // Storm lightning flash: illuminate the atmospheric shafts (brighter where the shafts already carry light).
+    let flash = clamp(G.weather2.y, 0.0, 1.0);
+    let shaft_presence = smoothstep(0.0, 0.04, dot(safe, vec3f(0.3333)));
+    let flash_rad = 0.26 / max(G.exposure.x, 1e-4);
+    let lit = safe * (1.0 + 3.2 * flash)
+        + vec3f(0.55, 0.68, 0.95) * flash * flash_rad * shaft_presence;
     // Raw buffer is un-pre-exposed kilonits; apply the frame's pre-exposure here.
-    return vec4f(safe * G.exposure.x, 0.0);
+    return vec4f(max(lit, vec3f(0.0)) * G.exposure.x, 0.0);
 }
 #endif // KERNEL_SHAFTS_COMPOSITE

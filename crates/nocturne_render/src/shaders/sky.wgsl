@@ -187,8 +187,11 @@ fn cirrus_layer(dir: vec3f, px_angle: f32) -> vec4f {
     let t_sun = pow(max(disc_transmittance(sun_elev), vec3f(0.02)), vec3f(0.33));
     let moon_elev = asin(clamp(G.celestial_moon.y, -1.0, 1.0));
     let t_moon = pow(max(disc_transmittance(moon_elev), vec3f(0.02)), vec3f(0.33));
-    let sun_lit = G.celestial_sun.w * t_sun * max(dot(G.celestial_sun.xyz, vec3f(0.0, 1.0, 0.0)), 0.05);
-    let moon_lit = G.moon_color.xyz * 8.0 * t_moon * max(dot(G.celestial_moon.xyz, vec3f(0.0, 1.0, 0.0)), 0.0);
+    // Direct sun must not light cirrus once it is below the horizon (the clamped transmittance floor only
+    // approximates twilight high-altitude scattering; without this cutoff dense night overcast turns white).
+    let sun_above = smoothstep(-0.12, 0.02, G.celestial_sun.y);
+    let sun_lit = G.celestial_sun.w * t_sun * max(dot(G.celestial_sun.xyz, vec3f(0.0, 1.0, 0.0)), 0.05) * sun_above;
+    let moon_lit = G.moon_color.xyz * 0.32 * t_moon * max(dot(G.celestial_moon.xyz, vec3f(0.0, 1.0, 0.0)), 0.0);
     let ambient = sky_radiance(vec3f(0.0, 1.0, 0.0)) * 0.6;
     let lit = (sun_lit + moon_lit) * (0.35 + 0.65 * edge_bright) + ambient;
     return vec4f(lit * alpha, alpha);
@@ -224,6 +227,43 @@ fn fs_sky(in: VsOut) -> @location(0) vec4f {
     // Aureole: the soft glow of moonlight scattered by dust and thin cloud around the disc.
     let glow = pow(to_moon, 2200.0) * 0.55 + pow(to_moon, 180.0) * 0.045 + pow(to_moon, 18.0) * 0.004;
     col += G.moon_color.xyz * glow * moon_up;
+    // Overcast veil: high cloud coverage greys and mutes the sky dome (Clear's default 0.35 leaves it untouched).
+    let cov = clamp(G.sky_zenith.w, 0.0, 1.0);
+    let veil = smoothstep(0.45, 0.95, cov);
+    if (veil > 0.001) {
+        let lum0 = dot(col, vec3f(0.2126, 0.7152, 0.0722));
+        col = mix(col, vec3f(lum0) * 0.72, veil * 0.72);
+    }
+    // Brooding storm stratus blanket: rain/storm/blizzard (coverage > 0.65) lay a soft multi-octave slate-grey
+    // overcast deck behind the volumetric storm puffs, closing dark-blue gaps and dampening the horizon in mist.
+    let storm = smoothstep(0.65, 0.88, cov);
+    if (storm > 0.001) {
+        let t = G.time.x;
+        let inv_y = 1.0 / (max(dir.y, 0.0) + 0.32);
+        let flow = dir.xz * inv_y * 1.15 + G.wind.xy * (0.011 * t);
+        let n1 = sky_vnoise(vec3f(flow * 1.35, t * 0.012));
+        let n2 = sky_vnoise(vec3f(flow * 2.9 + vec2f(3.7, 1.9), t * 0.026));
+        let n3 = sky_vnoise(vec3f(flow * 6.3 + vec2f(-1.3, 5.1), t * 0.049));
+        let oct = n1 * 0.55 + n2 * 0.30 + n3 * 0.15;
+        // Smooth broad sky radiance base (NOT per-pixel col, which contains bright cirrus patch spikes).
+        let lvec = vec3f(0.2126, 0.7152, 0.0722);
+        let zenith_l = dot(G.sky_zenith.xyz, lvec);
+        let horizon_l = dot(G.sky_horizon.xyz, lvec);
+        let base_l = mix(horizon_l, zenith_l, smoothstep(0.0, 0.65, dir.y)) * 0.86;
+        let slate = vec3f(base_l * (0.68 + 0.42 * oct)) * vec3f(0.80, 0.87, 1.02);
+        let deck = storm * (0.72 + 0.24 * oct);
+        col = mix(col, slate, deck);
+        // Damp mist along the horizon line where the distant tree line dissolves into the storm.
+        let horizon_mist = exp(-max(dir.y, 0.0) * 5.5);
+        col = mix(col, vec3f(base_l) * vec3f(0.86, 0.90, 0.98) * 1.06, storm * horizon_mist * 0.55);
+    }
+    // Storm lightning flash: illuminate the whole sky dome, strongest near the horizon, in cool blue-white.
+    let flash = clamp(G.weather2.y, 0.0, 1.0);
+    if (flash > 0.001) {
+        let horizon_f = exp(-max(dir.y, 0.0) * 3.0);
+        let flash_rad = 0.34 / max(G.exposure.x, 1e-4);
+        col = col * (1.0 + 1.4 * flash) + vec3f(0.62, 0.76, 1.0) * flash * flash_rad * (0.26 + 0.74 * horizon_f);
+    }
     return vec4f(max(col, vec3f(0.0)) * G.exposure.x, 1.0);
 }
 
@@ -279,6 +319,16 @@ fn fs_fog(in: VsOut) -> @location(0) vec4f {
         let dust_rgb = (1.0 - t_dust) * dust_albedo * (sun_term + sky_term + G.ambient_fill.xyz);
         col = col * t_dust + dust_rgb;
         trans *= t_dust;
+    }
+
+    // Damp storm mist: when overcast storm coverage is high, softly veil distant geometry and the horizon tree
+    // line in cool grey rain haze (zero effect on Clear's 0.35 default).
+    let storm_cov = smoothstep(0.65, 0.88, clamp(G.sky_zenith.w, 0.0, 1.0));
+    if (storm_cov > 0.001) {
+        let mist = storm_cov * smoothstep(35.0, 520.0, dist) * 0.42;
+        let mist_dir = normalize(vec3f(dir.x, max(dir.y, 0.0) * 0.22 + 0.015, dir.z));
+        let mist_src = sky_radiance(mist_dir) * 0.62 + G.ambient_fill.xyz * 0.08;
+        col = mix(col, max(mist_src, vec3f(0.0)), mist);
     }
 
     return vec4f(max(col, vec3f(0.0)) * G.exposure.x, clamp(trans, 0.0, 1.0));

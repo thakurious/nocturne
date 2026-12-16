@@ -1,7 +1,15 @@
 //! Command line parsing (no external crates).
 
-use nocturne_render::{DebugView, QualityPreset};
+use nocturne_render::{DebugView, QualityPreset, WeatherPreset};
 use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeasonArg {
+    Spring,
+    Summer,
+    Autumn,
+    Winter,
+}
 
 #[derive(Debug, Clone)]
 pub enum Mode {
@@ -39,6 +47,12 @@ pub struct Cli {
     /// (default 4, a fast turn) and write them as `<view>_seq<k>.png` (temporal-pass motion checks).
     pub seq_frames: u32,
     pub seq_yaw: f32,
+    /// `--weather clear|rain|storm|snow|blizzard`: dynamic weather preset for terrain captures/bench playback.
+    pub weather: Option<WeatherPreset>,
+    /// `--season spring|summer|autumn|winter`: seasonal environment controller (foliage tint, weather/lifecycle).
+    pub season: Option<SeasonArg>,
+    /// `--video N`: render N consecutive animated PNG frames (`video_0000.png`...) of the captured view.
+    pub video_frames: u32,
 }
 
 impl Cli {
@@ -104,6 +118,8 @@ pub const USAGE: &str = "nocturne_lab [OPTIONS]
 common: --scene terrain|water|test (default test)
         --preset low|medium|high|ultra   --debug-view lit|albedo|normals|roughness|metallic|depth|velocity|ao|batch
         --time-of-day H   --no-vsync   --drs on|off   --pipelined (2 frames in flight)
+        --weather clear|rain|storm|snow|blizzard   --season spring|summer|autumn|winter
+        --video N (animated PNG sequence)
         --exit-after FRAMES (windowed runs: quit by itself, never grabs the mouse)";
 
 fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -116,7 +132,7 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
 }
 
 pub fn parse(args: &[String]) -> Result<Cli, String> {
-    let mut cli = Cli { mode: Mode::Play, size: None, preset: None, debug_view: None, exit_after: None, no_vsync: false, time_of_day: None, scene_test: true, scene_terrain: false, pipelined: false, texture_size: 512, overrides: Vec::new(), ab: Vec::new(), converge: 8, seq_frames: 0, seq_yaw: 4.0 };
+    let mut cli = Cli { mode: Mode::Play, size: None, preset: None, debug_view: None, exit_after: None, no_vsync: false, time_of_day: None, scene_test: true, scene_terrain: false, pipelined: false, texture_size: 512, overrides: Vec::new(), ab: Vec::new(), converge: 8, seq_frames: 0, seq_yaw: 4.0, weather: None, season: None, video_frames: 0 };
     let (mut capture, mut bench, mut list) = (None::<Vec<String>>, false, false);
     let (mut out, mut warmup, mut seconds, mut windowed) = (PathBuf::from("captures"), 30u32, 10.0f32, false);
     let mut it = args.iter();
@@ -135,7 +151,16 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 let v = val(&mut it, a)?;
                 cli.debug_view = Some(DebugView::parse(&v).ok_or_else(|| format!("unknown debug view '{v}'"))?);
             }
-            "--time-of-day" => cli.time_of_day = Some(val(&mut it, a)?.parse().map_err(|_| "bad --time-of-day")?),
+            "--time-of-day" => {
+                let v = val(&mut it, a)?;
+                let hours = if let Some((h, m)) = v.split_once(':') {
+                    h.parse::<f32>().map_err(|_| "bad --time-of-day")?
+                        + m.parse::<f32>().map_err(|_| "bad --time-of-day")? / 60.0
+                } else {
+                    v.parse::<f32>().map_err(|_| "bad --time-of-day")?
+                };
+                cli.time_of_day = Some(hours);
+            }
             "--exit-after" => cli.exit_after = Some(val(&mut it, a)?.parse().map_err(|_| "bad --exit-after")?),
             "--seconds" => seconds = val(&mut it, a)?.parse().map_err(|_| "bad --seconds")?,
             "--bench" => bench = true,
@@ -177,6 +202,28 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
                 cli.ab.push((k.to_string(), x.parse().map_err(|_| "bad --ab value")?));
             }
             "--tex" => cli.texture_size = val(&mut it, a)?.parse().map_err(|_| "bad --tex")?,
+            "--weather" => {
+                let v = val(&mut it, a)?;
+                cli.weather = Some(match v.as_str() {
+                    "clear" => WeatherPreset::Clear,
+                    "rain" => WeatherPreset::HeavyRain,
+                    "storm" => WeatherPreset::Thunderstorm,
+                    "snow" => WeatherPreset::LightSnow,
+                    "blizzard" => WeatherPreset::Blizzard,
+                    _ => return Err(format!("--weather expects clear|rain|storm|snow|blizzard, got '{v}'")),
+                });
+            }
+            "--season" => {
+                let v = val(&mut it, a)?;
+                cli.season = Some(match v.as_str() {
+                    "spring" => SeasonArg::Spring,
+                    "summer" => SeasonArg::Summer,
+                    "autumn" | "fall" => SeasonArg::Autumn,
+                    "winter" => SeasonArg::Winter,
+                    _ => return Err(format!("--season expects spring|summer|autumn|winter, got '{v}'")),
+                });
+            }
+            "--video" => cli.video_frames = val(&mut it, a)?.parse().map_err(|_| "bad --video")?,
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument '{other}'")),
         }
@@ -219,6 +266,22 @@ mod tests {
         assert!(!p("--scene water --capture sea_horizon").unwrap().scene_terrain);
         assert!(p("--scene dunes").is_err());
     }
+    #[test]
+    fn weather_and_video_flags_parse() {
+        let c = p("--scene terrain --weather storm --video 90 --capture village_lane").unwrap();
+        assert_eq!(c.weather, Some(WeatherPreset::Thunderstorm));
+        assert_eq!(c.video_frames, 90);
+        assert_eq!(p("--weather rain").unwrap().weather, Some(WeatherPreset::HeavyRain));
+        assert_eq!(p("--weather snow").unwrap().weather, Some(WeatherPreset::LightSnow));
+        assert_eq!(p("--weather blizzard").unwrap().weather, Some(WeatherPreset::Blizzard));
+        assert_eq!(p("--weather clear").unwrap().weather, Some(WeatherPreset::Clear));
+        assert!(p("--weather hail").is_err());
+        let c = p("--season autumn --weather clear --time-of-day 17.0").unwrap();
+        assert_eq!(c.season, Some(SeasonArg::Autumn));
+        assert_eq!(p("--season winter").unwrap().season, Some(SeasonArg::Winter));
+        assert!(p("--season monsoon").is_err());
+    }
+
     #[test]
     fn bad_args_error() {
         assert!(p("--size 12").is_err());

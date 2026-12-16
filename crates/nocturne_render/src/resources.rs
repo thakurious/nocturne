@@ -870,6 +870,9 @@ pub struct MaterialTable {
     sampler: wgpu::Sampler,
     knobs: wgpu::Buffer,
     grunge: wgpu::Texture,
+    /// 1x1 zero fallback for the toroidal ground-track map (R=depth, G=rim) until a tracks pass binds its view.
+    _tracks_dummy: wgpu::Texture,
+    tracks_view: wgpu::TextureView,
     pub bind_group: wgpu::BindGroup,
     warned_full: bool,
     formats: MapFormats,
@@ -928,8 +931,20 @@ impl MaterialTable {
         });
         queue.write_buffer(&knobs, 0, bytemuck::bytes_of(&MatKnobsGpu::from_settings(&Default::default())));
         let grunge_view_tex = Self::make_grunge_texture(device, queue);
+        let tracks_dummy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tracks fallback (1x1 zero)"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let tracks_view = tracks_dummy.create_view(&Default::default());
         let (d0, d1, d2) = (array_view(&dummy[0]), array_view(&dummy[1]), array_view(&dummy[2]));
-        let bind_group = Self::make_group(device, layout, &d0, &d1, &d2, &sampler, &knobs, &grunge_view_tex, [&d0, &d1, &d2]);
+        let bind_group = Self::make_group(device, layout, &d0, &d1, &d2, &sampler, &knobs, &grunge_view_tex, [&d0, &d1, &d2], &tracks_view);
         let styles = PENDING_POOL_STYLES.with(|p| p.borrow_mut().take()).unwrap_or_else(|| Arc::new(Mutex::new(Vec::new())));
         Self {
             buffer,
@@ -941,6 +956,8 @@ impl MaterialTable {
             sampler,
             knobs,
             grunge: grunge_view_tex,
+            _tracks_dummy: tracks_dummy,
+            tracks_view,
             bind_group,
             warned_full: false,
             formats: if compressed { MapFormats::compressed() } else { MapFormats::plain() },
@@ -980,7 +997,7 @@ impl MaterialTable {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn make_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, a: &wgpu::TextureView, n: &wgpu::TextureView, o: &wgpu::TextureView, s: &wgpu::Sampler, k: &wgpu::Buffer, g: &wgpu::Texture, hero: [&wgpu::TextureView; 3]) -> wgpu::BindGroup {
+    fn make_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, a: &wgpu::TextureView, n: &wgpu::TextureView, o: &wgpu::TextureView, s: &wgpu::Sampler, k: &wgpu::Buffer, g: &wgpu::Texture, hero: [&wgpu::TextureView; 3], tracks: &wgpu::TextureView) -> wgpu::BindGroup {
         let gv = g.create_view(&Default::default());
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("material textures (group 2)"),
@@ -995,6 +1012,7 @@ impl MaterialTable {
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(hero[0]) },
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(hero[1]) },
                 wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(hero[2]) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(tracks) },
             ],
         })
     }
@@ -1032,7 +1050,13 @@ impl MaterialTable {
         let hero = self.hero.as_ref().map(|t| [array_view(&t.albedo), array_view(&t.normal), array_view(&t.orm)]);
         let m = main.as_ref().unwrap_or(&dummy);
         let h = hero.as_ref().unwrap_or(&dummy);
-        self.bind_group = Self::make_group(device, layout, &m[0], &m[1], &m[2], &self.sampler, &self.knobs, &self.grunge, [&h[0], &h[1], &h[2]]);
+        self.bind_group = Self::make_group(device, layout, &m[0], &m[1], &m[2], &self.sampler, &self.knobs, &self.grunge, [&h[0], &h[1], &h[2]], &self.tracks_view);
+    }
+
+    /// Install the toroidal ground-track map view (R=depth, G=rim) sampled by terrain/world materials.
+    pub fn set_tracks_view(&mut self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout, view: wgpu::TextureView) {
+        self.tracks_view = view;
+        self.rebuild_group(device, layout);
     }
 
     pub fn texture_size(&self) -> u32 {

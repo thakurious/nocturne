@@ -18,6 +18,9 @@
 #include "ambient.wgsl"
 #include "local_lights.wgsl"
 
+// Shared toroidal ground-track map (R=depth, G=rim), exposed on group 1 binding 12 for blade crushing.
+@group(1) @binding(12) var grass_tracks: texture_2d<f32>;
+
 struct GrassUniforms {
     center_radius: vec4f, // xy = ring toroidal centre XZ, z = ring radius_m, w = toroidal side S = 2 * radius_m
     map: vec4f,           // xy = patch origin_xz, z = span_m, w = 1 / span_m
@@ -54,6 +57,21 @@ fn sample_cw(uv: vec2f) -> vec4f {
 }
 fn sample_tip(uv: vec2f) -> vec4f {
     return sample_bilinear(tip_color, uv);
+}
+// Manual bilinear fetch of the R/G track map (vertex-stage safe: no sampler needed).
+fn sample_track_bilinear(uv: vec2f) -> vec2f {
+    let dims_i = vec2i(textureDimensions(grass_tracks));
+    let p = uv * vec2f(dims_i) - vec2f(0.5);
+    let i = vec2i(floor(p));
+    let f = fract(p);
+    let hi = dims_i - vec2i(1);
+    let i0 = clamp(i, vec2i(0), hi);
+    let i1 = clamp(i + vec2i(1), vec2i(0), hi);
+    let a = textureLoad(grass_tracks, i0, 0).rg;
+    let b = textureLoad(grass_tracks, vec2i(i1.x, i0.y), 0).rg;
+    let c = textureLoad(grass_tracks, vec2i(i0.x, i1.y), 0).rg;
+    let d = textureLoad(grass_tracks, i1, 0).rg;
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
 fn grass_hash(p: vec2f) -> f32 {
@@ -109,6 +127,7 @@ struct VsOut {
     @location(7) t: f32,
     @location(8) drift: f32,
     @location(9) horizon_fade: f32,
+    @location(10) crush: f32,
 };
 
 fn collapsed_vertex() -> VsOut {
@@ -125,6 +144,7 @@ fn collapsed_vertex() -> VsOut {
     o.t = 0.0;
     o.drift = 0.5;
     o.horizon_fade = 0.0;
+    o.crush = 0.0;
     return o;
 }
 
@@ -167,6 +187,17 @@ fn vs_main(in: VsIn) -> VsOut {
     let w_detail = grass_value_noise(wrapped0 * 0.91 + vec2f(3.1, 41.9)) - 0.5;
     let warp = vec2f(w_macro_x * 1.3 + w_detail * 0.7, w_macro_z * 1.3 - w_detail * 0.7);
     let wrapped = wrapped0 + warp * (0.65 * cell);
+
+    // Ground deformation tracks crush blades down into the carved ruts so terrain ruts stay readable in grass.
+    var track_crush = 0.0;
+    if (G.track_params.w > 0.5 && G.track_params.z > 0.001) {
+        let tuv = (wrapped - G.weather2.zw) * G.track_params.y + vec2f(0.5);
+        if (all(tuv >= vec2f(0.0)) && all(tuv <= vec2f(1.0))) {
+            let tedge = min(min(tuv.x, 1.0 - tuv.x), min(tuv.y, 1.0 - tuv.y));
+            let tr = sample_track_bilinear(tuv);
+            track_crush = clamp((tr.x * 15.0 + tr.y * 9.0) * smoothstep(0.0, 0.04, tedge) * G.track_params.z, 0.0, 1.0);
+        }
+    }
 
     let uv_map = (wrapped - U.map.xy) * U.map.w;
     if (any(uv_map < vec2f(0.01)) || any(uv_map > vec2f(0.99))) {
@@ -279,7 +310,8 @@ fn vs_main(in: VsIn) -> VsOut {
     }
 
     // Graceful arched blade length (an arched blade's vertical height is ~0.6x H).
-    let H = max(hd.z, 0.0) * height_mul * tier_h * dist_fade;
+    let H_base = max(hd.z, 0.0) * height_mul * tier_h * dist_fade;
+    let H = H_base * (1.0 - 0.62 * track_crush);
     if (H <= 1e-4) {
         return collapsed_vertex();
     }
@@ -302,24 +334,32 @@ fn vs_main(in: VsIn) -> VsOut {
     );
 
     // Rolling gust wave sweeping across the meadow. In still air the motion stops (frozen at 0.35) while the
-    // gentle natural prevailing-breeze lay remains.
-    let gust_freq = 1.35 + 0.28 * min(speed, 10.0);
+    // gentle natural prevailing-breeze lay remains. Storm gust strength speeds the sweep and deepens the bend.
+    let gust_strength = clamp(G.foliage_season_tint.w, 0.0, 1.0);
+    let gust_freq = 1.35 + 0.26 * min(speed, 10.0) + 0.36 * gust_strength;
     let wave_base = dot(blade_xz, base_dir) * 0.24 + grass_value_noise(blade_xz * 0.075) * 4.2;
     let wave_phase_now = wave_base - G.time.x * gust_freq;
     let wave_phase_prev = wave_base - (G.time.x - G.time.y) * gust_freq;
     let gust_now = select(0.35, 0.5 + 0.5 * sin(wave_phase_now), speed > 1e-3);
     let gust_prev = select(0.35, 0.5 + 0.5 * sin(wave_phase_prev), speed > 1e-3);
+    let bend_amp = 0.38 + 0.62 * gust_strength;
+    let dip_amp = 0.18 + 0.20 * gust_strength;
+
+    // Carved ground tracks physically flatten blades: vertical arch collapses while the blade lays out along its
+    // flow direction inside wheel ruts and footprints.
+    let flat_y = 1.0 - 0.86 * track_crush;
+    let flat_lean = 1.0 + 1.55 * track_crush;
 
     // Sweeping horizontal lean + graceful arched tip height (exact now/prev for TAA motion vectors).
-    let lean_now = H * (lean_mul + 0.38 * gust_now * wind_bend);
-    let lean_prev = H * (lean_mul + 0.38 * gust_prev * wind_bend);
-    let tip_y_now = H * clamp(tip_y_scale - 0.18 * gust_now * wind_bend, 0.32, 0.78);
-    let tip_y_prev = H * clamp(tip_y_scale - 0.18 * gust_prev * wind_bend, 0.32, 0.78);
+    let lean_now = H * (lean_mul + bend_amp * gust_now * wind_bend) * flat_lean;
+    let lean_prev = H * (lean_mul + bend_amp * gust_prev * wind_bend) * flat_lean;
+    let tip_y_now = H * clamp(tip_y_scale - dip_amp * gust_now * wind_bend, 0.26, 0.78) * flat_y;
+    let tip_y_prev = H * clamp(tip_y_scale - dip_amp * gust_prev * wind_bend, 0.26, 0.78) * flat_y;
 
     let P0 = vec3f(blade_xz.x, ground_y - 0.035, blade_xz.y);
-    let P1_now = P0 + vec3f(flow_dir.x * lean_now * 0.30, H * 0.56, flow_dir.y * lean_now * 0.30);
+    let P1_now = P0 + vec3f(flow_dir.x * lean_now * 0.30, H * 0.56 * flat_y, flow_dir.y * lean_now * 0.30);
     let P2_now = P0 + vec3f(flow_dir.x * lean_now, tip_y_now, flow_dir.y * lean_now);
-    let P1_prev = P0 + vec3f(flow_dir.x * lean_prev * 0.30, H * 0.56, flow_dir.y * lean_prev * 0.30);
+    let P1_prev = P0 + vec3f(flow_dir.x * lean_prev * 0.30, H * 0.56 * flat_y, flow_dir.y * lean_prev * 0.30);
     let P2_prev = P0 + vec3f(flow_dir.x * lean_prev, tip_y_prev, flow_dir.y * lean_prev);
 
     // Quadratic Bézier evaluation at station t = h_frac.
@@ -373,6 +413,7 @@ fn vs_main(in: VsIn) -> VsOut {
     o.t = h_frac;
     o.drift = drift;
     o.horizon_fade = horizon_fade;
+    o.crush = track_crush;
     // Cloud shadows vary over hundreds of metres: evaluate once per vertex and interpolate along the blade.
     o.cloud_vis = grass_cloud_shadow(world_now);
     let cur = G.view_proj_nj * vec4f(world_now, 1.0);
@@ -395,6 +436,7 @@ struct FsIn {
     @location(7) t: f32,
     @location(8) drift: f32,
     @location(9) horizon_fade: f32,
+    @location(10) crush: f32,
 };
 struct FsOut {
     @location(0) color: vec4f,
@@ -452,13 +494,35 @@ fn fs_main(in: FsIn) -> FsOut {
     let hf = clamp(in.horizon_fade, 0.0, 1.0);
     let far_damp = 1.0 - hf;
     var albedo = mix(in.base_rgb, in.tip_rgb, smoothstep(0.0, 1.0, t));
+    // Seasonal foliage tint (default [1,1,1] = neutral identity): autumn turns meadows golden-amber.
+    albedo = season_foliage_tint(albedo, G.foliage_season_tint.rgb);
     // Broad velvety Ghost-of-Tsushima wave bands (rich emerald <-> sunlit olive-gold) with a subtle gust lift.
     albedo *= mix(vec3f(0.84, 0.96, 0.86), vec3f(1.14, 1.05, 0.80), clamp(in.drift, 0.0, 1.0));
     albedo *= 0.94 + 0.14 * gust * t;
 
-    // Seamless horizon melt: blend up to 90% toward the exact terrain-matched ground tone so Ring 1's outer
-    // edge melts invisibly into the distant hillside.
-    albedo = mix(albedo, in.base_rgb * 1.18, hf * 0.90);
+    // Seamless horizon melt: blend up to 90% toward the seasonally tinted terrain-matched ground tone
+    // so Ring 1's outer edge melts invisibly into the distant hillside across all seasons.
+    let base_season = season_foliage_tint(in.base_rgb, G.foliage_season_tint.rgb);
+    albedo = mix(albedo, base_season * 1.18, hf * 0.90);
+
+    // Wave 6 W6-4 weather response: snow-dusted/frosted upper blades in snow cover and rain-darkened wet grass.
+    let snow = clamp(G.weather2.x, 0.0, 1.0);
+    let wet = clamp(G.weather.z, 0.0, 1.0);
+    if (snow > 0.001) {
+        let snow_col = vec3f(0.78, 0.83, 0.89) * 0.88;
+        let snow_base = smoothstep(0.42, 0.95, snow) * 0.38;
+        albedo = mix(albedo, snow_col, snow_base);
+        let snow_tip = smoothstep(0.24, 0.85, snow) * smoothstep(0.16, 0.95, t) * 0.88;
+        albedo = mix(albedo, snow_col, snow_tip);
+    }
+    if (wet > 0.001) {
+        albedo *= mix(vec3f(1.0), vec3f(0.74, 0.79, 0.76), wet * 0.66);
+    }
+    // Crushed grass inside carved ground tracks reads as damp mud / flattened earth.
+    let crush = clamp(in.crush, 0.0, 1.0);
+    if (crush > 0.001) {
+        albedo = mix(albedo, vec3f(0.15, 0.115, 0.075), crush * 0.58);
+    }
 
     // Silky terrain-blended normal: 84% +Y, 16% smooth blade curve (zero harsh faceted strips).
     var bn = in.normal;
@@ -487,7 +551,7 @@ fn fs_main(in: FsIn) -> FsOut {
     let h_vec = normalize(sun_l + v);
     let spec = pow(max(dot(n, h_vec), 0.0), 18.0) * 0.20 * t * sun_vis * (0.55 + 0.45 * gust) * far_damp
         * (0.22 + 0.78 * sun_elev_fade);
-    let sheen = G.sun_illum.xyz * spec * mix(vec3f(1.0, 0.76, 0.42), vec3f(1.0, 0.98, 0.86), sun_elev_fade);
+    let sheen = G.sun_illum.xyz * spec * mix(vec3f(1.0, 0.76, 0.42), vec3f(1.0, 0.98, 0.86), sun_elev_fade) * (1.0 + 0.55 * wet);
 
     // Warm golden-green backlit subsurface translucency along the rolling wave crests.
     let backlight = pow(clamp(dot(v, -sun_l), 0.0, 1.0), 2.8) * 0.38 * t * max(sun_vis, 0.22) * far_damp;
@@ -501,7 +565,9 @@ fn fs_main(in: FsIn) -> FsOut {
     // Street/hearth lamps pool warm light on grass blades (skipped entirely in light-free scenes).
     var local = vec3f(0.0);
     if (light_buf.count > 0u) {
-        let gs = make_surface(albedo, 0.72, 0.0, ao, n, max(dot(n, v), 1e-3));
+        let wet_sheen = clamp((wet - 0.25) / 0.75, 0.0, 1.0);
+        let grass_rough = mix(0.72, 0.26, wet_sheen * 0.8);
+        let gs = make_surface(albedo, grass_rough, 0.0, ao, n, max(dot(n, v), 1e-3));
         local = eval_local_lights(in.world, n, v, gs) * (0.55 + 0.45 * t);
     }
 

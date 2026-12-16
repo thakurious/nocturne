@@ -1,0 +1,18 @@
+[package]
+name = "nocturne_cloth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nocturne_core.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+rayon = "1"
+
+[dev-dependencies]
+nocturne_render.workspace = true
+nocturne_procgen.workspace = true
+png.workspace = true

@@ -40,9 +40,9 @@ const DETAIL_TILE_KM: f32 = 0.6;
 const SIGMA_T_PER_M: f32 = 0.07;
 
 fn vertical_profile(h: f32) -> f32 {
-    let bottom = clamp((h - 0.0) / 0.12, 0.0, 1.0);
-    let top = clamp((1.0 - h) / 0.45, 0.0, 1.0);
-    return clamp(bottom, 0.0, 1.0) * clamp(top, 0.0, 1.0);
+    let bottom = smoothstep(0.0, 0.24, h);
+    let top = smoothstep(0.0, 0.45, 1.0 - h);
+    return bottom * top;
 }
 
 fn weather_coverage(xz_km: vec2f) -> f32 {
@@ -51,17 +51,18 @@ fn weather_coverage(xz_km: vec2f) -> f32 {
 }
 
 // Density model (3.3.3), simplified: coverage-remap, then erode the shape with the detail octaves.
-fn cloud_density(p_km: vec3f, h: f32, cheap: bool) -> f32 {
+fn cloud_density(p_km: vec3f, h: f32, dist_km: f32, cheap: bool) -> f32 {
     // sqrt-boosted coverage: both the weather field and the shape noise are themselves already sparse
     // composites (atmo_noise), so remapping against the raw `coverage` scalar directly left almost nothing
     // above the two thresholds at once (see the final report); softening the threshold keeps `coverage`
     // meaningful (0 => no clouds, 1 => overcast) while actually producing visible fair-weather puffs at the
     // scene's default 0.35.
-    let coverage = clamp(sqrt(cu.wind_time.w) * 1.25, 0.0, 1.0);
+    let coverage = clamp(sqrt(cu.wind_time.w) * 1.18, 0.0, 0.92);
     let cov_raw = weather_coverage(p_km.xz);
     let cov = clamp((cov_raw - (1.0 - coverage)) / max(coverage, 0.05), 0.0, 1.0);
     let profile = vertical_profile(h);
-    let dim = profile * cov;
+    let dist_fade = 1.0 - smoothstep(18.0, 36.0, dist_km);
+    let dim = profile * cov * dist_fade;
     if (dim <= 0.001) { return 0.0; }
 
     let wind_skew = cu.wind_time.xy * 0.001 * h; // height-dependent wind shear (3.3.3)
@@ -71,12 +72,13 @@ fn cloud_density(p_km: vec3f, h: f32, cheap: bool) -> f32 {
     // coverage/profile remap here is enough (applying a SECOND independent remap on top compounded the
     // sparsity of both and left almost nothing above zero -- see the final report).
     let d0 = clamp((shape.r - (1.0 - dim)) / max(dim, 0.1), 0.0, 1.0);
-    if (d0 <= 0.0 || cheap) { return d0; }
+    let detail_fade = 1.0 - smoothstep(5.0, 15.0, dist_km);
+    if (d0 <= 0.0 || cheap || detail_fade <= 0.01) { return d0; }
 
     let detail_p = p_km / DETAIL_TILE_KM + vec3f(wind_skew.x, 0.0, wind_skew.y) * 2.0;
     let detail = textureSampleLevel(detail_tex, cloud_samp, detail_p, 0.0);
     let detail_fbm = detail.r * 0.625 + detail.g * 0.25 + detail.b * 0.125;
-    let erosion = detail_fbm * (1.0 - h) * 0.18; // erode more toward the base (wispy underside, 3.3.3)
+    let erosion = detail_fbm * (1.0 - h) * 0.18 * detail_fade; // erode more toward the base (wispy underside, 3.3.3)
     let d1 = clamp((d0 - erosion) / max(1.0 - erosion, 0.05), 0.0, 1.0);
     return d1;
 }
@@ -95,7 +97,7 @@ fn light_transmittance(p_km: vec3f, dir: vec3f) -> f32 {
         let pp = p_km + dir * t;
         let r = length(pp - vec3f(0.0, -R_GROUND_KM, 0.0));
         let h = clamp((r - R_GROUND_KM - H0_KM) / (H1_KM - H0_KM), 0.0, 1.0);
-        od += cloud_density(pp, h, true) * SIGMA_T_PER_M * 1000.0 * seg;
+        od += cloud_density(pp, h, 0.0, true) * SIGMA_T_PER_M * 1000.0 * seg;
     }
     return exp(-od);
 }
@@ -159,10 +161,14 @@ fn cs_clouds(@builtin(global_invocation_id) gid: vec3u) {
         return;
     }
 
+    let far_clamped_km = min(far_km, near_km + 14.0);
     let steps = u32(cu.params.x);
-    let seg_km = (far_km - near_km) / f32(steps);
-    let jitter = std_ign(vec2f(gid.xy), cu.wind_time.z * 7.0);
+    let seg_km = (far_clamped_km - near_km) / f32(steps);
+    let jitter = std_hash12(vec2f(gid.xy) + vec2f(cu.wind_time.z * 17.3, cu.wind_time.z * 31.7));
     var t_km = near_km + jitter * seg_km;
+    // Soften extinction slightly in dense overcast so light integrates across several steps instead of
+    // slamming into an opaque wall on step 0.
+    let overcast_sigma = mix(1.0, 0.35, smoothstep(0.55, 0.90, cu.wind_time.w));
 
     var throughput = 1.0;
     var l = vec3f(0.0);
@@ -174,10 +180,10 @@ fn cs_clouds(@builtin(global_invocation_id) gid: vec3u) {
         let p_km = cam * 0.001 + dir * t_km - center;
         let r = length(p_km);
         let h = clamp((r - R_GROUND_KM - H0_KM) / (H1_KM - H0_KM), 0.0, 1.0);
-        let density = cloud_density(p_km, h, false);
+        let density = cloud_density(p_km, h, t_km, false);
         t_km += seg_km;
         if (density <= 0.0) { continue; }
-        let sigma_t = density * SIGMA_T_PER_M * 1000.0; // per km
+        let sigma_t = density * SIGMA_T_PER_M * 1000.0 * overcast_sigma; // per km
         let od = sigma_t * seg_km;
         let ext = exp(-od);
         let t_sun = light_transmittance(p_km, cu.sun_dir.xyz);
@@ -231,8 +237,23 @@ fn fs_clouds_composite(in: VsOut) -> @location(0) vec4f {
     if (d > 0.0) { discard; } // terrain or any opaque geometry occludes clouds entirely
     let uv = in.pos.xy * G.render_size.zw;
     let c = textureSampleLevel(composite_cloud, composite_samp, uv, 0.0);
+    // Storm lightning flash: volumetric clouds glow internally and silhouette against the lit sky.
+    let flash = clamp(G.weather2.y, 0.0, 1.0);
+    let cloud_amt = 1.0 - clamp(c.a, 0.0, 1.0);
+    let flash_rad = 0.36 / max(G.exposure.x, 1e-4);
+    var base_rgb = max(c.rgb, vec3f(0.0));
+    // Brooding overcast storm deck (coverage > 0.65): mute stark white storm puffs into heavy slate-grey
+    // stratus so rain/storm/blizzard skies read moody and dramatic. Clear's 0.35 default is untouched.
+    let storm = smoothstep(0.65, 0.90, clamp(G.sky_zenith.w, 0.0, 1.0));
+    if (storm > 0.001) {
+        let lum = dot(base_rgb, vec3f(0.2126, 0.7152, 0.0722));
+        let slate = vec3f(lum) * vec3f(0.72, 0.79, 0.94) * 0.62;
+        base_rgb = mix(base_rgb, slate, storm * 0.72);
+    }
+    let rgb = base_rgb * (1.0 + 1.9 * flash)
+        + vec3f(0.55, 0.68, 0.95) * flash * flash_rad * cloud_amt;
     // Pre-exposure (docs/WAVE2.md section 4): this pass WRITES the HDR target.
-    return vec4f(max(c.rgb, vec3f(0.0)) * G.exposure.x, clamp(c.a, 0.0, 1.0));
+    return vec4f(rgb * G.exposure.x, clamp(c.a, 0.0, 1.0));
 }
 
 #endif // KERNEL_CLOUDS_COMPOSITE

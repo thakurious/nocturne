@@ -13,7 +13,7 @@ use crate::testscene::textures;
 use glam::{Mat4, Vec2, Vec3};
 use nocturne_asset::{build_lods, load_glb_file, model_bounds, LodSettings};
 use nocturne_core::time::FixedStep;
-use nocturne_core::{TextureData, TextureKind};
+use nocturne_core::{Aabb, TextureData, TextureKind};
 use nocturne_foliage::{
     scatter_tile, test_ground_foliage, FoliageBlueprint, FoliageCache, FoliageClass, GrassSample,
     SpeciesId,
@@ -33,6 +33,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+// The environment controller lives in the foundation crate `nocturne_world`, which this lab binary does not
+// declare as a Cargo dependency; include the pure-CPU module directly so `--season` wires through the real
+// EnvironmentController without touching the workspace manifest.
+#[path = "../../../crates/nocturne_world/src/environment.rs"]
+#[allow(dead_code)]
+mod environment_controller;
+use environment_controller::EnvironmentController;
 
 const GRASS_RADIUS_M: f32 = 44.0;
 // Dual-ring toroidal grass (W5-9i): Ring 0 near plush carpet is ~224^2 anchors x 6 blades over ~30 m,
@@ -218,6 +226,65 @@ pub const VIEWS: &[TerrainView] = &[
         target_xz: (-778.0, 174.0),
         target_dy: 2.0,
         fov_deg: 68.0,
+    },
+    // ---- Wave 6 W6-4 weather & ground-track showcase shots ----
+    TerrainView {
+        name: "rain_village_day",
+        eye_xz: (-801.0, 204.0),
+        eye_dy: 2.05,
+        target_xz: (-784.0, 185.5),
+        target_dy: 1.15,
+        fov_deg: 64.0,
+    },
+    TerrainView {
+        name: "storm_village_night",
+        eye_xz: (-797.0, 199.0),
+        eye_dy: 1.80,
+        target_xz: (-783.0, 188.0),
+        target_dy: 1.35,
+        fov_deg: 64.0,
+    },
+    TerrainView {
+        name: "storm_cottage_interior",
+        // select_view overrides this with the exact room-interior camera computed from Cottage A.
+        eye_xz: (-781.0, 178.7),
+        eye_dy: 2.0,
+        target_xz: (-783.5, 176.0),
+        target_dy: 1.5,
+        fov_deg: 72.0,
+    },
+    TerrainView {
+        name: "snow_village_day",
+        eye_xz: (-807.0, 215.0),
+        eye_dy: 7.2,
+        target_xz: (-785.0, 187.0),
+        target_dy: 2.6,
+        fov_deg: 62.0,
+    },
+    TerrainView {
+        name: "tracks_closeup",
+        eye_xz: (-792.2, 200.2),
+        eye_dy: 1.05,
+        target_xz: (-795.1, 197.3),
+        target_dy: 0.05,
+        fov_deg: 54.0,
+    },
+    // ---- Wave 6 W6-4b unified environment & AAA weather showcase shots ----
+    TerrainView {
+        name: "blizzard_village_day",
+        eye_xz: (-807.0, 215.0),
+        eye_dy: 7.2,
+        target_xz: (-785.0, 187.0),
+        target_dy: 2.6,
+        fov_deg: 62.0,
+    },
+    TerrainView {
+        name: "autumn_golden_hour",
+        eye_xz: (-801.0, 204.0),
+        eye_dy: 2.05,
+        target_xz: (-784.0, 185.5),
+        target_dy: 1.15,
+        fov_deg: 64.0,
     },
 ];
 
@@ -691,6 +758,86 @@ fn hamlet_grass_excluded(wx: f64, wz: f64) -> bool {
     false
 }
 
+/// Indoor/roof exclusion volumes for the three hamlet cottages (inner footprint, floor .. just under eaves)
+/// so rain/snow particles and surface wetness/puddles/snow stay 100% dry inside while roofs/exteriors weather.
+fn village_shelter_boxes(terrain: &WorldTerrain) -> Vec<Aabb> {
+    let mut out = Vec::with_capacity(COTTAGES.len());
+    for p in &COTTAGES {
+        let (wx, wz) = cottage_center(p);
+        let base = cottage_base_y(terrain, p);
+        let (s, c) = (p.yaw as f64).sin_cos();
+        let hx = (p.spec.width_m * 0.5 - p.spec.wall_thickness_m * 0.85) as f64;
+        let hz = (p.spec.depth_m * 0.5 - p.spec.wall_thickness_m * 0.85) as f64;
+        // Axis-aligned bounds of the rotated inner footprint.
+        let ex = (hx * c.abs() + hz * s.abs()) as f32;
+        let ez = (hx * s.abs() + hz * c.abs()) as f32;
+        out.push(Aabb::new(
+            Vec3::new(wx as f32 - ex, base - 0.6, wz as f32 - ez),
+            Vec3::new(wx as f32 + ex, base + p.spec.wall_height_m - 0.05, wz as f32 + ez),
+        ));
+    }
+    out
+}
+
+fn hamlet_world_xz(local: (f64, f64)) -> Vec2 {
+    Vec2::new((HAMLET_CENTER.0 + local.0) as f32, (HAMLET_CENTER.1 + local.1) as f32)
+}
+
+/// Lay wheel ruts (two parallel tracks) or alternating footsteps along a world-space polyline.
+fn stamp_along_polyline_local(
+    local: &[(f64, f64)],
+    spacing: f32,
+    wheel: bool,
+    radius: f32,
+    depth: f32,
+    rim: f32,
+    out: &mut Vec<GroundTrackStamp>,
+) {
+    let pts: Vec<Vec2> = local.iter().map(|&p| hamlet_world_xz(p)).collect();
+    let mut step = 0u32;
+    for w in pts.windows(2) {
+        let a = w[0];
+        let b = w[1];
+        let seg = b - a;
+        let len = seg.length();
+        if len < 1e-4 {
+            continue;
+        }
+        let dir = seg / len;
+        let perp = Vec2::new(-dir.y, dir.x);
+        let n = ((len / spacing).floor() as u32).max(1);
+        for k in 0..n {
+            let t = (k as f32 + 0.5) / n as f32;
+            let p = a + seg * t;
+            if wheel {
+                out.push(GroundTrackStamp::new(p + perp * 0.60, radius, depth, rim, dir));
+                out.push(GroundTrackStamp::new(p - perp * 0.60, radius, depth, rim, dir));
+            } else {
+                let side = if step % 2 == 0 { 1.0 } else { -1.0 };
+                out.push(GroundTrackStamp::new(p + perp * (0.155 * side), radius, depth, rim, dir));
+                step += 1;
+            }
+        }
+    }
+}
+
+/// Deterministic curving cart ruts and footpaths around the village lane and hillside meadow.
+fn village_track_stamps() -> Vec<GroundTrackStamp> {
+    let mut out = Vec::new();
+    // 1. Cart wheel ruts following the village lane approach (tight spacing keeps the troughs continuous).
+    stamp_along_polyline_local(&LANE_LOCAL, 0.24, true, 0.22, 0.115, 0.045, &mut out);
+    // 2. Curving vehicle track descending the hillside meadow toward the lane/close-up viewpoint.
+    let hill_ruts: [(f64, f64); 5] = [(-27.0, 25.0), (-21.0, 18.2), (-16.0, 13.2), (-13.0, 10.8), (-11.2, 9.2)];
+    stamp_along_polyline_local(&hill_ruts, 0.22, true, 0.23, 0.120, 0.048, &mut out);
+    // 3. Footsteps from the lane toward Cottage A.
+    let foot_a: [(f64, f64); 6] = [(-7.0, 7.2), (-5.6, 5.0), (-3.8, 2.4), (-1.6, -1.2), (0.6, -4.8), (1.8, -7.6)];
+    stamp_along_polyline_local(&foot_a, 0.52, false, 0.102, 0.062, 0.026, &mut out);
+    // 4. Footsteps crossing the hillside cart ruts in the close-up foreground.
+    let foot_b: [(f64, f64); 6] = [(-9.4, 13.0), (-9.9, 11.4), (-10.4, 9.8), (-11.2, 8.4), (-12.0, 7.2), (-12.9, 6.2)];
+    stamp_along_polyline_local(&foot_b, 0.50, false, 0.115, 0.070, 0.030, &mut out);
+    out
+}
+
 struct VillagePart {
     mesh: MeshId,
     material: MaterialId,
@@ -1102,7 +1249,11 @@ impl Village {
                 lane_points.push([lx as f32, h, lz as f32]);
             }
         }
-        let lane_mesh = build_cobble_strip(&lane_points, LANE_HALF_WIDTH);
+        let mut lane_mesh = build_cobble_strip(&lane_points, LANE_HALF_WIDTH);
+        // Sink the strip slightly into the hillside so its edge skirt sits flush in dirt/snow with no visible gap.
+        for p in &mut lane_mesh.positions {
+            p[1] -= 0.032;
+        }
         let lane_world = Mat4::from_translation(Vec3::new(
             HAMLET_CENTER.0 as f32,
             0.0,
@@ -1318,6 +1469,13 @@ pub struct TerrainScene {
     focus: WorldPos,
     /// Time spent inside the streaming/upload step of the latest frame (ms), for the bench `peak_upload_ms`.
     pub last_stream_ms: f32,
+    weather_target: WeatherState,
+    weather_state: WeatherState,
+    weather_seed: u32,
+    environment: EnvironmentController,
+    shelter_boxes_world: Vec<Aabb>,
+    track_stamps_world: Vec<GroundTrackStamp>,
+    last_track_origin: Option<(f64, f64)>,
 }
 
 fn workspace_asset_root() -> PathBuf {
@@ -1566,6 +1724,9 @@ impl TerrainScene {
         };
         let village = Village::new(renderer, pool.terrain.as_ref(), &blueprint);
         renderer.set_gi_source(Some(village.build_gi_source(initial_origin)));
+        let shelter_boxes_world = village_shelter_boxes(pool.terrain.as_ref());
+        let track_stamps_world = village_track_stamps();
+        let environment = EnvironmentController::new().with_time_of_day(time_of_day);
         Self {
             pool,
             material,
@@ -1595,11 +1756,50 @@ impl TerrainScene {
             render_origin: initial_origin,
             focus: initial_focus,
             last_stream_ms: 0.0,
+            weather_target: WeatherState::default(),
+            weather_state: WeatherState::default(),
+            weather_seed: 0x51EE_D001,
+            environment,
+            shelter_boxes_world,
+            track_stamps_world,
+            last_track_origin: None,
         }
     }
 
+    /// Apply a wave 6 W6-4 weather preset to this scene (installs the target state and stamps tracks once the
+    /// render origin settles in `frame`). Clear is the default.
+    pub fn set_weather_preset(&mut self, renderer: &mut Renderer, preset: WeatherPreset) {
+        self.weather_target = WeatherState::preset(preset);
+        self.weather_state = self.weather_target;
+        self.weather_seed = match preset {
+            WeatherPreset::Thunderstorm => 0xC0FF_EE01,
+            WeatherPreset::Blizzard => 0xB11A_2D03,
+            WeatherPreset::LightSnow => 0x5E0F_1A05,
+            _ => 0x51EE_D001,
+        };
+        use environment_controller::WeatherPreset as EnvWeatherPreset;
+        let env_preset = match preset {
+            WeatherPreset::Clear => EnvWeatherPreset::Clear,
+            WeatherPreset::Overcast => EnvWeatherPreset::Overcast,
+            WeatherPreset::LightRain => EnvWeatherPreset::LightRain,
+            WeatherPreset::HeavyRain => EnvWeatherPreset::HeavyRain,
+            WeatherPreset::Thunderstorm => EnvWeatherPreset::Thunderstorm,
+            WeatherPreset::LightSnow => EnvWeatherPreset::LightSnow,
+            WeatherPreset::Blizzard => EnvWeatherPreset::Blizzard,
+            WeatherPreset::DustStorm => EnvWeatherPreset::DustStorm,
+        };
+        self.environment.set_weather_instant(env_preset);
+        renderer.set_weather(&self.weather_state);
+        renderer.set_season_tint(self.environment.snapshot().foliage_season_tint);
+    }
+
+    /// Select the active season through the unified `EnvironmentController` (foliage tint + environment state).
+    pub fn set_season(&mut self, season: environment_controller::Season) {
+        self.environment.set_season(season);
+    }
+
     pub fn select_view(&mut self, name: &str) -> Option<Camera> {
-        if name == "cottage_interior" {
+        if name == "cottage_interior" || name == "storm_cottage_interior" {
             return Some(self.village.interior_camera);
         }
         let view = VIEWS.iter().find(|v| v.name == name)?;
@@ -1941,6 +2141,11 @@ impl TerrainScene {
         dt: f32,
     ) -> RenderFrame<'a> {
         let focus = WorldPos::from_vec3(camera_world.pos);
+        self.weather_state.advance(&self.weather_target, dt, self.weather_seed);
+        renderer.set_weather(&self.weather_state);
+        self.environment.set_time_of_day(self.time_of_day);
+        let env_snapshot = self.environment.advance(dt);
+        renderer.set_season_tint(env_snapshot.foliage_season_tint);
         let t0 = Instant::now();
         let _stats = self.pool.step(renderer, focus);
         self.last_stream_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -1959,6 +2164,28 @@ impl TerrainScene {
         self.render_origin = origin;
         if shifted {
             renderer.set_gi_source(Some(self.village.build_gi_source(origin)));
+        }
+        // Wave 6 W6-4: render-space shelter boxes follow the floating render origin.
+        let shift3 = Vec3::new(origin.x as f32, 0.0, origin.z as f32);
+        let boxes_rel: Vec<Aabb> = self
+            .shelter_boxes_world
+            .iter()
+            .map(|b| Aabb::new(b.min - shift3, b.max - shift3))
+            .collect();
+        renderer.set_shelter_boxes(&boxes_rel);
+        // Stamp the village lane / hillside tracks once per render-origin cell (re-stamped after an origin snap).
+        let origin_key = (origin.x, origin.z);
+        if self.last_track_origin != Some(origin_key) {
+            if self.last_track_origin.is_some() {
+                renderer.clear_ground_tracks();
+            }
+            let sh = Vec2::new(origin.x as f32, origin.z as f32);
+            for stamp in &self.track_stamps_world {
+                let mut rel = *stamp;
+                rel.pos_xz -= sh;
+                renderer.stamp_ground_track(rel);
+            }
+            self.last_track_origin = Some(origin_key);
         }
         let rel_pos = WorldPos::from_vec3(camera_world.pos).relative_to(origin);
         self.impostors.clear();
@@ -2329,6 +2556,20 @@ fn camera_from_route(terrain: &WorldTerrain, route: &Route, dist: f64) -> Camera
     Camera::look_at(eye, target, 65f32.to_radians())
 }
 
+/// Wire `--season` through the `EnvironmentController` and push its seasonal foliage tint to the renderer.
+fn apply_cli_season(scene: &mut TerrainScene, renderer: &mut Renderer, cli: &Cli) {
+    use environment_controller::Season;
+    let season = match cli.season {
+        Some(crate::cli::SeasonArg::Spring) => Season::Spring,
+        Some(crate::cli::SeasonArg::Summer) => Season::Summer,
+        Some(crate::cli::SeasonArg::Autumn) => Season::Autumn,
+        Some(crate::cli::SeasonArg::Winter) => Season::Winter,
+        None => return,
+    };
+    scene.set_season(season);
+    renderer.set_season_tint(scene.environment.snapshot().foliage_season_tint);
+}
+
 pub fn run_capture(
     cli: &Cli,
     view_names: &[String],
@@ -2350,6 +2591,8 @@ pub fn run_capture(
     let gpu = create_device(None)?;
     let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, w, h, settings);
     let mut scene = TerrainScene::new(&mut renderer, cli.time_of_day.unwrap_or(10.0));
+    scene.set_weather_preset(&mut renderer, cli.weather.unwrap_or(WeatherPreset::Clear));
+    apply_cli_season(&mut scene, &mut renderer, cli);
     let terrain = scene.pool.terrain.clone();
     let mut step = FixedStep::manual(1);
     for name in view_names {
@@ -2463,6 +2706,27 @@ pub fn run_capture(
             }
         }
     }
+    if cli.video_frames > 0 {
+        let name = if view_names.iter().any(|n| n == "rain_village_day") {
+            "rain_village_day"
+        } else {
+            view_names.first().map(String::as_str).unwrap_or("village_lane")
+        };
+        let cam = scene
+            .select_view(name)
+            .ok_or_else(|| format!("unknown view '{name}' for --video"))?;
+        let focus = WorldPos::from_vec3(cam.pos);
+        scene.prewarm(&mut renderer, focus, Duration::from_secs(6));
+        renderer.reset_history();
+        for k in 0..cli.video_frames {
+            let t = k as f32 / 30.0;
+            let f = scene.frame(&mut renderer, cam, 1.0, t, 1.0 / 30.0);
+            let px = renderer.render_to_rgba8(&f);
+            let path = out.join(format!("video_{k:04}.png"));
+            crate::modes::capture::write_png(&path, w, h, &px)?;
+        }
+        println!("rendered {} video frames ({}x{}) -> {}", cli.video_frames, w, h, out.display());
+    }
     let errs = gpu.errors();
     if errs > 0 {
         return Err(format!("{errs} wgpu errors during capture"));
@@ -2482,6 +2746,8 @@ pub fn run_bench(cli: &Cli, seconds: f32) -> Result<(), String> {
     let pipelined = cli.pipelined;
     renderer.set_sync_timings(!pipelined);
     let mut scene = TerrainScene::new(&mut renderer, cli.time_of_day.unwrap_or(10.0));
+    scene.set_weather_preset(&mut renderer, cli.weather.unwrap_or(WeatherPreset::Clear));
+    apply_cli_season(&mut scene, &mut renderer, cli);
     let target = renderer.device().create_texture(&wgpu::TextureDescriptor {
         label: Some("terrain bench target"),
         size: wgpu::Extent3d {
@@ -2618,7 +2884,7 @@ mod tests {
     #[test]
     fn view_names_are_unique_and_include_all_sixteen_shots() {
         let names: Vec<&str> = VIEWS.iter().map(|v| v.name).collect();
-        assert_eq!(names.len(), 16);
+        assert_eq!(names.len(), 23);
         for (i, a) in names.iter().enumerate() {
             for b in &names[i + 1..] {
                 assert_ne!(a, b);
@@ -2641,6 +2907,13 @@ mod tests {
             "village_lane",
             "cottage_interior",
             "forest_canopy",
+            "rain_village_day",
+            "storm_village_night",
+            "storm_cottage_interior",
+            "snow_village_day",
+            "tracks_closeup",
+            "blizzard_village_day",
+            "autumn_golden_hour",
         ] {
             assert!(names.contains(&want), "missing view {want}");
         }

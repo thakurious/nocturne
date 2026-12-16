@@ -63,6 +63,7 @@ impl BindLayouts {
                 float_tex(9, f, TextureViewDimension::D3),
                 depth_tex(10, f, TextureViewDimension::D2), // scene depth (prepass), for contact shadows
                 float_tex(11, f, TextureViewDimension::D3), // probe irradiance (gi.rs)
+                float_tex(12, vf, TextureViewDimension::D2), // toroidal ground-track map (grass crushing)
             ],
         });
         let material = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
@@ -77,6 +78,7 @@ impl BindLayouts {
                 float_tex(6, f, TextureViewDimension::D2Array), // hero (imported texture) arrays: albedo, normal, ORM
                 float_tex(7, f, TextureViewDimension::D2Array),
                 float_tex(8, f, TextureViewDimension::D2Array),
+                float_tex(9, f, TextureViewDimension::D2), // toroidal ground-track height/rim map (R=depth, G=rim)
             ],
         });
         Self { frame, lighting, material }

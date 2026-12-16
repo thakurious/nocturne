@@ -12,7 +12,8 @@ use crate::culling::{CullContext, CullView, DrawBatch};
 use crate::globals::{GlobalsGpu, GlobalsInput, HistoryMatrices};
 use crate::gpu::Gpu;
 use crate::layouts::BindLayouts;
-use crate::passes::{self, clouds::CloudsPass, clusters::ClusterPass, decals::DecalsPass, forward::ForwardPass, grass::GrassPass, gtao::GtaoPass, impostor::ImpostorPass, particles::ParticlesPass, post::PostPass, prepass::PrepassPass, shafts::ShaftsPass, shadows::ShadowPass, sky::SkyPass, taa::TaaPass, ui::UiPass, water::WaterPass, Counters, PassCtx, PrepareCtx};
+use crate::passes::{self, clouds::CloudsPass, clusters::ClusterPass, decals::DecalsPass, forward::ForwardPass, grass::GrassPass, gtao::GtaoPass, impostor::ImpostorPass, particles::ParticlesPass, post::PostPass, prepass::PrepassPass, shafts::ShaftsPass, shadows::ShadowPass, sky::SkyPass, taa::TaaPass, tracks::TracksPass, ui::UiPass, water::WaterPass, weather::WeatherPass, Counters, PassCtx, PrepareCtx};
+use crate::weather::{GroundTrackStamp, WeatherState, MAX_SHELTER_BOXES};
 use crate::resources::{MaterialTable, MeshPool};
 use crate::settings::{DebugView, RenderSettings};
 use crate::targets::{render_size_for, Targets};
@@ -89,6 +90,11 @@ pub struct Renderer {
     taa: TaaPass,          // [9] moved up: resolve now runs BEFORE transparents (docs/WAVE3.md section 7)
     decals: DecalsPass,    // [10a]
     particles: ParticlesPass, // [10b]
+    weather_pass: WeatherPass, // [10c] wave 6 W6-4: GPU precipitation (rain/snow)
+    tracks: TracksPass,    // [7a-] wave 6 W6-4: GPU toroidal ground deformation tracks (before opaque)
+    weather: WeatherState,
+    season_tint: [f32; 3],
+    shelter_boxes: Vec<nocturne_core::Aabb>,
     post: PostPass,        // [11]
     ui: UiPass,            // [12]
     timer: PassTimer,
@@ -146,6 +152,9 @@ impl Renderer {
         shafts.resize(&device, targets.render_size);
         let decals = DecalsPass::new(&device, &layouts);
         let particles = ParticlesPass::new(&device, &layouts);
+        let weather_pass = WeatherPass::new(&device, &layouts);
+        let tracks = TracksPass::new(&device);
+        materials.set_tracks_view(&device, &layouts.material, tracks.track_view().clone());
         let taa = TaaPass::new(&device);
         let post = PostPass::new(&device, &layouts);
         let ui = UiPass::new(&device, &queue);
@@ -185,6 +194,11 @@ impl Renderer {
             shafts,
             decals,
             particles,
+            weather_pass,
+            tracks,
+            weather: WeatherState::default(),
+            season_tint: [1.0, 1.0, 1.0],
+            shelter_boxes: Vec::new(),
             taa,
             post,
             ui,
@@ -242,6 +256,7 @@ impl Renderer {
                 e(9, R::TextureView(&self.sky.aerial)),
                 e(10, R::TextureView(depth)),
                 e(11, R::TextureView(&self.gi.view)),
+                e(12, R::TextureView(self.tracks.track_view())),
             ],
         })
     }
@@ -430,6 +445,58 @@ impl Renderer {
         self.ui.set_font_atlas(&self.device, &self.queue, w, h, coverage);
     }
 
+    /// Install the current dynamic weather state (rain/snow intensity, wetness, puddles, snow cover, storm wind,
+    /// fog boost, cloud coverage override, lightning flash). The renderer derives all shader parameters from it.
+    pub fn set_weather(&mut self, weather: &WeatherState) {
+        self.weather = *weather;
+    }
+
+    /// The currently installed weather state.
+    pub fn weather(&self) -> &WeatherState {
+        &self.weather
+    }
+
+    /// Install the multiplicative seasonal foliage/grass tint (linear RGB). Default is `[1.0, 1.0, 1.0]`
+    /// (neutral, zero visual change); e.g. autumn golden-amber `[1.62, 0.70, 0.22]`, winter frost `[0.66, 0.72, 0.80]`.
+    pub fn set_season_tint(&mut self, tint: [f32; 3]) {
+        self.season_tint = [
+            if tint[0].is_finite() { tint[0].clamp(0.0, 4.0) } else { 1.0 },
+            if tint[1].is_finite() { tint[1].clamp(0.0, 4.0) } else { 1.0 },
+            if tint[2].is_finite() { tint[2].clamp(0.0, 4.0) } else { 1.0 },
+        ];
+    }
+
+    /// The currently installed seasonal foliage/grass tint.
+    pub fn season_tint(&self) -> [f32; 3] {
+        self.season_tint
+    }
+
+    /// Install up to 16 generic indoor/roof exclusion AABBs (render space). Points inside these boxes get zero
+    /// outdoor exposure: interiors stay 100% dry, puddle-free, snow-free and rain/snow-particle-free.
+    pub fn set_shelter_boxes(&mut self, boxes: &[nocturne_core::Aabb]) {
+        self.shelter_boxes.clear();
+        for b in boxes.iter().take(MAX_SHELTER_BOXES) {
+            if b.is_valid() && b.min.is_finite() && b.max.is_finite() {
+                self.shelter_boxes.push(*b);
+            }
+        }
+    }
+
+    /// The currently installed shelter exclusion boxes.
+    pub fn shelter_boxes(&self) -> &[nocturne_core::Aabb] {
+        &self.shelter_boxes
+    }
+
+    /// Queue one ground deformation stamp (wheel rut / footprint) for the next frame's toroidal tracks pass.
+    pub fn stamp_ground_track(&mut self, stamp: GroundTrackStamp) {
+        self.tracks.push_stamp(stamp);
+    }
+
+    /// Forget all ground deformation tracks (cleared on the next frame).
+    pub fn clear_ground_tracks(&mut self) {
+        self.tracks.clear();
+    }
+
     // ---------------------------------------------------------------- internals
 
     /// Render scale in force: the configured one, or the dynamic-resolution controller's choice (bounded by `drs_min_scale` and `render_scale`).
@@ -485,6 +552,44 @@ impl Renderer {
     fn render_impl(&mut self, frame: &RenderFrame, target: &wgpu::TextureView, target_format: wgpu::TextureFormat, readback: Option<&wgpu::Texture>) -> (FrameStats, Option<Vec<u8>>) {
         let t_total = Instant::now();
         let _prof = profiler::scope("render");
+        // Weather boosts (storm wind, mist/fog density and cloud coverage override) are applied to a local copy of
+        // the frame environment so every pass (sky, clouds, shafts, foliage) sees them without changing RenderFrame.
+        let mut patched_env = frame.env;
+        patched_env.wind += self.weather.wind_boost;
+        patched_env.fog_density = (patched_env.fog_density + self.weather.fog_boost).max(0.0);
+        if let Some(c) = self.weather.cloud_coverage_override {
+            let oc = c.clamp(0.0, 1.0);
+            patched_env.cloud_coverage = oc;
+            // An overcast storm sky blocks most direct sunlight and dims/desaturates sky+ambient light so rain and
+            // blizzard captures read as moody storm weather without changing RenderFrame/Environment.
+            let sun_dim = 1.0 - 0.68 * oc;
+            let moon_dim = 1.0 - 0.42 * oc;
+            patched_env.sun_illuminance *= sun_dim;
+            patched_env.moon_illuminance *= moon_dim;
+            patched_env.sun_outer_illuminance *= 1.0 - 0.70 * oc;
+            patched_env.sky_zenith *= 1.0 - 0.32 * oc;
+            patched_env.sky_horizon *= 1.0 - 0.26 * oc;
+            for v in &mut patched_env.ambient_cube {
+                *v *= 1.0 - 0.30 * oc;
+            }
+            patched_env.ambient_fill *= 1.0 - 0.18 * oc;
+        }
+        let patched_frame = RenderFrame {
+            camera: frame.camera,
+            time: frame.time,
+            dt: frame.dt,
+            env: patched_env,
+            instances: frame.instances,
+            lights: frame.lights,
+            particles: frame.particles,
+            decals: frame.decals,
+            lines: frame.lines,
+            ui: frame.ui,
+            water: frame.water,
+            grass: frame.grass,
+            impostors: frame.impostors,
+        };
+        let frame = &patched_frame;
         self.apply_pending();
         if self.settings.dynamic_resolution && render_size_for(self.output_size, self.scale_for(&self.settings)) != self.targets.render_size {
             self.rebuild_targets(); // dynamic resolution moved the scale (quantised, spaced out by the controller)
@@ -502,6 +607,7 @@ impl Renderer {
         // Exposure (lighting): target EV from the environment, optionally steered by the post pass's measurement.
         let exposure = self.exposure.update(frame.env.ev100, frame.env.exposure_bias, self.post.measured_log2_luminance(), settings.auto_exposure, frame.dt);
         let gi_focus = self.lighting_focus.unwrap_or(frame.camera.pos);
+        self.tracks.prepare(Vec2::new(gi_focus.x, gi_focus.z), frame.dt, self.weather.snow_intensity);
         self.gi.update(&self.queue, gi_focus, &frame.env, settings.gi_quality != crate::settings::Level::Off && settings.debug_view == DebugView::Lit, frame.dt);
         let (globals, new_history) = GlobalsGpu::build(&GlobalsInput {
             camera: &frame.camera,
@@ -517,6 +623,14 @@ impl Renderer {
             light_count,
             exposure,
             gi: self.gi.uniforms(),
+            weather: self.weather,
+            track_origin_xz: self.tracks.origin(),
+            track_size_m: passes::tracks::TRACK_SPAN_M,
+            track_strength: self.tracks.strength(),
+            track_active: self.tracks.is_active(),
+            shelter_boxes: &self.shelter_boxes,
+            foliage_season_tint: self.season_tint,
+            wind_gust_strength: (self.weather.wind_boost.length() / 4.0).clamp(0.0, 1.0),
         });
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
 
@@ -607,6 +721,12 @@ impl Renderer {
                 globals: &globals,
                 counters: Counters::default(),
             };
+            // [1b] wave 6 W6-4: toroidal ground tracks update (scroll / stamp / snow decay / blit) before opaque shading.
+            if self.tracks.wants_record() {
+                let s = self.timer.begin(&mut enc, pass_names::TRACKS);
+                self.tracks.record(&mut ctx, &mut enc);
+                self.timer.end(&mut enc, s);
+            }
             // [2] shadow cascades
             let s = self.timer.begin(&mut enc, pass_names::SHADOWS);
             self.shadows.record(&mut ctx, &mut enc);
@@ -686,6 +806,12 @@ impl Renderer {
                 self.decals.record(&mut ctx, &mut enc, transp_target, transp_size);
                 self.particles.record(&mut ctx, &mut enc, transp_target, transp_size, frame.camera.pos, frame.camera.forward());
                 self.timer.end(&mut enc, s);
+                // Wave 6 W6-4: GPU precipitation runs in the transparents stage, skipped entirely when dry/snow-free.
+                if self.weather.has_precipitation() {
+                    let s = self.timer.begin(&mut enc, pass_names::WEATHER);
+                    self.weather_pass.record(&mut ctx, &mut enc, transp_target, transp_size);
+                    self.timer.end(&mut enc, s);
+                }
             }
             // [11] bloom + exposure metering, then upscale + tonemap -> target
             let s = self.timer.begin(&mut enc, pass_names::BLOOM);

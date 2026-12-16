@@ -49,6 +49,8 @@ pub const FILES: &[(&str, &str)] = &[
     ("grass.wgsl", include_str!("shaders/grass.wgsl")),
     ("impostor_bake.wgsl", include_str!("shaders/impostor_bake.wgsl")),
     ("impostor.wgsl", include_str!("shaders/impostor.wgsl")),
+    ("weather.wgsl", include_str!("shaders/weather.wgsl")),
+    ("tracks.wgsl", include_str!("shaders/tracks.wgsl")),
 ];
 
 /// An entry shader plus the defines it is compiled with. The unit test compiles every variant with naga (no GPU).
@@ -74,6 +76,10 @@ pub const KERNEL_CLOUDS_COMPOSITE: &[(&str, &str)] = &[("KERNEL_CLOUDS_COMPOSITE
 pub const KERNEL_SHAFTS_RAYS: &[(&str, &str)] = &[("KERNEL_SHAFTS_RAYS", "")];
 pub const KERNEL_SHAFTS_BLUR: &[(&str, &str)] = &[("KERNEL_SHAFTS_BLUR", "")];
 pub const KERNEL_SHAFTS_COMPOSITE: &[(&str, &str)] = &[("KERNEL_SHAFTS_COMPOSITE", "")];
+pub const KERNEL_TRACK_SCROLL: &[(&str, &str)] = &[("KERNEL_TRACK_SCROLL", "")];
+pub const KERNEL_TRACK_STAMP: &[(&str, &str)] = &[("KERNEL_TRACK_STAMP", "")];
+pub const KERNEL_TRACK_DECAY: &[(&str, &str)] = &[("KERNEL_TRACK_DECAY", "")];
+pub const KERNEL_TRACK_BLIT: &[(&str, &str)] = &[("KERNEL_TRACK_BLIT", "")];
 
 /// Registry of every shader variant the renderer builds. Passes reference these entries; new passes add theirs.
 pub const VARIANTS: &[Variant] = &[
@@ -116,6 +122,11 @@ pub const VARIANTS: &[Variant] = &[
     Variant { entry: "grass.wgsl", defines: NO_DEFINES },
     Variant { entry: "impostor_bake.wgsl", defines: NO_DEFINES },
     Variant { entry: "impostor.wgsl", defines: NO_DEFINES },
+    Variant { entry: "weather.wgsl", defines: NO_DEFINES },
+    Variant { entry: "tracks.wgsl", defines: KERNEL_TRACK_SCROLL },
+    Variant { entry: "tracks.wgsl", defines: KERNEL_TRACK_STAMP },
+    Variant { entry: "tracks.wgsl", defines: KERNEL_TRACK_DECAY },
+    Variant { entry: "tracks.wgsl", defines: KERNEL_TRACK_BLIT },
 ];
 
 /// Expanded WGSL with a map from output line (0-based) to (file, 1-based line).

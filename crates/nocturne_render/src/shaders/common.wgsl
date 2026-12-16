@@ -40,6 +40,12 @@ struct Globals {
     ambient_cube: array<vec4f, 6>, // ambient irradiance (klx RGB) for normals +X, -X, +Y, -Y, +Z, -Z (lighting.rs)
     gi_origin: array<vec4f, 2>, // probe grids (near, far): xyz world position of probe (0,0,0), w spacing in metres (0 = none)
     gi_params: vec4f,           // x = weight of probe light over the global ambient (0..1)
+    weather: vec4f,             // x rain intensity, y snow intensity, z wetness, w puddle level (all 0..1)
+    weather2: vec4f,            // x snow cover, y lightning flash, z track origin X, w track origin Z (render space)
+    track_params: vec4f,        // x track size m, y 1/size m, z track strength, w active (1 = tracks present)
+    shelter_count: vec4u,       // x = number of shelter boxes (0..16); yzw unused
+    shelter_box: array<vec4f, 32>, // up to 16 interleaved AABB min/max pairs (2 per box)
+    foliage_season_tint: vec4f, // rgb = seasonal foliage/grass tint (default 1,1,1), w = storm wind gust strength 0..1
 }
 
 struct InstanceData {
@@ -130,6 +136,17 @@ fn wind_offset(world: vec3f, weight: f32, t: f32) -> vec3f {
     return vec3f(dir.x * gust * k, -abs(gust) * weight * weight * 0.015, dir.y * gust * k);
 }
 
+// Seasonal foliage/grass tint helper. The neutral tint [1,1,1] is an exact identity (zero visual change);
+// non-neutral tints re-hue leaf luminance toward the season colour (rich golden-amber autumn canopies, fresh
+// spring green, frosted winter) while keeping leaf texture variation.
+fn season_foliage_tint(albedo: vec3f, tint: vec3f) -> vec3f {
+    let t = max(tint, vec3f(0.0));
+    let neutral = all(abs(t - vec3f(1.0)) < vec3f(1e-4));
+    let lum = dot(albedo, vec3f(0.2126, 0.7152, 0.0722));
+    let recolored = vec3f(lum) * t * 2.35 + albedo * t * 0.42;
+    return select(recolored, albedo, neutral);
+}
+
 struct PosOut {
     world: vec3f,
     clip: vec4f,        // jittered, what the rasteriser sees
@@ -194,4 +211,23 @@ fn dither_discard_complementary(alpha: f32, frag_xy: vec2f) -> bool {
     if (alpha >= 0.999) { return false; }
     if (alpha <= 0.001) { return true; }
     return (1.0 - alpha) > ign_dither(frag_xy);
+}
+
+// True when a render-space point lies inside any registered indoor/roof/overhang exclusion volume.
+// Interiors stay 100% dry: no wetness, puddles, snow, rain or snow particles inside these boxes.
+fn point_in_shelter(p: vec3f) -> bool {
+    let n = min(G.shelter_count.x, 16u);
+    for (var i = 0u; i < n; i = i + 1u) {
+        let mn = G.shelter_box[i * 2u];
+        let mx = G.shelter_box[i * 2u + 1u];
+        if (all(p >= mn.xyz) && all(p <= mx.xyz)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 1 = outdoors (exposed to weather), 0 = sheltered interior / under-roof volume.
+fn outdoor_exposure(p: vec3f) -> f32 {
+    return select(1.0, 0.0, point_in_shelter(p));
 }

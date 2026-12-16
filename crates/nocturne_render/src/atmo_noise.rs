@@ -164,20 +164,20 @@ fn to_u8(v: f32) -> u8 {
 /// B = round (isotropic fbm), A = 255. `size`x`size` `Rgba8Unorm`, tiles seamlessly.
 pub fn build_cirrus_rgba8(size: u32, seed: u64) -> Vec<u8> {
     let s = seed as u32;
-    let n = size as i32;
     let mut out = vec![0u8; (size * size * 4) as usize];
     for y in 0..size {
         for x in 0..size {
             let u = x as f32 / size as f32;
             let v = y as f32 / size as f32;
-            // Streaky: stretch the x axis 1:8 so features elongate along the wind direction.
-            let streaky = fbm2d(u * n as f32 / 8.0, v * n as f32, 6, 4, s ^ 0x5151);
-            // Wispy: warp the sample point by a second, lower-frequency fbm before reading a third.
-            let warp_x = fbm2d(u * n as f32 * 0.5, v * n as f32 * 0.5, 6, 2, s ^ 0x2222) - 0.5;
-            let warp_y = fbm2d(u * n as f32 * 0.5 + 50.0, v * n as f32 * 0.5 + 50.0, 6, 2, s ^ 0x3333) - 0.5;
-            let wispy = fbm2d(u * n as f32 + warp_x * 6.0, v * n as f32 + warp_y * 6.0, 6, 4, s ^ 0x4444);
-            // Round: isotropic fbm, thresholded toward discrete puffs.
-            let round_raw = fbm2d(u * n as f32, v * n as f32, 6, 4, s ^ 0x6666);
+            // Streaky: stretch the x axis 1:4 so features elongate smoothly along the wind direction while staying
+            // strictly periodic across [0, 1) (period = 4 on x, 16 on y).
+            let streaky = fbm2d(u * 4.0, v * 16.0, 4, 4, s ^ 0x5151);
+            // Wispy: warp the sample point by a lower-frequency periodic fbm before reading a second periodic fbm.
+            let warp_x = fbm2d(u * 4.0, v * 4.0, 4, 2, s ^ 0x2222) - 0.5;
+            let warp_y = fbm2d(u * 4.0 + 1.7, v * 4.0 + 2.3, 4, 2, s ^ 0x3333) - 0.5;
+            let wispy = fbm2d(u * 6.0 + warp_x * 1.8, v * 6.0 + warp_y * 1.8, 6, 4, s ^ 0x4444);
+            // Round: isotropic periodic fbm, thresholded toward discrete puffs.
+            let round_raw = fbm2d(u * 6.0, v * 6.0, 6, 4, s ^ 0x6666);
             let round = (round_raw * 1.6 - 0.3).clamp(0.0, 1.0);
             let i = ((y * size + x) * 4) as usize;
             out[i] = to_u8(streaky);
@@ -201,7 +201,7 @@ pub fn build_shape_rgba8(size: u32, seed: u64) -> Vec<u8> {
                 let u = x as f32 / n as f32;
                 let v = y as f32 / n as f32;
                 let w = z as f32 / n as f32;
-                let perlin = fbm3d(u, v, w, 4, 4, s ^ 0x1001);
+                let perlin = fbm3d(u * 4.0, v * 4.0, w * 4.0, 4, 4, s ^ 0x1001);
                 let w1 = worley3d(u, v, w, 4, s ^ 0x1002);
                 let w2 = worley3d(u, v, w, 8, s ^ 0x1003);
                 let w3 = worley3d(u, v, w, 16, s ^ 0x1004);
@@ -251,14 +251,13 @@ pub fn build_detail_rgba8(size: u32, seed: u64) -> Vec<u8> {
 /// changes). R = low-frequency Perlin-style gate, G = higher-frequency Perlin-Worley-style footprint detail.
 pub fn build_weather_rgba8(size: u32, seed: u64) -> Vec<u8> {
     let s = seed as u32;
-    let n = size as i32;
     let mut out = vec![0u8; (size * size * 4) as usize];
     for y in 0..size {
         for x in 0..size {
             let u = x as f32 / size as f32;
             let v = y as f32 / size as f32;
-            let gate = fbm2d(u * n as f32 / 10.0, v * n as f32 / 10.0, 6, 3, s ^ 0x7001);
-            let detail = (fbm2d(u * n as f32 / 3.0, v * n as f32 / 3.0, 6, 4, s ^ 0x7002) * 0.5 + worley2d(u, v, 10, s ^ 0x7003) * 0.5).clamp(0.0, 1.0);
+            let gate = fbm2d(u * 4.0, v * 4.0, 4, 3, s ^ 0x7001);
+            let detail = (fbm2d(u * 8.0, v * 8.0, 8, 4, s ^ 0x7002) * 0.5 + worley2d(u, v, 8, s ^ 0x7003) * 0.5).clamp(0.0, 1.0);
             let combined = (gate * 0.7 + detail * 0.3).clamp(0.0, 1.0);
             let i = ((y * size + x) * 4) as usize;
             out[i] = to_u8(combined);

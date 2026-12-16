@@ -117,7 +117,9 @@ exists that its author built from the docs alone.
 | 7b.1 | Game systems as engine modules: inventory, dialogue, abilities and effects, wanted-level response | Build from guides |
 | 7b.2 | Engine structure: scripting, hot reload, versioned saves, undo | Build from guides: scripting VM, hot reload, save and load, reversible state |
 | 7b.3 | Tools: level editor, material graph, input rebinding, accessibility | Build from guides; adopt `egui` for the tool interface |
-| 7b.4 | **Acceptance test:** a fresh agent builds a small role-playing slice from the docs | Fix whatever it trips over |
+| 7b.4 | **Post-Wave-7 Three-Genre Engine Proof (owner milestone):** build 3 playable vertical-slice prototypes strictly on top of Nocturne's public API to stress-test every engine pillar: (1) **Project IGI-style tactical stealth FPS mission** (infiltrating a multi-building military compound: security cameras, alarms, patrol/investigate/combat AI, acoustic wall/door occlusion, suppressed/sniper/assault ballistics, binoculars/tactical map, enterable interiors, ladders/doors); (2) **6-DOF Space Battle** (starfighter & capital-ship skirmish: zero-gravity 6-DOF quaternion flight & inertial dampeners, `EnvironmentMode::Space` starfield/nebula/planet backdrop, turret/subsystem fracture, homing missiles, plasma/shield VFX, 3D lead-indicator HUD); (3) **Elden Ring-style action RPG slice** (open ruins/castle & dungeon interior, 3rd-person lock-on combat, skeletal animation + root-motion dodge i-frames/parry/stamina/poise, flowing cloth capes/banners, spells/inventory, grace checkpoints, dynamic weather & volumetric lighting) | Fix every engine gap or rough edge exposed by all 3 genres |
+
+*(Prerequisite additions folded into Wave 7 to keep all 3 genres 100% engine-native: `EnvironmentMode::Space` zero-atmosphere sky/nebula + 6-DOF quaternion flight rig in `nocturne_gameplay`; 3rd-person lock-on camera, root-motion/combat hitboxes/i-frames & stamina/poise state in `nocturne_gameplay`/7b.1; security-camera/alarm/squad-alert sensors in `nocturne_ai` 7a.4.)*
 
 ## 8. Waves 8–10: studio & universal rigger, shipping scale, and multiplayer
 
