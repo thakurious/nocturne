@@ -7,6 +7,12 @@ license.workspace = true
 [dependencies]
 nocturne_core = { workspace = true }
 glam = { workspace = true }
+rapier3d = { version = "0.36.1", default-features = false, features = ["dim3", "f32", "std"] }
 
 [dev-dependencies]
 png = { workspace = true }
+
+[features]
+default = ["deterministic"]
+deterministic = ["rapier3d/enhanced-determinism"]
+parallel = ["rapier3d/parallel"]

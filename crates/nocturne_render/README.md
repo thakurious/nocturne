@@ -155,9 +155,9 @@ Output: whatever format the caller passes (offscreen = `Rgba8UnormSrgb`). Post/U
 2. `shadows.prepare` (CPU: cascade fit + per-cascade cull appended to the shared arena) then `shadows.record`
 3. `prepass.record`   4. `gtao.record`   5. `clusters.record` (GPU part)   6. `sky.update_luts`
 7. `forward.record` (depth-EQUAL against the prepass; depth is bit-identical because both use `instance_position` + `@invariant`)
-8. `sky.record` (sky where depth==0, fog over geometry) then `clouds.record`   9. `particles.record` (debug lines today)
+8. `sky.record` (sky where depth==0, fog over geometry) then `clouds.record` (depth early-out) then `shafts.record` (volumetric sun shafts, additive HDR)   9. `particles.record` (debug lines today)
 10. `taa.record`   11. `post.record` -> target   12. `ui.record` on the target at output resolution
-Sky/clouds/particles are skipped for non-Lit debug views. Every pass is wrapped by `timer.begin/end` (CPU encode time + GPU timestamp pair), stable names in `timing::pass_names`.
+Sky/clouds/shafts/particles are skipped for non-Lit debug views. Shafts are also skipped when `volumetric_fog_quality == Off`, at night (`G.exposure.w <= 0.02`), when the sun is below the horizon (`G.celestial_sun.y <= 0.01`) or when shadows are disabled. Every pass is wrapped by `timer.begin/end` (CPU encode time + GPU timestamp pair), stable names in `timing::pass_names`.
 
 **New pass in <10 lines:** (1) `passes/foo.rs` with `pub struct FooPass; new(); record(&mut self, ctx:&mut PassCtx, enc:&mut CommandEncoder)`;
 (2) `pub mod foo;` in `passes/mod.rs`; (3) `foo: FooPass` field + `FooPass::new(..)` in `Renderer::new`;
@@ -183,8 +183,8 @@ TODO(post engineer): AgX/tuned display transform; the current curve is neutral-i
 ## 7. RenderSettings (settings.rs) and what each preset does
 `render_scale, shadows{size,cascades,distance}, gtao_quality, taa, bloom, clouds_quality, fog_quality, ssr, sharpen, max_lights, grass_density, vsync,
 viewmodel_fov_deg, debug_view, lod_bias, parallax_quality(0/1/2), anisotropy, texture_detail, contact_shadows, gi_quality, volumetric_fog_quality, ssr_quality`.
-Consumed today: render_scale, max_lights, viewmodel_fov_deg, debug_view, lod_bias, parallax_quality, anisotropy, texture_detail, taa (jitter gate), fog_quality (fog on/off),
-vsync (by the app). Present but unused (their passes come later): shadows.*, gtao_quality, bloom, clouds_quality, ssr*, sharpen, grass_density, contact_shadows, gi_quality, volumetric_fog_quality.
+Consumed today: render_scale, max_lights, viewmodel_fov_deg, debug_view, lod_bias, parallax_quality, anisotropy, texture_detail, taa (jitter gate), fog_quality (fog on/off), volumetric_fog_quality (half-res sun shafts: Off / Low 12 / Medium 16 / High 24 steps),
+vsync (by the app). Present but unused (their passes come later): shadows.*, gtao_quality, bloom, clouds_quality, ssr*, sharpen, grass_density, contact_shadows, gi_quality.
 
 | | Low | Medium | High | Ultra |
 |---|---|---|---|---|
@@ -393,6 +393,77 @@ Modules (`crates/nocturne_render/src/`):
   `renderer::tests::gpu_impostor_bake_orientation_lighting_silhouette_and_batching` verifies grid 3/64 and grid 5/128
   metadata/VRAM, upright green-above-brown orientation, ±25% silhouette match at azimuths 0/90/210 and elevation 35,
   noon vs dusk luminance change, byte-stable renderer state across baking, and 50 instances in 1 draw call.
+
+## W6-0a: verified WGSL stdlib, cloud depth early-out & volumetric sun light shafts
+
+### Verified WGSL stdlib (`shaders/lib/*.wgsl`, registered in `shader.rs`)
+
+- `crates/nocturne_render/src/shaders/lib/hash_noise.wgsl`: integer PCG hashes
+  (`std_pcg_u32`, `std_hash11/12/13/22/23/33`), `std_ign`, `std_r2_dither`, quintic fade helpers,
+  value/gradient noise with analytic derivatives (`std_value_noise2_d`, `std_value_noise3`,
+  `std_grad_noise2_d`, `std_grad_noise3`), `std_fbm2/3`, `std_ridged_fbm2`, `std_billow_fbm2`,
+  `std_warped_fbm2`, `std_voronoi2`, `std_voronoi_border2`, `std_curl_noise2`. No `sin()` hashes.
+- `crates/nocturne_render/src/shaders/lib/sdf.wgsl`: tagged `@exact` / `@bound` 2D and 3D SDF
+  primitives (`sd_circle`, `sd_box2`, `sd_round_box2`, `sd_segment2`, `sd_sphere`, `sd_box`,
+  `sd_round_box`, `sd_plane`, `sd_capsule`, `sd_cylinder`, `sd_torus`, `sd_capped_cone`,
+  `sd_octahedron`, `sd_ellipsoid`) and operators (`op_smooth_union`, `op_smooth_union_cubic`,
+  `op_smooth_intersection`, `op_smooth_subtraction`, `op_round`, `op_onion`, `op_repeat_limited3`).
+  Zero-length vectors and `k <= 1e-6` degrade cleanly.
+- `crates/nocturne_render/src/shaders/lib/color_fog.wgsl`: sRGB decode/encode, luminance, Oklab
+  round-trip, cosine palette, triangular-PDF dither, Henyey-Greenstein / dual-lobe phase,
+  `std_powder`, and singularity-safe `std_height_fog_optical_depth`.
+- All three files are self-contained, registered in `shader::FILES`, validated standalone in
+  `shader::VARIANTS` (naga, no GPU) and may be included from compute kernels or shaders.
+- Docs: `docs/SHADER_SKILL.md` (authoring conventions, function index, hygiene, profiling/QA
+  protocol) and `THIRD_PARTY_NOTICES.md` (MIT attribution for `gokayfem/shader-skills` and
+  `gokayfem/glsl-studies`).
+
+### Cloud depth-occluded early-out (`passes/clouds.rs`, `shaders/clouds.wgsl`)
+
+`cs_clouds` now binds scene depth at group 0 binding 6 (`cloud_depth`). After the horizon
+early-out, each reduced-res texel maps to its full-res depth footprint (`scale = render_dims /
+out_dims`) expanded by 1 full-res pixel and samples 9 taps (corners, edge midpoints, centre).
+When every tap is `> 0.0` (opaque terrain/building/foliage in reverse-Z), the texel writes
+`vec4f(0,0,0,1)` and returns immediately; the 1-pixel expansion guarantees the composite bilinear
+upsample never reads an uncomputed texel at a silhouette. The compute bind group is cached by
+scene-depth view identity + cloud buffer generation (zero per-frame allocations). Duplicate local
+`ign`/`hg_phase`/`dual_lobe_phase`/`powder` were replaced by the verified stdlib helpers with
+identical constants (`g = 0.75 / -0.25`, back weight `0.35`, `powder(sigma_t * 0.3, cos_vs)`).
+
+### Half-resolution volumetric sun light shafts (`passes/shafts.rs`, `shaders/shafts.wgsl`)
+
+- Runs after clouds and before TAA on the Lit debug view, timed as `pass_names::SHAFTS`
+  (`"shafts"`), gated by `RenderSettings::volumetric_fog_quality`: Off skips, Low = 12,
+  Medium = 16, High = 24 raymarch steps. Also skips at night (`G.exposure.w <= 0.02`), sun below
+  horizon (`G.celestial_sun.y <= 0.01`) or no shadows.
+- Two half-render-resolution `Rgba16Float` buffers (`raw_tex`, `blur_tex`) reallocated only when
+  render size changes (`ShaftsPass::resize` from `Renderer::new` and `rebuild_targets`). Raw RGB
+  is un-pre-exposed kilonit radiance; alpha is linear scene distance (capped at 500 m).
+- `cs_shafts` (8x8 compute): reconstructs the world ray from `G.inv_view_proj`, reads full-res
+  scene depth at `min(gid * 2, depth_dims - 1)`, marches `[0.5, max_dist]` (110 m cap or scene hit)
+  with IGN jitter; every second march sample uses one hardware shadow comparison tap (nearest
+  sampler, no PCF) in the cascade slice containing it / the world layer (`bias + 0.0005`) and
+  carries visibility to its neighbour (the bilateral blur + TAA hide the one-step offset), multiplied
+  by cloud shadow attenuation (evaluated once at the ray midpoint), exponential height haze
+  `exp(-max(p.y - cam.y + 8.0, 0.0) * 0.018)`, scattering sigma from `sky_horizon.w` clamped
+  `[0.00025, 0.0025]` with low-sun boost `mix(0.28, 1.0, 1 - smoothstep(0.12, 0.55, sun_dir.y))`,
+  sun colour `G.sun_illum.xyz / PI`, and single-scattering transmittance; output clamped to 2.5
+  kilonits.
+- `cs_shafts_blur` (8x8 compute): depth-aware 3x3 bilateral blur with
+  `w = 1 / (0.04 + |r.a - c.a| / max(c.a, 0.5))`.
+- `fs_shafts_composite`: additive fullscreen pass into `scene_color()` (`Src=One, Dst=One`) with
+  a depth-aware 2x2 bilinear upsample against full-res linear scene depth, multiplied by
+  `G.exposure.x` and guarded against NaN/Inf.
+- Bind groups (`rays`, `blur`, `composite` private) are cached by scene-depth view identity,
+  shadow-map view identity and buffer generation, so steady-state frames allocate zero bind groups.
+
+### Tests (W6-0a)
+
+- Unit naga validation (`shader::tests`): all embedded files, including standalone stdlib modules
+  and the three shafts kernels, validate without a GPU.
+- GPU QA suite `crates/nocturne_render/tests/shader_stdlib.rs` (skips gracefully without an adapter):
+  `stdlib_sdf_exactness_and_eikonal`, `stdlib_hash_noise_and_derivatives`,
+  `stdlib_color_and_fog_invariants`, `shafts_pass_levels_and_stability`.
 
 ## W5-10: High preset temporal upscaling & pass-budget shrink
 

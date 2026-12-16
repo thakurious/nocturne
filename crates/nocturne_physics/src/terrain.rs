@@ -20,7 +20,6 @@ pub struct Terrain {
 pub struct Tri {
     pub v: [Vec3; 3],
     pub n: Vec3,
-    pub id: u32,
 }
 
 impl Terrain {
@@ -82,7 +81,7 @@ impl Terrain {
         let v = if which == 0 { [p00, p01, p11] } else { [p00, p11, p10] };
         let n = (v[1] - v[0]).cross(v[2] - v[0]).normalize_or_zero();
         let n = if n == Vec3::ZERO { Vec3::Y } else { n };
-        Tri { v, n, id: ((iz * self.ncx() + ix) * 2 + which) as u32 }
+        Tri { v, n }
     }
 
     /// Inclusive cell range covering the xz extent of `[min,max]`, clamped to the grid.
@@ -108,18 +107,6 @@ impl Terrain {
             }
         }
         m
-    }
-
-    /// Triangle under world xz (exact same split as collision).
-    pub fn tri_at(&self, x: f32, z: f32) -> Tri {
-        let inv = 1.0 / self.hf.cell;
-        let fx = (x - self.hf.origin.x) * inv;
-        let fz = (z - self.hf.origin.z) * inv;
-        let ix = (fx.floor().max(0.0) as usize).min(self.ncx() - 1);
-        let iz = (fz.floor().max(0.0) as usize).min(self.ncz() - 1);
-        let lx = fx - ix as f32;
-        let lz = fz - iz as f32;
-        self.tri(ix, iz, if lz >= lx { 0 } else { 1 })
     }
 
     pub fn raycast(&self, o: Vec3, d: Vec3, max_t: f32) -> Option<(f32, Vec3)> {

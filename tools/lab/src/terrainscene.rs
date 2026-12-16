@@ -815,66 +815,27 @@ impl Village {
             f(&mut d);
             r.create_material(&d)
         };
-        let stone_set = textures::make_set(
-            256,
-            textures::Pattern::Bricks { cols: 4, rows: 8 },
-            [0.24, 0.23, 0.21],
-            [0.50, 0.47, 0.42],
-            0.86,
-            0.0,
-            5.0,
-            301,
-        );
-        let plaster_set = textures::make_set(
-            256,
-            textures::Pattern::Noise { scale: 10 },
-            [0.68, 0.61, 0.49],
-            [0.88, 0.82, 0.69],
-            0.90,
-            0.0,
-            0.55,
-            302,
-        );
-        let timber_set = textures::make_set(
-            256,
-            textures::Pattern::Noise { scale: 22 },
-            [0.30, 0.18, 0.095],
-            [0.56, 0.37, 0.20],
-            0.78,
-            0.0,
-            3.5,
-            303,
-        );
-        let roof_set = textures::make_set(
-            256,
-            textures::Pattern::Bricks { cols: 8, rows: 12 },
-            [0.075, 0.09, 0.115],
-            [0.20, 0.23, 0.285],
-            0.72,
-            0.0,
-            4.0,
-            304,
-        );
-        let cobble_set = textures::make_set(
-            256,
-            textures::Pattern::Bricks { cols: 5, rows: 8 },
-            [0.15, 0.145, 0.13],
-            [0.38, 0.36, 0.32],
-            0.84,
-            0.0,
-            6.0,
-            305,
-        );
-        let iron_set = textures::make_set(
-            256,
-            textures::Pattern::Brushed,
-            [0.045, 0.05, 0.055],
-            [0.15, 0.16, 0.17],
-            0.46,
-            0.75,
-            1.5,
-            306,
-        );
+        use nocturne_procgen::texgen::materials;
+        let to_pbr =
+            |set: nocturne_procgen::texgen::TextureSet| textures::PbrSet {
+                albedo: set.albedo,
+                normal: set.normal,
+                orm: set.orm,
+            };
+        let mut stone_ts = materials::dry_stone_wall(512, 301);
+        materials::apply_weathering(&mut stone_ts, 0.18, 0.15, 311);
+        let stone_set = to_pbr(stone_ts);
+        let mut plaster_ts = materials::aged_lime_plaster(512, 302);
+        materials::apply_weathering(&mut plaster_ts, 0.0, 0.10, 312);
+        let plaster_set = to_pbr(plaster_ts);
+        let timber_set = to_pbr(materials::timber_planks(512, 303));
+        let mut roof_ts = materials::slate_shingles(512, 304);
+        materials::apply_weathering(&mut roof_ts, 0.14, 0.12, 314);
+        let roof_set = to_pbr(roof_ts);
+        let mut cobble_ts = materials::cobblestones(512, 305);
+        materials::apply_weathering(&mut cobble_ts, 0.20, 0.10, 315);
+        let cobble_set = to_pbr(cobble_ts);
+        let iron_set = to_pbr(materials::forged_iron(256, 306));
         let flat_set = textures::make_set(
             64,
             textures::Pattern::Flat,
@@ -885,13 +846,23 @@ impl Village {
             0.0,
             307,
         );
-        let m_stone = stdmat(renderer, &stone_set, 0.45, 0.35, &|_| {});
-        let m_plaster = stdmat(renderer, &plaster_set, 0.40, 0.10, &|_| {});
-        let m_timber = stdmat(renderer, &timber_set, 0.80, 0.30, &|_| {});
-        let m_roof = stdmat(renderer, &roof_set, 0.50, 0.30, &|_| {});
-        let m_cobble = stdmat(renderer, &cobble_set, 0.70, 0.35, &|_| {});
+        let m_stone = stdmat(renderer, &stone_set, 0.45, 0.35, &|d| {
+            d.base_color = [1.38, 1.35, 1.30, 1.0];
+        });
+        let m_plaster = stdmat(renderer, &plaster_set, 0.40, 0.10, &|d| {
+            d.base_color = [1.30, 1.27, 1.22, 1.0];
+        });
+        let m_timber = stdmat(renderer, &timber_set, 0.90, 0.30, &|d| {
+            d.base_color = [1.85, 1.78, 1.70, 1.0];
+        });
+        let m_roof = stdmat(renderer, &roof_set, 0.50, 0.30, &|d| {
+            d.base_color = [1.15, 1.15, 1.18, 1.0];
+        });
+        let m_cobble = stdmat(renderer, &cobble_set, 0.70, 0.35, &|d| {
+            d.base_color = [1.18, 1.18, 1.15, 1.0];
+        });
         let m_iron = stdmat(renderer, &iron_set, 1.0, 0.15, &|d| {
-            d.base_color = [0.72, 0.70, 0.68, 1.0];
+            d.base_color = [1.20, 1.18, 1.15, 1.0];
         });
         let m_ember = stdmat(renderer, &flat_set, 1.0, 0.0, &|d| {
             d.base_color = [0.16, 0.06, 0.02, 1.0];

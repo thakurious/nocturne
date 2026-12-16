@@ -30,6 +30,7 @@ pub mod pass_names {
     pub const WATER: &str = "water";
     pub const SKY: &str = "sky_fog";
     pub const CLOUDS: &str = "clouds";
+    pub const SHAFTS: &str = "shafts";
     pub const TRANSPARENT: &str = "transparent";
     pub const TAA: &str = "taa";
     pub const BLOOM: &str = "bloom_meter";

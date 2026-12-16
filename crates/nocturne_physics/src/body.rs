@@ -1,13 +1,13 @@
 //! Bodies, handles and descriptors.
 
-use crate::shape::Shape;
+use crate::shape::{Shape, ShapeData};
 use glam::{Mat3, Quat, Vec3};
 use nocturne_core::{Aabb, SurfaceKind};
 
 /// Generational handle to a dynamic body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BodyHandle(pub u32, pub u32);
-/// Generational handle to a static OBB collider.
+/// Generational handle to a static collider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StaticHandle(pub u32, pub u32);
 
@@ -106,10 +106,9 @@ pub struct Body {
     pub fixed: bool,
     pub prev_pos: Vec3,
     pub prev_rot: Quat,
-    pub(crate) proxy: i32,
-    pub(crate) fat: Aabb,
-    pub(crate) sleep_time: f32,
-    pub(crate) sleep_island: u32,
+    pub(crate) local_aabb_min: Vec3,
+    pub(crate) local_aabb_max: Vec3,
+    pub(crate) local_bound_radius: f32,
 }
 
 impl Body {
@@ -120,11 +119,38 @@ impl Body {
         } else {
             let m = d.mass.unwrap_or(d.density * vol).max(1e-4);
             let i = d.shape.inertia_diag(m);
-            (m, 1.0 / m, Vec3::new(1.0 / i.x, 1.0 / i.y, 1.0 / i.z))
+            (
+                m,
+                1.0 / m,
+                Vec3::new(1.0 / i.x.max(1e-9), 1.0 / i.y.max(1e-9), 1.0 / i.z.max(1e-9)),
+            )
+        };
+        let rot = if d.rot.is_finite() && d.rot.length_squared() > 1e-6 {
+            d.rot.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        // Primitive local bounds; the world overrides these for handle shapes.
+        let (local_aabb_min, local_aabb_max, local_bound_radius) = match d.shape.data() {
+            ShapeData::Box { half } => {
+                let h = half.abs();
+                (-h, h, h.length())
+            }
+            ShapeData::Sphere { radius } => {
+                let r = radius.max(0.0);
+                (Vec3::splat(-r), Vec3::splat(r), r)
+            }
+            ShapeData::Capsule { radius, half_height } => {
+                let (r, hh) = (radius.max(0.0), half_height.abs());
+                (Vec3::new(-r, -hh - r, -r), Vec3::new(r, hh + r, r), r + hh)
+            }
+            ShapeData::ConvexHull(_) | ShapeData::TriMesh(_) | ShapeData::Compound(_) => {
+                (Vec3::splat(0.5), Vec3::splat(0.5), 1.0)
+            }
         };
         Body {
             pos: d.pos,
-            rot: d.rot.normalize(),
+            rot,
             linvel: d.linvel,
             angvel: d.angvel,
             mass,
@@ -145,18 +171,31 @@ impl Body {
             mask: d.mask,
             fixed: d.fixed,
             prev_pos: d.pos,
-            prev_rot: d.rot.normalize(),
-            proxy: -1,
-            fat: Aabb::EMPTY,
-            sleep_time: 0.0,
-            sleep_island: u32::MAX,
+            prev_rot: rot,
+            local_aabb_min,
+            local_aabb_max,
+            local_bound_radius,
         }
     }
+
+    pub(crate) fn set_local_bounds(&mut self, min: Vec3, max: Vec3) {
+        if min.is_finite() && max.is_finite() && min.cmple(max).all() {
+            self.local_aabb_min = min;
+            self.local_aabb_max = max;
+            self.local_bound_radius = max.abs().max_element().max(min.abs().max_element());
+        }
+    }
+
     pub fn inv_inertia_world(&self) -> Mat3 {
         crate::math::inv_inertia_world(self.rot, self.inv_inertia_local)
     }
     pub fn aabb(&self) -> Aabb {
-        self.shape.aabb(self.pos, self.rot)
+        let center_local = (self.local_aabb_min + self.local_aabb_max) * 0.5;
+        let half = (self.local_aabb_max - self.local_aabb_min) * 0.5;
+        let m = Mat3::from_quat(self.rot);
+        let e = m.x_axis.abs() * half.x + m.y_axis.abs() * half.y + m.z_axis.abs() * half.z;
+        let c = self.pos + self.rot * center_local;
+        Aabb { min: c - e, max: c + e }
     }
     /// Velocity of the material point at world position `p`.
     pub fn velocity_at(&self, p: Vec3) -> Vec3 {
@@ -165,4 +204,5 @@ impl Body {
     pub fn is_awake(&self) -> bool {
         !self.sleeping && !self.fixed
     }
+
 }

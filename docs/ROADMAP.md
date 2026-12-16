@@ -89,19 +89,19 @@ benchmark still holds 60 FPS.
 Done when: the player can cross a 5 x 5 km map with no visible loading and no precision jitter at the same
 frame rate; machines navigate anywhere on it; the game compiles against the extracted engine API.
 
-## 6. Wave 6: shader & material craft, a living world, deeper physics, and the first outside game
+## 6. Wave 6: shader & material craft, NeDO cloth & physics spikes, living world, and the first outside game
 
 | # | Work | Approach |
 |---|---|---|
-| 6.0 | **First step — absorb `gokayfem/shader-skills` & `gokayfem/glsl-studies` (both MIT):** build Nocturne's verified WGSL shader standard library (`shaders/lib/` + automated GPU shader math QA + `docs/SHADER_SKILL.md`); port procedural PBR material recipes (masonry, plaster, timber, wear/moss/rust, metals, textiles, snow/ice, gravel/cobbles) into `nocturne_procgen::texgen`; port realistic fire/smoke/rain/puddle VFX & half-res volumetric light shafts; adapt WebGPU terrain-ridge early-out & frame-budget optimizations from `shader-skills/worlds/` | Adopt & port (MIT, attribution in `THIRD_PARTY_NOTICES.md`) |
-| 6.1 | Destruction: props, walls and machines that break properly | Build from guide (`mesh-fracture--dgreenheck-openfracture`); check pure-Rust 3D Voronoi cell clippers (`yuyttenhove/meshless_voro` / `mdt-re/voronoid`) if arbitrary imported GLBs hit geometry edge cases |
-| 6.2 | Joints, ropes, cables, cloth, soft bodies | Build XPBD from guide (`matthias-research-pages`); physics decision spike (own vs Rapier) first; **spike porting NVIDIA NeDO (`zhojyu/nedo`, Apache-2.0, ~113K params) weights to pure-Rust / WGSL compute** for AAA fluid hero capes/cloth on Arc 140V |
+| 6.0 | **Step 1 — absorb `gokayfem/shader-skills` & `gokayfem/glsl-studies` (both MIT):** build Nocturne's verified WGSL shader standard library (`shaders/lib/` + automated GPU shader math QA + `docs/SHADER_SKILL.md`); port procedural PBR material recipes (masonry, plaster, timber, wear/moss/rust, metals, textiles, snow/ice, gravel/cobbles) into `nocturne_procgen::texgen`; port realistic fire/smoke/rain/puddle VFX & half-res volumetric light shafts; adapt WebGPU terrain-ridge early-out & frame-budget optimizations from `shader-skills/worlds/` | Adopt & port (MIT, attribution in `THIRD_PARTY_NOTICES.md`) |
+| 6.1 | **Step 2 — NeDO cloth spike + Own-vs-Rapier physics spike:** (a) spike porting NVIDIA NeDO (`zhojyu/nedo`, Apache-2.0, ~113K params) weights to pure-Rust / WGSL compute paired with XPBD/SDF collision safeguards, tested on capes, banners, flags & character cloth at 60+ FPS on Arc 140V — if fluid and fast, promote as Nocturne's primary cloth engine; (b) head-to-head spike of own `nocturne_physics` vs `rapier3d` on stacks, joints, fractured debris, vehicles & determinism | Spikes first, then build/adopt behind engine interfaces |
+| 6.2 | Destruction: props, walls and machines that break properly | Build from guide (`mesh-fracture--dgreenheck-openfracture`); check pure-Rust 3D Voronoi cell clippers (`yuyttenhove/meshless_voro` / `mdt-re/voronoid`) if arbitrary imported GLBs hit geometry edge cases |
 | 6.3 | Vehicles and their cameras | Build from guides (`vehicle-suspension--jrouwe-joltphysics`, `third-person-camera`, `virtual-camera-rigs`); cross-check Pacejka tire math against `antoniooodev/ten-tenths` |
 | 6.4 | Vegetation and weather: grass, trees with impostors, tracks in sand/mud/snow, dust storms, rain, wet puddles, wind | Build from guides (`weather-effects`, `ground-deformation--brunosimon-folio-2025`) + `glsl-studies` (`liquids`, `ice`, `thermal`, `wear`) + `bevy_atmos` wetness/drying ideas |
 | 6.5 | Settlements and interiors | Build from guides (`building-generation`, `town-generation`, `wave-function-collapse`, `dungeon-generation`); use `Henauxg/ghx_proc_gen` (MIT/Apache pure-Rust AC-4 3D WFC) if custom WFC stalls, and offline Blender Geometry Nodes skills for AAA modular architectural `.glb` kits |
 | 6.6 | Sound in space: occlusion and propagation through the level | Study pure-Rust `JustGoscha/omg-audio` (portal propagation, knife-edge diffraction, wall transmission, HRTF) + `zaeem-creator/atrium-acoustics` vs wrapping Valve Steam Audio via `MaxenceMaire/audionimbus` behind a `nocturne_audio` trait |
 | 6.7 | Player and machine physical presence: collisions, per-part damage | Build; guide: armour penetration |
-| 6.8 | **Acceptance test:** a fresh agent, given only the documentation, builds a small driving or exploration game on Kiln | Fix whatever it trips over |
+| 6.8 | **Acceptance test:** a fresh agent, given only the documentation, builds a small driving or exploration game on Nocturne | Fix whatever it trips over |
 
 Done when: the world reacts (breaks, bends, leaves tracks), has vehicles and weather, and a second small game
 exists that its author built from the docs alone.

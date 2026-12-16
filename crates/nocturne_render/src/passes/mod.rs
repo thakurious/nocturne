@@ -13,6 +13,7 @@ pub mod particles;
 pub mod post;
 pub mod prepass;
 pub mod shadows;
+pub mod shafts;
 pub mod sky;
 pub mod taa;
 pub mod ui;

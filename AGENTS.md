@@ -3,7 +3,9 @@
 Nocturne is a from-scratch Rust game engine; Kestrel Range is the first game built on it. The engine crates are
 `nocturne_*` and the game crates are `kestrel*`. Start with `docs/ENGINE_GUIDE.md` for how to build a game and
 `docs/ARCHITECTURE.md` for the engine contract. Each crate has a `README.md` with its modules, entry points, test
-commands and limits. Runnable proofs live in `samples/` (`examples/` and `tests/samples.rs`), and
+commands and limits. For writing or tuning WGSL shaders, read `docs/SHADER_SKILL.md` (Nocturne shader conventions,
+verified stdlib function index, hard hygiene rules, visual/GPU-budget protocol and the automated GPU shader-math QA
+suite). Runnable proofs live in `samples/` (`examples/` and `tests/samples.rs`), and
 `tools/check_docs.py` checks this documentation against the source. Water, fluid and the rifle's newer moving-part
 animation are in progress (`docs/WAVE4.md`) and are not documented as stable yet.
 

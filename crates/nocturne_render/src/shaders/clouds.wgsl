@@ -9,6 +9,8 @@
 // full-resolution depth (clouds are always behind terrain) and the viewmodel's compressed depth range.
 #ifdef KERNEL_CLOUDS_COMPUTE
 #include "sky_common.wgsl"
+#include "lib/hash_noise.wgsl"
+#include "lib/color_fog.wgsl"
 
 struct CloudUniform {
     inv_view_proj: mat4x4f,
@@ -29,18 +31,13 @@ struct CloudUniform {
 @group(0) @binding(3) var weather_tex: texture_2d<f32>;
 @group(0) @binding(4) var cloud_samp: sampler; // repeat, linear
 @group(0) @binding(5) var<uniform> cu: CloudUniform;
+@group(0) @binding(6) var cloud_depth: texture_depth_2d;
 
 const H0_KM: f32 = 2.5;
 const H1_KM: f32 = 4.2;
 const SHAPE_TILE_KM: f32 = 6.0;
 const DETAIL_TILE_KM: f32 = 0.6;
 const SIGMA_T_PER_M: f32 = 0.07;
-
-fn ign(px: vec2u, frame_seed: f32) -> f32 {
-    let x = f32(px.x) + frame_seed * 5.588238;
-    let y = f32(px.y) + frame_seed * 5.588238;
-    return fract(52.9829189 * fract(0.06711056 * x + 0.00583715 * y));
-}
 
 fn vertical_profile(h: f32) -> f32 {
     let bottom = clamp((h - 0.0) / 0.12, 0.0, 1.0);
@@ -84,17 +81,6 @@ fn cloud_density(p_km: vec3f, h: f32, cheap: bool) -> f32 {
     return d1;
 }
 
-fn hg_phase(g: f32, c: f32) -> f32 {
-    return (1.0 - g * g) / (4.0 * PI * pow(max(1.0 + g * g - 2.0 * g * c, 1e-4), 1.5));
-}
-fn dual_lobe_phase(c: f32) -> f32 {
-    return mix(hg_phase(0.75, c), hg_phase(-0.25, c), 0.35);
-}
-fn powder(od: f32, view_sun: f32) -> f32 {
-    let p = (1.0 - exp(-2.0 * od)) * exp(-od);
-    return mix(1.0, p, clamp(1.0 - view_sun * 0.5 - 0.5, 0.0, 1.0));
-}
-
 // Light march toward the sun/moon: exponentially-growing steps (2 at Medium, 3 at High), cheap density only
 // (shape, no detail).
 fn light_transmittance(p_km: vec3f, dir: vec3f) -> f32 {
@@ -132,6 +118,34 @@ fn cs_clouds(@builtin(global_invocation_id) gid: vec3u) {
         return;
     }
 
+    // Depth-occluded early-out: map this reduced-res texel to its full-res cloud_depth footprint,
+    // expanded by one full-res pixel on each side so the bilinear upsample in fs_clouds_composite
+    // never reads an uncomputed texel at a mountain/tree/roof silhouette. Reverse-Z: sky == 0.0,
+    // opaque geometry > 0.0, so every tap > 0 means the whole bilinear support is occluded.
+    let depth_dims = vec2i(textureDimensions(cloud_depth));
+    let depth_max = depth_dims - vec2i(1, 1);
+    let render_dims = vec2f(textureDimensions(cloud_depth));
+    let out_dims = cu.params.zw;
+    let scale = render_dims / max(out_dims, vec2f(1.0));
+    let base = vec2f(gid.xy) * scale;
+    let lo = vec2i(floor(base)) - vec2i(1, 1);
+    let hi = vec2i(ceil(base + scale)) + vec2i(1, 1);
+    let mid = vec2i((lo.x + hi.x) / 2, (lo.y + hi.y) / 2);
+    var min_depth = 1.0;
+    min_depth = min(min_depth, textureLoad(cloud_depth, clamp(lo, vec2i(0, 0), depth_max), 0));
+    min_depth = min(min_depth, textureLoad(cloud_depth, clamp(hi, vec2i(0, 0), depth_max), 0));
+    min_depth = min(min_depth, textureLoad(cloud_depth, clamp(vec2i(lo.x, hi.y), vec2i(0, 0), depth_max), 0));
+    min_depth = min(min_depth, textureLoad(cloud_depth, clamp(vec2i(hi.x, lo.y), vec2i(0, 0), depth_max), 0));
+    min_depth = min(min_depth, textureLoad(cloud_depth, clamp(mid, vec2i(0, 0), depth_max), 0));
+    min_depth = min(min_depth, textureLoad(cloud_depth, clamp(vec2i(lo.x, mid.y), vec2i(0, 0), depth_max), 0));
+    min_depth = min(min_depth, textureLoad(cloud_depth, clamp(vec2i(hi.x, mid.y), vec2i(0, 0), depth_max), 0));
+    min_depth = min(min_depth, textureLoad(cloud_depth, clamp(vec2i(mid.x, lo.y), vec2i(0, 0), depth_max), 0));
+    min_depth = min(min_depth, textureLoad(cloud_depth, clamp(vec2i(mid.x, hi.y), vec2i(0, 0), depth_max), 0));
+    if (min_depth > 0.0) {
+        textureStore(cloud_out, vec2i(gid.xy), vec4f(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
     let r_planet = cu.camera_pos_r.w;
     let center = vec3f(0.0, -R_GROUND_KM, 0.0);
     let p_rel = cam * 0.001 - center; // km, planet-local
@@ -147,13 +161,13 @@ fn cs_clouds(@builtin(global_invocation_id) gid: vec3u) {
 
     let steps = u32(cu.params.x);
     let seg_km = (far_km - near_km) / f32(steps);
-    let jitter = ign(gid.xy, cu.wind_time.z * 7.0);
+    let jitter = std_ign(vec2f(gid.xy), cu.wind_time.z * 7.0);
     var t_km = near_km + jitter * seg_km;
 
     var throughput = 1.0;
     var l = vec3f(0.0);
     let cos_vs = dot(dir, cu.sun_dir.xyz);
-    let phase = dual_lobe_phase(cos_vs);
+    let phase = std_dual_lobe_phase(cos_vs, 0.75, -0.25, 0.35);
 
     for (var i = 0u; i < steps; i = i + 1u) {
         if (throughput < 0.01) { break; }
@@ -168,9 +182,9 @@ fn cs_clouds(@builtin(global_invocation_id) gid: vec3u) {
         let ext = exp(-od);
         let t_sun = light_transmittance(p_km, cu.sun_dir.xyz);
         let t_moon = light_transmittance(p_km, cu.moon_dir.xyz);
-        let pow_d = powder(sigma_t * 0.3, cos_vs);
+        let pow_d = std_powder(sigma_t * 0.3, cos_vs);
         let sun_term = cu.sun_cloud_color.xyz * t_sun * phase * pow_d;
-        let moon_term = cu.moon_cloud_color.xyz * t_moon * hg_phase(0.6, dot(dir, cu.moon_dir.xyz)) * 0.5;
+        let moon_term = cu.moon_cloud_color.xyz * t_moon * std_hg_phase(0.6, dot(dir, cu.moon_dir.xyz)) * 0.5;
         let ambient = mix(cu.ambient_bottom.xyz, cu.ambient_top.xyz, h) * 0.6;
         // Source term S must carry a sigma_s (~= sigma_t, cloud albedo ~= 1) factor, same as the atmosphere
         // LUT's `phase` variable does (sky_luts.wgsl folds ray_s/mie_s into it) -- `sun_term`/`moon_term`/

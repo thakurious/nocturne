@@ -12,7 +12,7 @@ use crate::culling::{CullContext, CullView, DrawBatch};
 use crate::globals::{GlobalsGpu, GlobalsInput, HistoryMatrices};
 use crate::gpu::Gpu;
 use crate::layouts::BindLayouts;
-use crate::passes::{self, clouds::CloudsPass, clusters::ClusterPass, decals::DecalsPass, forward::ForwardPass, grass::GrassPass, gtao::GtaoPass, impostor::ImpostorPass, particles::ParticlesPass, post::PostPass, prepass::PrepassPass, shadows::ShadowPass, sky::SkyPass, taa::TaaPass, ui::UiPass, water::WaterPass, Counters, PassCtx, PrepareCtx};
+use crate::passes::{self, clouds::CloudsPass, clusters::ClusterPass, decals::DecalsPass, forward::ForwardPass, grass::GrassPass, gtao::GtaoPass, impostor::ImpostorPass, particles::ParticlesPass, post::PostPass, prepass::PrepassPass, shafts::ShaftsPass, shadows::ShadowPass, sky::SkyPass, taa::TaaPass, ui::UiPass, water::WaterPass, Counters, PassCtx, PrepareCtx};
 use crate::resources::{MaterialTable, MeshPool};
 use crate::settings::{DebugView, RenderSettings};
 use crate::targets::{render_size_for, Targets};
@@ -85,6 +85,7 @@ pub struct Renderer {
     /// games centre them on their ground play focus while the camera eye sits far above the ground).
     lighting_focus: Option<glam::Vec3>,
     clouds: CloudsPass,    // [8]
+    shafts: ShaftsPass,    // [8b] wave 6: half-res volumetric sun light shafts after clouds, before TAA
     taa: TaaPass,          // [9] moved up: resolve now runs BEFORE transparents (docs/WAVE3.md section 7)
     decals: DecalsPass,    // [10a]
     particles: ParticlesPass, // [10b]
@@ -141,6 +142,8 @@ impl Renderer {
         let gi = crate::gi::GiVolume::new(&device);
         let mut clouds = CloudsPass::new(&device, &queue, &layouts);
         clouds.resize(&device, targets.render_size); // match the real initial size (not just a later rescale)
+        let mut shafts = ShaftsPass::new(&device, &layouts);
+        shafts.resize(&device, targets.render_size);
         let decals = DecalsPass::new(&device, &layouts);
         let particles = ParticlesPass::new(&device, &layouts);
         let taa = TaaPass::new(&device);
@@ -179,6 +182,7 @@ impl Renderer {
             gi,
             lighting_focus: None,
             clouds,
+            shafts,
             decals,
             particles,
             taa,
@@ -459,6 +463,7 @@ impl Renderer {
         self.targets = Targets::new(&self.device, self.output_size, self.scale_for(&self.settings));
         self.gtao.resize(&self.device, self.targets.render_size);
         self.clouds.resize(&self.device, self.targets.render_size);
+        self.shafts.resize(&self.device, self.targets.render_size);
         self.history = None;
     }
 
@@ -653,6 +658,11 @@ impl Renderer {
                 let s = self.timer.begin(&mut enc, pass_names::CLOUDS);
                 self.clouds.record(&mut ctx, &mut enc);
                 self.timer.end(&mut enc, s);
+                if settings.volumetric_fog_quality != crate::settings::Level::Off {
+                    let s = self.timer.begin(&mut enc, pass_names::SHAFTS);
+                    self.shafts.record(&mut ctx, &mut enc, &self.shadows.map_view, &self.shadows.uniform);
+                    self.timer.end(&mut enc, s);
+                }
             }
             // [9] TAA resolve
             let s = self.timer.begin(&mut enc, pass_names::TAA);

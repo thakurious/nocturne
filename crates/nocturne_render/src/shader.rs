@@ -15,6 +15,10 @@ use std::collections::{HashMap, HashSet};
 /// Every shader file, embedded. Add new files here (the unit test validates all entry variants).
 pub const FILES: &[(&str, &str)] = &[
     ("common.wgsl", include_str!("shaders/common.wgsl")),
+    ("lib/hash_noise.wgsl", include_str!("shaders/lib/hash_noise.wgsl")),
+    ("lib/sdf.wgsl", include_str!("shaders/lib/sdf.wgsl")),
+    ("lib/color_fog.wgsl", include_str!("shaders/lib/color_fog.wgsl")),
+    ("shafts.wgsl", include_str!("shaders/shafts.wgsl")),
     ("lighting_bindings.wgsl", include_str!("shaders/lighting_bindings.wgsl")),
     ("surface.wgsl", include_str!("shaders/surface.wgsl")),
     ("pbr.wgsl", include_str!("shaders/pbr.wgsl")),
@@ -67,9 +71,16 @@ pub const KERNEL_SKYVIEW: &[(&str, &str)] = &[("KERNEL_SKYVIEW", "")];
 pub const KERNEL_AERIAL: &[(&str, &str)] = &[("KERNEL_AERIAL", "")];
 pub const KERNEL_CLOUDS_COMPUTE: &[(&str, &str)] = &[("KERNEL_CLOUDS_COMPUTE", "")];
 pub const KERNEL_CLOUDS_COMPOSITE: &[(&str, &str)] = &[("KERNEL_CLOUDS_COMPOSITE", "")];
+pub const KERNEL_SHAFTS_RAYS: &[(&str, &str)] = &[("KERNEL_SHAFTS_RAYS", "")];
+pub const KERNEL_SHAFTS_BLUR: &[(&str, &str)] = &[("KERNEL_SHAFTS_BLUR", "")];
+pub const KERNEL_SHAFTS_COMPOSITE: &[(&str, &str)] = &[("KERNEL_SHAFTS_COMPOSITE", "")];
 
 /// Registry of every shader variant the renderer builds. Passes reference these entries; new passes add theirs.
 pub const VARIANTS: &[Variant] = &[
+    // Standalone validation of the verified WGSL stdlib modules (no GPU required).
+    Variant { entry: "lib/hash_noise.wgsl", defines: NO_DEFINES },
+    Variant { entry: "lib/sdf.wgsl", defines: NO_DEFINES },
+    Variant { entry: "lib/color_fog.wgsl", defines: NO_DEFINES },
     Variant { entry: "prepass.wgsl", defines: NO_DEFINES },
     Variant { entry: "prepass.wgsl", defines: &[("CUTOUT", "1")] }, // W4-W8
     Variant { entry: "shadow_depth.wgsl", defines: NO_DEFINES },
@@ -99,6 +110,9 @@ pub const VARIANTS: &[Variant] = &[
     Variant { entry: "sky_luts.wgsl", defines: KERNEL_AERIAL },
     Variant { entry: "clouds.wgsl", defines: KERNEL_CLOUDS_COMPUTE },
     Variant { entry: "clouds.wgsl", defines: KERNEL_CLOUDS_COMPOSITE },
+    Variant { entry: "shafts.wgsl", defines: KERNEL_SHAFTS_RAYS },
+    Variant { entry: "shafts.wgsl", defines: KERNEL_SHAFTS_BLUR },
+    Variant { entry: "shafts.wgsl", defines: KERNEL_SHAFTS_COMPOSITE },
     Variant { entry: "grass.wgsl", defines: NO_DEFINES },
     Variant { entry: "impostor_bake.wgsl", defines: NO_DEFINES },
     Variant { entry: "impostor.wgsl", defines: NO_DEFINES },

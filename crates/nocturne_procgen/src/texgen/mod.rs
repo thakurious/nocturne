@@ -12,6 +12,7 @@
 //! The toolkit is generic: games define their own material look-up and recipes on top of `kit`.
 
 pub mod kit;
+pub mod materials;
 
 use nocturne_core::TextureData;
 

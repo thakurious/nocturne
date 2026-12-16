@@ -33,6 +33,9 @@ fn compute_samp(binding: u32) -> wgpu::BindGroupLayoutEntry {
 fn compute_uniform(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None }
 }
+fn compute_depth_tex(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -57,6 +60,14 @@ struct CompositeCache {
     bg: wgpu::BindGroup,
 }
 
+/// Cache entry for the raymarch compute bind group (group 0). Rebuilt only when the scene depth
+/// target changes or the cloud buffer is reallocated (never per frame).
+struct ComputeCache {
+    depth_key: usize,
+    cloud_gen: u64,
+    bg: wgpu::BindGroup,
+}
+
 pub struct CloudsPass {
     render_size: (u32, u32),
     quality: crate::settings::Level,
@@ -73,7 +84,7 @@ pub struct CloudsPass {
     detail_view: wgpu::TextureView,
     weather_view: wgpu::TextureView,
     compute_layout: wgpu::BindGroupLayout,
-    compute_bg: wgpu::BindGroup,
+    compute_bg: Option<ComputeCache>,
     compute_pipeline: wgpu::ComputePipeline,
     uniform_buf: wgpu::Buffer,
 
@@ -171,9 +182,8 @@ impl CloudsPass {
 
         let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("clouds cs bgl"),
-            entries: &[storage_tex_write(0, wgpu::TextureViewDimension::D2), compute_tex3d(1), compute_tex3d(2), compute_tex2d(3), compute_samp(4), compute_uniform(5)],
+            entries: &[storage_tex_write(0, wgpu::TextureViewDimension::D2), compute_tex3d(1), compute_tex3d(2), compute_tex2d(3), compute_samp(4), compute_uniform(5), compute_depth_tex(6)],
         });
-        let compute_bg = Self::make_compute_bg(device, &compute_layout, &cloud_view, &shape_view, &detail_view, &weather_view, &repeat_samp, &uniform_buf);
         let compute_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("clouds cs layout"), bind_group_layouts: &[Some(&compute_layout)], immediate_size: 0 });
         let compute_module = shader::module(device, "clouds.wgsl", shader::KERNEL_CLOUDS_COMPUTE);
         let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -224,7 +234,7 @@ impl CloudsPass {
             detail_view,
             weather_view,
             compute_layout,
-            compute_bg,
+            compute_bg: None,
             compute_pipeline,
             uniform_buf,
             composite_private_layout,
@@ -240,7 +250,7 @@ impl CloudsPass {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn make_compute_bg(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, out: &wgpu::TextureView, shape: &wgpu::TextureView, detail: &wgpu::TextureView, weather: &wgpu::TextureView, samp: &wgpu::Sampler, uniform: &wgpu::Buffer) -> wgpu::BindGroup {
+    fn make_compute_bg(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, out: &wgpu::TextureView, shape: &wgpu::TextureView, detail: &wgpu::TextureView, weather: &wgpu::TextureView, samp: &wgpu::Sampler, uniform: &wgpu::Buffer, depth: &wgpu::TextureView) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("clouds cs bg"),
             layout,
@@ -251,6 +261,7 @@ impl CloudsPass {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(weather) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(samp) },
                 wgpu::BindGroupEntry { binding: 5, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(depth) },
             ],
         })
     }
@@ -277,7 +288,7 @@ impl CloudsPass {
             self.cloud_tex = tex;
             self.cloud_view = view;
             self.cloud_gen = self.cloud_gen.wrapping_add(1);
-            self.compute_bg = Self::make_compute_bg(device, &self.compute_layout, &self.cloud_view, &self.shape_view, &self.detail_view, &self.weather_view, &self.repeat_samp, &self.uniform_buf);
+            self.compute_bg = None;
             self.composite_bg = None;
         }
     }
@@ -327,15 +338,21 @@ impl CloudsPass {
         };
         ctx.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
 
+        let t = ctx.targets;
+        let depth_key = &t.depth.view as *const wgpu::TextureView as usize;
+        let compute_stale = self.compute_bg.as_ref().map_or(true, |c| c.depth_key != depth_key || c.cloud_gen != self.cloud_gen);
+        if compute_stale {
+            let bg = Self::make_compute_bg(ctx.device, &self.compute_layout, &self.cloud_view, &self.shape_view, &self.detail_view, &self.weather_view, &self.repeat_samp, &self.uniform_buf, &t.depth.view);
+            self.compute_bg = Some(ComputeCache { depth_key, cloud_gen: self.cloud_gen, bg });
+        }
         {
+            let bg = &self.compute_bg.as_ref().unwrap().bg;
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("clouds raymarch"), timestamp_writes: None });
             pass.set_pipeline(&self.compute_pipeline);
-            pass.set_bind_group(0, &self.compute_bg, &[]);
+            pass.set_bind_group(0, bg, &[]);
             pass.dispatch_workgroups(self.out_size.0.div_ceil(8), self.out_size.1.div_ceil(8), 1);
         }
 
-        let t = ctx.targets;
-        let depth_key = &t.depth.view as *const wgpu::TextureView as usize;
         let stale = self.composite_bg.as_ref().map_or(true, |c| c.depth_key != depth_key || c.cloud_gen != self.cloud_gen);
         if stale {
             let bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
