@@ -75,6 +75,70 @@ fn add_box(mesh: &mut MeshData, min: Vec3, max: Vec3) {
     mesh.merge_xf(&prims::box_(half), &Mat4::from_translation(center));
 }
 
+/// Append one flat planar quad with its own four vertices and explicit face normal so normals are never
+/// averaged across 90-degree corners, window/door cut-outs or abutting wall panels. Corners are ordered CCW
+/// seen from `normal`, and UVs are planar in metres (one UV unit = one metre) so normal maps never crease.
+fn add_flat_quad(mesh: &mut MeshData, p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3, normal: Vec3) {
+    let n = normal.normalize_or_zero();
+    let a = n.abs();
+    let uv = |p: Vec3| -> [f32; 2] {
+        if a.x >= a.y && a.x >= a.z {
+            [p.z, p.y]
+        } else if a.y >= a.z {
+            [p.x, p.z]
+        } else {
+            [p.x, p.y]
+        }
+    };
+    let base = mesh.positions.len() as u32;
+    for p in [p0, p1, p2, p3] {
+        mesh.positions.push(p.to_array());
+        mesh.normals.push(n.to_array());
+        mesh.tangents.push([1.0, 0.0, 0.0, 1.0]);
+        mesh.uvs.push(uv(p));
+        mesh.colors.push([1.0, 1.0, 1.0, 1.0]);
+    }
+    mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+fn add_flat_tri(mesh: &mut MeshData, p0: Vec3, p1: Vec3, p2: Vec3, normal: Vec3) {
+    let n = normal.normalize_or_zero();
+    let a = n.abs();
+    let uv = |p: Vec3| -> [f32; 2] {
+        if a.x >= a.y && a.x >= a.z {
+            [p.z, p.y]
+        } else if a.y >= a.z {
+            [p.x, p.z]
+        } else {
+            [p.x, p.y]
+        }
+    };
+    let base = mesh.positions.len() as u32;
+    for p in [p0, p1, p2] {
+        mesh.positions.push(p.to_array());
+        mesh.normals.push(n.to_array());
+        mesh.tangents.push([1.0, 0.0, 0.0, 1.0]);
+        mesh.uvs.push(uv(p));
+        mesh.colors.push([1.0, 1.0, 1.0, 1.0]);
+    }
+    mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+}
+
+/// Axis-aligned box made only of hard-edged planar faces with exact axis-aligned normals and metre UVs.
+fn add_flat_box(mesh: &mut MeshData, min: Vec3, max: Vec3) {
+    if max.x - min.x <= 1e-5 || max.y - min.y <= 1e-5 || max.z - min.z <= 1e-5 {
+        return;
+    }
+    let (x0, y0, z0) = (min.x, min.y, min.z);
+    let (x1, y1, z1) = (max.x, max.y, max.z);
+    add_flat_quad(mesh, Vec3::new(x1, y0, z0), Vec3::new(x1, y1, z0), Vec3::new(x1, y1, z1), Vec3::new(x1, y0, z1), Vec3::X);
+    add_flat_quad(mesh, Vec3::new(x0, y0, z0), Vec3::new(x0, y0, z1), Vec3::new(x0, y1, z1), Vec3::new(x0, y1, z0), Vec3::NEG_X);
+    add_flat_quad(mesh, Vec3::new(x0, y1, z0), Vec3::new(x0, y1, z1), Vec3::new(x1, y1, z1), Vec3::new(x1, y1, z0), Vec3::Y);
+    add_flat_quad(mesh, Vec3::new(x0, y0, z0), Vec3::new(x1, y0, z0), Vec3::new(x1, y0, z1), Vec3::new(x0, y0, z1), Vec3::NEG_Y);
+    add_flat_quad(mesh, Vec3::new(x0, y0, z1), Vec3::new(x1, y0, z1), Vec3::new(x1, y1, z1), Vec3::new(x0, y1, z1), Vec3::Z);
+    add_flat_quad(mesh, Vec3::new(x0, y0, z0), Vec3::new(x0, y1, z0), Vec3::new(x1, y1, z0), Vec3::new(x1, y0, z0), Vec3::NEG_Z);
+}
+
 fn add_box_rot(mesh: &mut MeshData, center: Vec3, half: Vec3, rot: Mat4) {
     mesh.merge_xf(&prims::box_(half), &(Mat4::from_translation(center) * rot));
 }
@@ -115,7 +179,7 @@ fn add_wall_x(
             continue;
         }
         if u0 > cursor + 1e-4 {
-            add_box(
+            add_flat_box(
                 mesh,
                 Vec3::new(cursor, y0, z0.min(z1)),
                 Vec3::new(u0, y1, z0.max(z1)),
@@ -124,14 +188,14 @@ fn add_wall_x(
         let v0 = o.v0.clamp(y0, y1);
         let v1 = o.v1.clamp(y0, y1);
         if v0 > y0 + 1e-4 {
-            add_box(
+            add_flat_box(
                 mesh,
                 Vec3::new(u0.max(cursor), y0, z0.min(z1)),
                 Vec3::new(u1, v0, z0.max(z1)),
             );
         }
         if v1 < y1 - 1e-4 {
-            add_box(
+            add_flat_box(
                 mesh,
                 Vec3::new(u0.max(cursor), v1, z0.min(z1)),
                 Vec3::new(u1, y1, z0.max(z1)),
@@ -140,7 +204,7 @@ fn add_wall_x(
         cursor = cursor.max(u1);
     }
     if cursor < x1 - 1e-4 {
-        add_box(
+        add_flat_box(
             mesh,
             Vec3::new(cursor, y0, z0.min(z1)),
             Vec3::new(x1, y1, z0.max(z1)),
@@ -169,7 +233,7 @@ fn add_wall_z(
             continue;
         }
         if u0 > cursor + 1e-4 {
-            add_box(
+            add_flat_box(
                 mesh,
                 Vec3::new(x0.min(x1), y0, cursor),
                 Vec3::new(x0.max(x1), y1, u0),
@@ -178,14 +242,14 @@ fn add_wall_z(
         let v0 = o.v0.clamp(y0, y1);
         let v1 = o.v1.clamp(y0, y1);
         if v0 > y0 + 1e-4 {
-            add_box(
+            add_flat_box(
                 mesh,
                 Vec3::new(x0.min(x1), y0, u0.max(cursor)),
                 Vec3::new(x0.max(x1), v0, u1),
             );
         }
         if v1 < y1 - 1e-4 {
-            add_box(
+            add_flat_box(
                 mesh,
                 Vec3::new(x0.min(x1), v1, u0.max(cursor)),
                 Vec3::new(x0.max(x1), y1, u1),
@@ -194,7 +258,7 @@ fn add_wall_z(
         cursor = cursor.max(u1);
     }
     if cursor < z1 - 1e-4 {
-        add_box(
+        add_flat_box(
             mesh,
             Vec3::new(x0.min(x1), y0, cursor),
             Vec3::new(x0.max(x1), y1, z1),
@@ -428,15 +492,56 @@ pub fn build_cottage(spec: &CottageSpec) -> CottageMeshes {
         wall_top,
         &right_ops,
     );
-    // Gable end triangles above the wall top, matching wall thickness.
-    let gable_poly = [
-        glam::Vec2::new(-hz, wall_top),
-        glam::Vec2::new(hz, wall_top),
-        glam::Vec2::new(0.0, ridge_y),
-    ];
-    for gx in [-hx + wt * 0.5, hx - wt * 0.5] {
-        let prism = prims::extrude_axes(&gable_poly, Vec3::Z, Vec3::Y, wt);
-        plaster.merge_xf(&prism, &Mat4::from_translation(Vec3::new(gx, 0.0, 0.0)));
+    // Gable end triangles above the wall top, matching wall thickness, built flat-faced so normals are never
+    // averaged between the gable caps and the sloped side faces.
+    let gx0 = -hx;
+    let gx1 = -hx + wt;
+    let gx2 = hx - wt;
+    let gx3 = hx;
+    for (x0, x1) in [(gx0, gx1), (gx2, gx3)] {
+        // Caps: triangle (z, y) = (-hz, wall_top), (0, ridge_y), (hz, wall_top).
+        add_flat_tri(
+            &mut plaster,
+            Vec3::new(x1, wall_top, -hz),
+            Vec3::new(x1, ridge_y, 0.0),
+            Vec3::new(x1, wall_top, hz),
+            Vec3::X,
+        );
+        add_flat_tri(
+            &mut plaster,
+            Vec3::new(x0, wall_top, -hz),
+            Vec3::new(x0, wall_top, hz),
+            Vec3::new(x0, ridge_y, 0.0),
+            Vec3::NEG_X,
+        );
+        // Underside and the two sloped roof-bearing faces.
+        add_flat_quad(
+            &mut plaster,
+            Vec3::new(x0, wall_top, -hz),
+            Vec3::new(x1, wall_top, -hz),
+            Vec3::new(x1, wall_top, hz),
+            Vec3::new(x0, wall_top, hz),
+            Vec3::NEG_Y,
+        );
+        let rise = ridge_y - wall_top;
+        let n_left = Vec3::new(0.0, hz, -rise).normalize();
+        add_flat_quad(
+            &mut plaster,
+            Vec3::new(x0, wall_top, -hz),
+            Vec3::new(x0, ridge_y, 0.0),
+            Vec3::new(x1, ridge_y, 0.0),
+            Vec3::new(x1, wall_top, -hz),
+            n_left,
+        );
+        let n_right = Vec3::new(0.0, hz, rise).normalize();
+        add_flat_quad(
+            &mut plaster,
+            Vec3::new(x0, ridge_y, 0.0),
+            Vec3::new(x0, wall_top, hz),
+            Vec3::new(x1, wall_top, hz),
+            Vec3::new(x1, ridge_y, 0.0),
+            n_right,
+        );
     }
 
     // ---- timber: corner posts, tie beams, frames/mullions, plank floor, ceiling beams, porch lantern + rafters.
@@ -1055,6 +1160,52 @@ mod tests {
                 && (p.z - hz).abs() < wt + 0.05;
             assert!(!inside_door, "plaster blocks doorway at {p:?}");
         }
+    }
+
+    #[test]
+    fn plaster_wall_normals_are_flat_and_axis_aligned() {
+        let spec = CottageSpec::default();
+        let c = build_cottage(&spec);
+        let wall_top = 0.30 + spec.wall_height_m.max(2.5);
+        let mut wall_tris = 0usize;
+        for tri in c.plaster.indices.chunks_exact(3) {
+            let p = tri
+                .iter()
+                .map(|&i| Vec3::from_array(c.plaster.positions[i as usize]))
+                .collect::<Vec<_>>();
+            let max_y = p[0].y.max(p[1].y).max(p[2].y);
+            // Wall panels and horizontal cut-out faces stay at or below wall_top; gable slopes rise above.
+            if max_y > wall_top + 1e-3 {
+                continue;
+            }
+            let geo = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+            if geo == Vec3::ZERO {
+                continue;
+            }
+            let axis = |n: Vec3| {
+                let a = n.abs();
+                (a.x > 1.0 - 1e-3 && a.y < 1e-3 && a.z < 1e-3)
+                    || (a.y > 1.0 - 1e-3 && a.x < 1e-3 && a.z < 1e-3)
+                    || (a.z > 1.0 - 1e-3 && a.x < 1e-3 && a.y < 1e-3)
+            };
+            assert!(axis(geo), "plaster wall triangle has non-axis-aligned normal {geo:?}");
+            let mut first = None;
+            for &i in tri {
+                let n = Vec3::from_array(c.plaster.normals[i as usize]);
+                assert!(axis(n), "plaster wall vertex normal {n:?} is not axis-aligned unit");
+                assert!(
+                    n.dot(geo) > 1.0 - 1e-3,
+                    "plaster wall vertex normal {n:?} disagrees with face {geo:?}"
+                );
+                if let Some(f) = first {
+                    assert!(n.distance(f) < 1e-3, "plaster face normal averaging detected: {n:?} vs {f:?}");
+                } else {
+                    first = Some(n);
+                }
+            }
+            wall_tris += 1;
+        }
+        assert!(wall_tris > 100, "expected a full set of plaster wall faces, got {wall_tris}");
     }
 
     #[test]

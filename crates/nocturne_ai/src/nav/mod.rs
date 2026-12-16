@@ -16,12 +16,16 @@ mod search;
 mod flight;
 mod queue;
 mod tactics;
+pub mod tiled;
 
 pub use flight::FlightField;
 pub use follow::{FollowOutput, FollowParams, FollowStatus, PathFollower};
 pub use queue::{PathQueue, PathRequest, PathResult, Ticket};
 pub use search::{path_length_xz, PathSearch, SearchStatus};
 pub use tactics::{CoverParams, CoverResult};
+pub use tiled::{
+    NavPortal, NavSample, NavSide, NavTile, NavTileCoord, TiledNavConfig, TiledNavMesh,
+};
 
 use glam::{Vec2, Vec3};
 use nocturne_core::{Heightfield, Obb};

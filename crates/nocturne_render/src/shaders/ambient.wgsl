@@ -53,43 +53,54 @@ fn gi_grid(p: vec3f, n: vec3f, c: u32) -> vec4f {
         let to_probe = probe_world - p;
         let dist = length(to_probe);
         let dnorm = to_probe / max(dist, 1e-4);
-        let back_w = pow(clamp((dot(dnorm, n) + 1.0) * 0.5, 0.0, 1.0), 1.6) + 0.05;
+        let back_w = pow(clamp((dot(dnorm, n) + 1.0) * 0.5, 0.0, 1.0), 1.35) + 0.05;
 
         let t0 = textureLoad(gi_probes, vec3i(fx * 64 + ix, ybase + iy, iz), 0);
         let t1 = textureLoad(gi_probes, vec3i(fy * 64 + ix, ybase + iy, iz), 0);
         let t2 = textureLoad(gi_probes, vec3i(fz * 64 + ix, ybase + iy, iz), 0);
         let e = n2.x * t0.rgb + n2.y * t1.rgb + n2.z * t2.rgb;
 
-        // Clearance along the probe's face that points toward p (probe -> p = -dnorm).
+        // Clearance along the probe's faces pointing toward p (probe -> p = -dnorm), blended smoothly over
+        // the three axes so dominant-axis switches never crease flat walls diagonally.
         let toward = -dnorm;
+        let fx_t = select(0, 1, toward.x < 0.0);
+        let fy_t = select(2, 3, toward.y < 0.0);
+        let fz_t = select(4, 5, toward.z < 0.0);
+        var cl_x: f32;
+        if (fx_t == fx) {
+            cl_x = t0.a;
+        } else {
+            cl_x = textureLoad(gi_probes, vec3i(fx_t * 64 + ix, ybase + iy, iz), 0).a;
+        }
+        var cl_y: f32;
+        if (fy_t == fy) {
+            cl_y = t1.a;
+        } else {
+            cl_y = textureLoad(gi_probes, vec3i(fy_t * 64 + ix, ybase + iy, iz), 0).a;
+        }
+        var cl_z: f32;
+        if (fz_t == fz) {
+            cl_z = t2.a;
+        } else {
+            cl_z = textureLoad(gi_probes, vec3i(fz_t * 64 + ix, ybase + iy, iz), 0).a;
+        }
+        // Convert each axis clearance into the distance along the probe -> p ray (box exit distance) and
+        // take the nearest: continuous across dominant-axis switches, so flat walls never crease diagonally,
+        // while a solid wall in any direction still crushes the probe.
         let ax = abs(toward.x);
         let ay = abs(toward.y);
         let az = abs(toward.z);
-        var fdir: i32;
-        if (ax >= ay && ax >= az) {
-            fdir = select(0, 1, toward.x < 0.0);
-        } else if (ay >= az) {
-            fdir = select(2, 3, toward.y < 0.0);
-        } else {
-            fdir = select(4, 5, toward.z < 0.0);
-        }
-        var probe_clear: f32;
-        if (fdir == fx) {
-            probe_clear = t0.a;
-        } else if (fdir == fy) {
-            probe_clear = t1.a;
-        } else if (fdir == fz) {
-            probe_clear = t2.a;
-        } else {
-            probe_clear = textureLoad(gi_probes, vec3i(fdir * 64 + ix, ybase + iy, iz), 0).a;
-        }
+        let rdx = cl_x / max(ax, 1e-4);
+        let rdy = cl_y / max(ay, 1e-4);
+        let rdz = cl_z / max(az, 1e-4);
+        let probe_clear = min(rdx, min(rdy, rdz));
         let min_clearance = min(t0.a, min(t1.a, t2.a));
         var vis_w: f32;
         if (min_clearance <= 0.001) {
             vis_w = 0.0;
         } else {
             let crush = smoothstep(probe_clear * 0.85, probe_clear * 1.45 + 0.35, dist);
-            vis_w = back_w * (1.0 - 0.92 * crush);
+            vis_w = back_w * (1.0 - 0.86 * crush);
         }
         let corner_w = tri_w * vis_w;
         rgb += e * corner_w;

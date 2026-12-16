@@ -473,6 +473,7 @@ fn fs_main(in: FsIn) -> FsOut {
     let ao = mix(mix(0.50, 1.0, pow(t, 0.66)), 1.0, hf * 0.75);
 
     let sun_l = normalize(G.sun_dir.xyz);
+    let sun_elev_fade = smoothstep(0.06, 0.34, sun_l.y);
     let view_depth = dot(in.world - G.camera_pos.xyz, G.camera_fwd.xyz);
     let sun_vis = grass_sun_shadow(in.world, n, view_depth, in.cloud_vis);
     // Soft wrap diffuse (lift damped toward plain Lambert at the horizon) + rolling wind-wave crest sheen.
@@ -481,14 +482,17 @@ fn fs_main(in: FsIn) -> FsOut {
     let wrap_ndl = mix(ndl_plain, wrap_ndl_full, far_damp);
     let crest = 0.22 * gust * t * far_damp;
     let direct = albedo * (G.sun_illum.xyz / PI) * ((wrap_ndl * sun_vis + crest * (0.35 + 0.65 * sun_vis)) * ao);
-    // Warm golden-green sunlit specular sheen on upper arching blades.
+    // Warm golden-green sunlit specular sheen on upper arching blades, attenuated and warmed at grazing sunrise
+    // so low-sun grass glows golden-amber instead of bleaching silver-white.
     let h_vec = normalize(sun_l + v);
-    let spec = pow(max(dot(n, h_vec), 0.0), 18.0) * 0.20 * t * sun_vis * (0.55 + 0.45 * gust) * far_damp;
-    let sheen = G.sun_illum.xyz * spec * vec3f(1.0, 0.98, 0.84);
+    let spec = pow(max(dot(n, h_vec), 0.0), 18.0) * 0.20 * t * sun_vis * (0.55 + 0.45 * gust) * far_damp
+        * (0.22 + 0.78 * sun_elev_fade);
+    let sheen = G.sun_illum.xyz * spec * mix(vec3f(1.0, 0.76, 0.42), vec3f(1.0, 0.98, 0.86), sun_elev_fade);
 
     // Warm golden-green backlit subsurface translucency along the rolling wave crests.
-    let backlight = pow(clamp(dot(v, -sun_l), 0.0, 1.0), 2.2) * 0.65 * t * max(sun_vis, 0.22) * far_damp;
-    let back = albedo * G.sun_illum.xyz * backlight * mix(vec3f(1.0), vec3f(1.0, 0.88, 0.62), 0.5);
+    let backlight = pow(clamp(dot(v, -sun_l), 0.0, 1.0), 2.8) * 0.38 * t * max(sun_vis, 0.22) * far_damp;
+    let back = albedo * G.sun_illum.xyz * backlight
+        * mix(vec3f(1.0, 0.72, 0.28), vec3f(1.0, 0.90, 0.60), sun_elev_fade);
 
     let n_amb = normalize(mix(n, vec3f(0.0, 1.0, 0.0), 0.35));
     let irradiance = ambient_irradiance(n_amb);

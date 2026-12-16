@@ -1,0 +1,95 @@
+# nocturne_world
+
+Lightweight deterministic game world storage, scene description and validated JSON command/event bus for
+Nocturne. Pure Rust with only `nocturne_core` and `glam`; no ECS or serialization crates.
+
+## Entity storage decision
+
+`World` is a generational slot map (`EntityId { index, generation }`) with one dense typed `SparseSet<T>`
+column per built-in component. No external ECS crate (`hecs`, `bevy_ecs`) is used: the slot map is small,
+deterministic, easy to snapshot and keeps command validation explicit. Archetype ECS crates can be deferred
+until archetype-scale query workloads require them later.
+
+Built-in components: `Name`, `Transform`, `Bounds`, `Tags`, `Kind`, `Velocity`, `LightNode` (aliases
+`LightComponent`, `TagSet`), plus `MeshRef` and `ColliderRef` for scene references.
+
+## Modules
+
+- `src/entity.rs`: `EntityId`, `SparseSet`, `Component`, all built-in components, `World` and `WorldStats`.
+- `src/scene.rs`: `SceneDesc` and `EntitySpec` with deterministic `apply_to` and `snapshot`.
+- `src/command.rs`: `Command`, `CommandBus`, `CommandResult`, `CommandError`, `WorldEvent`, the
+  zero-dependency `JsonValue` parser/serializer and strict validation/execution helpers.
+- `src/lib.rs`: public re-exports and unit tests.
+
+## Entry points
+
+| Name | Signature | When to use |
+|---|---|---|
+| `EntityId` | `pub struct EntityId { pub index: u32, pub generation: u32 }` | Stable entity handle; stale generations are rejected after slot reuse. |
+| `World` | `pub struct World` | Deterministic entity/component store; `spawn`, `despawn`, `is_alive`, typed `insert`/`get`/`get_mut`/`remove`, sorted `iter`. |
+| `SparseSet` | `pub struct SparseSet<T>` | Dense typed component column with insert/get/get_mut/remove and sorted-slot iteration. |
+| `World::spawn` | `pub fn spawn(&mut self) -> EntityId` | Create an entity, reusing a freed slot with a bumped generation. |
+| `World::despawn` | `pub fn despawn(&mut self, id: EntityId) -> bool` | Remove an entity and all its components; stale ids return false. |
+| `World::iter` | `pub fn iter(&self) -> impl Iterator<Item = EntityId> + '_` | Deterministic ascending-slot iteration over alive entities. |
+| `World::integrate_velocity` | `pub fn integrate_velocity(&mut self, dt: f32) -> usize` | Fixed-step position integration for entities with `Velocity` and `Transform`. |
+| `World::stats` | `pub fn stats(&self) -> WorldStats` | Entity, slot, free-slot and per-component counts. |
+| `Transform` | `pub struct Transform { pub pos: Vec3, pub rot: Quat, pub scale: Vec3 }` | Position/rotation/scale component with `matrix()` and finite validation helper. |
+| `Name` | `pub struct Name(pub String)` | Optional human-readable entity name component. |
+| `Bounds` | `pub struct Bounds { pub half_extents: Vec3 }` | Local AABB half-extents component. |
+| `Tags` | `pub struct Tags(pub Vec<String>)` | Free-form string tags component. |
+| `Kind` | `pub struct Kind(pub String)` | Entity kind/category component. |
+| `Velocity` | `pub struct Velocity(pub Vec3)` | Linear velocity component used by fixed-step integration. |
+| `LightNode` | `pub struct LightNode` | Light component: colour, intensity, radius and shadow flag. |
+| `MeshRef` | `pub struct MeshRef(pub String)` | Mesh asset reference component. |
+| `ColliderRef` | `pub struct ColliderRef(pub String)` | Collider reference component. |
+| `SceneDesc` | `pub struct SceneDesc` | Unified scene description: name, seed, time_of_day and entities. |
+| `EntitySpec` | `pub struct EntitySpec` | Optional component fields for one scene entity; builder helpers `with_name`, `with_kind`, `with_transform`. |
+| `SceneDesc::apply_to` | `pub fn apply_to(&self, world: &mut World) -> Vec<EntityId>` | Spawn all described entities deterministically and return their ids. |
+| `SceneDesc::snapshot` | `pub fn snapshot(world: &World) -> SceneDesc` | Capture the world in deterministic ascending slot order. |
+| `Command` | `pub enum Command` | Typed commands: `Spawn`, `Despawn`, `SetTransform`, `SetVelocity`, `Step`, `QueryEntity`, `ListEntities`, `WorldStats`. |
+| `CommandBus` | `pub struct CommandBus` | Typed JSON command/event bus facade with `handle_command(&mut self, &mut World, &str)`. |
+| `handle_command` | `pub fn handle_command(world: &mut World, command: &Command) -> CommandResult` | Execute a typed command after boundary validation. |
+| `handle_command_json` | `pub fn handle_command_json(world: &mut World, json_str: &str) -> CommandResult` | Parse and execute one JSON command, returning structured ok/error/events. |
+| `parse_command_json` | `pub fn parse_command_json(json_str: &str) -> Result<Command, CommandError>` | Parse a command without mutating a world. |
+| `CommandResult` | `pub struct CommandResult` | Result envelope: `ok`, `value_json`, `events`, optional `error`. |
+| `CommandError` | `pub struct CommandError` | Structured error with `code`, `message`, `expected` and `hint`. |
+| `WorldEvent` | `pub enum WorldEvent` | State-change events (`Spawned`, `Despawned`, `TransformSet`, `VelocitySet`, `Stepped`) with JSON serialiser. |
+| `JsonValue` | `pub enum JsonValue` | Minimal zero-dependency JSON value tree with deterministic compact serialization. |
+| `parse_json` | `pub fn parse_json(input: &str) -> Result<JsonValue, String>` | Strict JSON parser with depth/duplicate-key checks; NaN/Infinity tokens decode for validation errors. |
+| `WorldStats` | `pub struct WorldStats` | Entity/slot/component counters with `to_json`. |
+| `MAX_STEP_TICKS` | `pub const MAX_STEP_TICKS: u32 = 10_000` | Maximum ticks allowed in one `step` command. |
+| `MAX_STEP_DT` | `pub const MAX_STEP_DT: f32 = 1.0` | Maximum `dt` in seconds allowed in one `step` command. |
+
+## JSON command shapes
+
+All commands are objects with `"cmd"` (lowercase snake_case; PascalCase also accepted), optional `"command"` alias:
+
+- `{"cmd":"spawn","name":"crate","kind":"prop","pos":[x,y,z],"rot":[x,y,z,w],"scale":[sx,sy,sz],"velocity":[vx,vy,vz],"bounds":[hx,hy,hz],"tags":["solid"],"mesh":"crate.glb","collider":"box","light":{"color":[r,g,b],"intensity":2,"radius":10,"casts_shadow":false}}`
+- `{"cmd":"despawn","entity":{"index":0,"generation":1}}` (`entity` also accepts `[index,generation]`)
+- `{"cmd":"set_transform","entity":[0,1],"pos":[x,y,z],"rot":[x,y,z,w],"scale":[sx,sy,sz]}` (omitted fields keep current values)
+- `{"cmd":"set_velocity","entity":[0,1],"velocity":[vx,vy,vz]}`
+- `{"cmd":"step","ticks":60,"dt":0.016666668}`
+- `{"cmd":"query_entity","entity":[0,1]}`
+- `{"cmd":"list_entities"}`
+- `{"cmd":"world_stats"}`
+
+Strict validation rejects malformed JSON, missing/unknown command names, unknown/dead/stale entity ids,
+NaN/Infinity in vectors/rotations/dt/light values, zero or negative scales/bounds/radius, zero-norm rotations,
+out-of-range `ticks > 10000`, and `dt` outside `(0, 1]`. Errors never panic and return
+`CommandError { code, message, expected, hint }`; failed commands leave world state unchanged.
+
+## Tests
+
+- `nice -n 10 cargo test --release -p nocturne_world` — 26 unit tests: generational reuse and stale-id
+  rejection, dense component insert/get/remove, deterministic sorted-slot iteration, scene apply/snapshot
+  round-trip, valid and invalid JSON commands (NaN, Inf, out-of-range dt/ticks, dead/stale/unknown entities,
+  malformed JSON, unknown command, invalid scale/rotation/light), JSON parser escapes/duplicate keys/depth,
+  and bit-deterministic fixed-step velocity integration.
+
+## Feature limits
+
+- No archetype/query scheduler, parallel iteration or change detection; single-threaded deterministic storage.
+- Built-in component columns are fixed; adding custom components requires editing the crate.
+- JSON is the only command wire format; there is no binary protocol and no schema code generation.
+- `Step` integrates positions only (`pos += velocity * dt`); no rotation integration or collisions.
+- Limits are same-machine, same-binary determinism with deterministic slot order.

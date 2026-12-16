@@ -40,7 +40,7 @@ specification with numeric acceptance criteria, and visual review stays with the
 | Particle effects | **Decide in wave 4** | Own system vs `Effekseer` (C++ runtime with Vulkan and WebGPU renderers, plus an editor) | MIT | Ours was rebuilt in wave 3 and is acceptable but not finished. A spike compares one explosion in each |
 | Rigid-body physics | **Decide in wave 6** | Own solver vs Rapier | Apache-2.0 | Ours is tested and deterministic. Re-evaluate when joints, vehicles and cloth arrive; a spike compares both on the same scenes |
 | Entity storage | **Decide in wave 5** | Own (library guides) vs `hecs` / `bevy_ecs` | MIT / Apache-2.0 | Shapes the game-facing API, so it is decided with the extraction work |
-| Neural cloth | Experiment only | `zhojyu/nedo` | Apache-2.0 | Python, NVIDIA only: Colab experiment for baked cloth at most; run-time cloth is built from the XPBD guide |
+| Neural cloth | **Spike in wave 6.2** | `zhojyu/nedo` (NVIDIA NeDO — ~113K params / ~225 KB FP16) | Apache-2.0 | Upstream repo uses PyTorch/CUDA, but the network itself is only ~113K params (tiny iterative graph optimizer). Spike exporting pretrained weights to a pure-Rust / WGSL compute pass paired with our XPBD collision safeguards so it runs natively on Arc 140V / all GPUs without Python or CUDA |
 | Water, GI, reflections, terrain LOD, streaming, culling, fracture, cloth and joints, vehicles, weather, skeletal animation, game systems, netcode | Build from the guides | library guides listed per wave | ours | These are where the library is strongest |
 
 ## 3. Tracks that run in every wave
@@ -89,16 +89,17 @@ benchmark still holds 60 FPS.
 Done when: the player can cross a 5 x 5 km map with no visible loading and no precision jitter at the same
 frame rate; machines navigate anywhere on it; the game compiles against the extracted engine API.
 
-## 6. Wave 6: a living world, deeper physics, and the first outside game
+## 6. Wave 6: shader & material craft, a living world, deeper physics, and the first outside game
 
 | # | Work | Approach |
 |---|---|---|
-| 6.1 | Destruction: props, walls and machines that break properly | Build from guide: mesh fracture and destruction |
-| 6.2 | Joints, ropes, cables, cloth, soft bodies | Build from guide: XPBD; physics decision spike (own vs Rapier) first |
-| 6.3 | Vehicles and their cameras | Build from guides: vehicle suspension, third-person camera collision, virtual camera rigs |
-| 6.4 | Vegetation and weather: grass, trees with impostors, tracks in sand, dust storms, rain, wind | Build from guides: grass and foliage, ground deformation, weather effects; trees from ProcThreeTree |
-| 6.5 | Settlements and interiors | Build from guides: building generation, town generation, wave function collapse, rewrite rules, dungeon generation |
-| 6.6 | Sound in space: occlusion and propagation through the level | Build from guide: spatial audio and propagation |
+| 6.0 | **First step — absorb `gokayfem/shader-skills` & `gokayfem/glsl-studies` (both MIT):** build Nocturne's verified WGSL shader standard library (`shaders/lib/` + automated GPU shader math QA + `docs/SHADER_SKILL.md`); port procedural PBR material recipes (masonry, plaster, timber, wear/moss/rust, metals, textiles, snow/ice, gravel/cobbles) into `nocturne_procgen::texgen`; port realistic fire/smoke/rain/puddle VFX & half-res volumetric light shafts; adapt WebGPU terrain-ridge early-out & frame-budget optimizations from `shader-skills/worlds/` | Adopt & port (MIT, attribution in `THIRD_PARTY_NOTICES.md`) |
+| 6.1 | Destruction: props, walls and machines that break properly | Build from guide (`mesh-fracture--dgreenheck-openfracture`); check pure-Rust 3D Voronoi cell clippers (`yuyttenhove/meshless_voro` / `mdt-re/voronoid`) if arbitrary imported GLBs hit geometry edge cases |
+| 6.2 | Joints, ropes, cables, cloth, soft bodies | Build XPBD from guide (`matthias-research-pages`); physics decision spike (own vs Rapier) first; **spike porting NVIDIA NeDO (`zhojyu/nedo`, Apache-2.0, ~113K params) weights to pure-Rust / WGSL compute** for AAA fluid hero capes/cloth on Arc 140V |
+| 6.3 | Vehicles and their cameras | Build from guides (`vehicle-suspension--jrouwe-joltphysics`, `third-person-camera`, `virtual-camera-rigs`); cross-check Pacejka tire math against `antoniooodev/ten-tenths` |
+| 6.4 | Vegetation and weather: grass, trees with impostors, tracks in sand/mud/snow, dust storms, rain, wet puddles, wind | Build from guides (`weather-effects`, `ground-deformation--brunosimon-folio-2025`) + `glsl-studies` (`liquids`, `ice`, `thermal`, `wear`) + `bevy_atmos` wetness/drying ideas |
+| 6.5 | Settlements and interiors | Build from guides (`building-generation`, `town-generation`, `wave-function-collapse`, `dungeon-generation`); use `Henauxg/ghx_proc_gen` (MIT/Apache pure-Rust AC-4 3D WFC) if custom WFC stalls, and offline Blender Geometry Nodes skills for AAA modular architectural `.glb` kits |
+| 6.6 | Sound in space: occlusion and propagation through the level | Study pure-Rust `JustGoscha/omg-audio` (portal propagation, knife-edge diffraction, wall transmission, HRTF) + `zaeem-creator/atrium-acoustics` vs wrapping Valve Steam Audio via `MaxenceMaire/audionimbus` behind a `nocturne_audio` trait |
 | 6.7 | Player and machine physical presence: collisions, per-part damage | Build; guide: armour penetration |
 | 6.8 | **Acceptance test:** a fresh agent, given only the documentation, builds a small driving or exploration game on Kiln | Fix whatever it trips over |
 
@@ -118,12 +119,20 @@ exists that its author built from the docs alone.
 | 7b.3 | Tools: level editor, material graph, input rebinding, accessibility | Build from guides; adopt `egui` for the tool interface |
 | 7b.4 | **Acceptance test:** a fresh agent builds a small role-playing slice from the docs | Fix whatever it trips over |
 
-## 8. Wave 8: multiplayer, and what is left
+## 8. Waves 8–10: studio & universal rigger, shipping scale, and multiplayer
 
-- Multiplayer, built on the wave 5.8 groundwork: transport adopted, netcode from the library's guides (client
-  prediction, rollback or server authority, replication, interest management, lag compensation).
-- Rendering experiments: virtual geometry if wave 5 shows the need (the reference path tracer moved to wave 4.3). Most of the rest (many-light sampling, Gaussian splatting, strand hair) is beyond this GPU.
-- Other world types only on request: voxels (digging and building), planets.
+- **Wave 8 — Creator & AI-Studio Workflow + Universal Any-Shape Rigger/Animator Side-Project:**
+  - **Nocturne Studio** (§13): chat-on-the-left + live game-on-the-right + visual scene/level/material editor (`egui`) wired cleanly over the unified W5-11 JSON command bus, plus zero-restart hot reload, Look Recipes & deterministic GPU cutscene sequencer (`cpp-3d-styles` ideas), and adaptive music / procedural sound revival.
+  - **Clean-room MIT Universal Any-Shape Rigger & Animator (companion Rust project, local on Core Ultra / Arc / NPU):**
+    - *Strictly clean-room from published SIGGRAPH/Eurographics papers (zero AGPL code copied from FormFrame).*
+    - **Skeleton extraction (`~0.1–0.3 s` CPU):** voxel 3D medial-axis thinning + Reeb graph / Laplacian contraction for *any* mesh topology (humanoids, quadrupeds, dragons, spiders, birds, mechs), optionally enhanced by a **tiny local neural joint/part predictor (`~15–25 MB` RigNet-style GNN / PointNet++ via ONNX Runtime `ort` + OpenVINO on Intel Arc 140V / NPU 4)** for ambiguous anatomy (robes, hands, complex creatures).
+    - **Leak-free skinning (`~0.1–0.3 s` CPU):** pure-Rust **Geodesic Voxel Binding (SIGGRAPH 2013)** + heat diffusion + rigid-plate binding option for armor + GPU **Dual-Quaternion Skinning (DQS)** to prevent shoulder/elbow volume collapse.
+    - **Smooth motion synthesis (`< 0.5 ms/frame`):** **PFNN / MANE / DeepPhase tiny MLPs (`~2–10 MB` ONNX)** for smooth biped & quadruped locomotion + **pure-Rust topology-aware FABRIK/IK gait & spring-chain engine** for arbitrary multi-legged/winged creatures + local **RTMPose/ViTPose-Small (`~15–40 MB` ONNX on Arc/NPU)** video-to-3D mocap retargeter, exporting standard glTF 2.0 `.glb` directly into Nocturne.
+- **Wave 9 — GPU-Driven Scale & Multi-Platform Ship Readiness:**
+  - Compute frustum + Hi-Z occlusion culling + `multi_draw_indirect` batching, automatic frame-graph aliasing, `.npak` asset cooking + BC7/ASTC texture compression, and verified Windows DX12 / macOS Metal / Linux Vulkan / handheld export (`nocturne build --bundle`).
+- **Wave 10 — Multiplayer & Netcode (and On-Demand Genre Packs):**
+  - Built on fixed-step determinism: transport (`quinn`/`renet`), authoritative server + client prediction, lag compensation, interest management for 5×5 km worlds, and optional rollback mode.
+  - On-demand expansions only when a game needs them: 2D/2.5D toolkit, destructible voxels (`voxel-world`), flight physics, planet-scale terrain.
 
 ## 9. Open questions for the owner
 

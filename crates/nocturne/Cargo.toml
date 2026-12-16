@@ -1,0 +1,22 @@
+[package]
+name = "nocturne"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nocturne_core = { workspace = true }
+nocturne_world = { workspace = true }
+nocturne_physics = { workspace = true }
+nocturne_audio = { workspace = true }
+nocturne_procgen = { workspace = true }
+nocturne_ai = { workspace = true }
+nocturne_render = { workspace = true }
+nocturne_asset = { workspace = true }
+nocturne_ui = { workspace = true }
+nocturne_gameplay = { workspace = true }
+nocturne_terrain = { workspace = true }
+nocturne_foliage = { workspace = true }
+nocturne_platform = { workspace = true }
+nocturne_app = { workspace = true }
+glam = { workspace = true }

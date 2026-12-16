@@ -729,6 +729,8 @@ struct Village {
     gi_lamps: Vec<VillageGiLamp>,
     gi_albedo: Vec<[f32; 3]>,
     light_defs: Vec<Light>,
+    /// Parallel to `light_defs`: true for dusk-to-dawn exterior street/porch lanterns, false for hearths.
+    light_exterior: Vec<bool>,
     interior_camera: Camera,
 }
 
@@ -780,6 +782,22 @@ fn add_render_part(
     });
 }
 
+/// Exterior lantern factor over a 24-hour clock: full at night (`t < 6.0 || t > 18.5`), smoothly ramped
+/// across dawn (`6.0..8.0`) and dusk (`16.5..18.5`), and fully off at bright midday (`8.0..16.5`).
+fn exterior_lamp_factor(t: f32) -> f32 {
+    let t = t.rem_euclid(24.0);
+    let smooth = |x: f32| x * x * (3.0 - 2.0 * x);
+    if t < 6.0 || t > 18.5 {
+        1.0
+    } else if t < 8.0 {
+        1.0 - smooth((t - 6.0) / 2.0)
+    } else if t > 16.5 {
+        smooth((t - 16.5) / 2.0)
+    } else {
+        0.0
+    }
+}
+
 impl Village {
     fn new(renderer: &mut Renderer, terrain: &WorldTerrain, blueprint: &FoliageBlueprint) -> Self {
         let stdmat = |r: &mut Renderer,
@@ -809,19 +827,19 @@ impl Village {
         );
         let plaster_set = textures::make_set(
             256,
-            textures::Pattern::Noise { scale: 12 },
-            [0.58, 0.50, 0.38],
-            [0.80, 0.73, 0.59],
+            textures::Pattern::Noise { scale: 10 },
+            [0.68, 0.61, 0.49],
+            [0.88, 0.82, 0.69],
             0.90,
             0.0,
-            2.0,
+            0.55,
             302,
         );
         let timber_set = textures::make_set(
             256,
             textures::Pattern::Noise { scale: 22 },
-            [0.11, 0.06, 0.03],
-            [0.26, 0.145, 0.07],
+            [0.30, 0.18, 0.095],
+            [0.56, 0.37, 0.20],
             0.78,
             0.0,
             3.5,
@@ -868,7 +886,7 @@ impl Village {
             307,
         );
         let m_stone = stdmat(renderer, &stone_set, 0.45, 0.35, &|_| {});
-        let m_plaster = stdmat(renderer, &plaster_set, 0.40, 0.25, &|_| {});
+        let m_plaster = stdmat(renderer, &plaster_set, 0.40, 0.10, &|_| {});
         let m_timber = stdmat(renderer, &timber_set, 0.80, 0.30, &|_| {});
         let m_roof = stdmat(renderer, &roof_set, 0.50, 0.30, &|_| {});
         let m_cobble = stdmat(renderer, &cobble_set, 0.70, 0.35, &|_| {});
@@ -879,7 +897,7 @@ impl Village {
             d.base_color = [0.16, 0.06, 0.02, 1.0];
             d.roughness = 0.65;
             d.metallic = 0.0;
-            d.emissive = [3.2, 1.15, 0.28];
+            d.emissive = [2.8, 0.85, 0.16];
         });
         let m_glass = stdmat(renderer, &flat_set, 1.0, 0.0, &|d| {
             d.base_color = [0.30, 0.20, 0.10, 1.0];
@@ -893,13 +911,14 @@ impl Village {
         let mut gi_instances = Vec::new();
         let mut gi_lamps = Vec::new();
         let mut light_defs = Vec::new();
+        let mut light_exterior = Vec::new();
         let mut gi_albedo = vec![[0.10, 0.15, 0.065]; GI_TAG_CANOPY + 1];
         gi_albedo[GI_TAG_TERRAIN] = [0.105, 0.155, 0.065];
-        gi_albedo[GI_TAG_STONE] = [0.34, 0.32, 0.29];
-        gi_albedo[GI_TAG_PLASTER] = [0.64, 0.565, 0.45];
-        gi_albedo[GI_TAG_TIMBER] = [0.17, 0.10, 0.055];
-        gi_albedo[GI_TAG_ROOF] = [0.14, 0.16, 0.20];
-        gi_albedo[GI_TAG_CANOPY] = [0.045, 0.10, 0.035];
+        gi_albedo[GI_TAG_STONE] = [0.55, 0.52, 0.48];
+        gi_albedo[GI_TAG_PLASTER] = [0.90, 0.85, 0.74];
+        gi_albedo[GI_TAG_TIMBER] = [0.52, 0.36, 0.20];
+        gi_albedo[GI_TAG_ROOF] = [0.28, 0.30, 0.36];
+        gi_albedo[GI_TAG_CANOPY] = [0.06, 0.12, 0.05];
 
         // ---- local terrain bounce mesh around the hamlet and forest review area (not rendered).
         let base_y_center = terrain.sample_height(HAMLET_CENTER.0, HAMLET_CENTER.1);
@@ -1020,39 +1039,48 @@ impl Village {
             }
             let hearth_world = world.transform_point3(cms.hearth_local_pos);
             let porch_world = world.transform_point3(cms.porch_lantern_local_pos);
-            let hearth_intensity = if ci == 0 { 0.55 } else { 0.45 };
+            // Cozy hearth: a shadow-casting warm firelight just in front of the embers aimed gently out and
+            // slightly up across the wooden floorboards, plus a tight local ember fill that stays inside the
+            // stone fireplace instead of bleeding through the walls onto the lawn.
+            let fire_pos = world.transform_point3(cms.hearth_local_pos + Vec3::new(0.0, 0.18, 0.15));
+            let fire_dir = world.transform_vector3(Vec3::new(0.0, 0.24, 1.0));
+            let mut fire_spot = Light::spot(
+                fire_pos,
+                fire_dir,
+                0.55,
+                1.22,
+                [1.0, 0.44, 0.13],
+                0.55,
+                5.2,
+            );
+            fire_spot.casts_shadow = true;
+            light_defs.push(fire_spot);
+            light_exterior.push(false);
             light_defs.push(Light::point(
                 hearth_world,
-                [1.0, 0.55, 0.24],
-                hearth_intensity,
-                9.0,
+                [1.0, 0.36, 0.09],
+                0.18,
+                2.8,
             ));
-            light_defs.push(Light::point(porch_world, [1.0, 0.70, 0.38], 1.4, 7.5));
+            light_exterior.push(false);
+            // Gentle porch lantern pool so nearby plaster keeps its warm texture instead of clipping white.
+            light_defs.push(Light::point(
+                porch_world,
+                [1.0, 0.52, 0.16],
+                0.26,
+                4.2,
+            ));
+            light_exterior.push(true);
             gi_lamps.push(VillageGiLamp {
                 pos: hearth_world,
-                intensity: [0.18, 0.10, 0.043],
-                radius: 9.0,
+                intensity: [0.065, 0.028, 0.008],
+                radius: 5.0,
             });
             gi_lamps.push(VillageGiLamp {
                 pos: porch_world,
-                intensity: [0.12, 0.075, 0.032],
-                radius: 7.5,
+                intensity: [0.045, 0.022, 0.008],
+                radius: 4.5,
             });
-            if ci == 0 {
-                let spot_pos = world.transform_point3(Vec3::new(0.0, 2.75, -1.4));
-                let spot_target = world.transform_point3(Vec3::new(0.0, 0.9, 3.4));
-                let mut spot = Light::spot(
-                    spot_pos,
-                    spot_target - spot_pos,
-                    0.38,
-                    0.78,
-                    [1.0, 0.63, 0.33],
-                    0.72,
-                    11.0,
-                );
-                spot.casts_shadow = true;
-                light_defs.push(spot);
-            }
         }
         let interior_camera = interior_camera.expect("three cottages built");
 
@@ -1135,24 +1163,32 @@ impl Village {
             add_render_part(renderer, &mut parts, &post_mesh, m_iron, world, true);
             add_render_part(renderer, &mut parts, &glass_mesh, m_glass, world, false);
             let light_world = world.transform_point3(light_offset);
-            light_defs.push(Light::point(light_world, [1.0, 0.68, 0.38], 4.5, 13.0));
-            if matches!(i, 1 | 2 | 3) {
-                let mut spot = Light::spot(
-                    light_world + Vec3::new(0.0, -0.12, 0.0),
-                    Vec3::NEG_Y,
-                    0.45,
-                    0.88,
-                    [1.0, 0.66, 0.36],
-                    6.5,
-                    13.0,
-                );
-                spot.casts_shadow = true;
-                light_defs.push(spot);
-            }
+            // Primary downward amber cone pooled on the cobbles; the 3 central lanterns cast shadows so the
+            // lantern pools stay rich amber and textured instead of washing out to white.
+            let mut spot = Light::spot(
+                light_world + Vec3::new(0.0, -0.08, 0.0),
+                Vec3::NEG_Y,
+                0.48,
+                0.96,
+                [1.0, 0.56, 0.20],
+                1.65,
+                10.5,
+            );
+            spot.casts_shadow = matches!(i, 1 | 2 | 3);
+            light_defs.push(spot);
+            light_exterior.push(true);
+            // Subtle local fill so the wrought-iron cage glows gently without washing out the eaves.
+            light_defs.push(Light::point(
+                light_world,
+                [1.0, 0.52, 0.18],
+                0.22,
+                4.5,
+            ));
+            light_exterior.push(true);
             gi_lamps.push(VillageGiLamp {
                 pos: light_world,
-                intensity: [0.55, 0.34, 0.16],
-                radius: 12.0,
+                intensity: [0.16, 0.085, 0.030],
+                radius: 8.5,
             });
         }
 
@@ -1205,6 +1241,7 @@ impl Village {
             gi_lamps,
             gi_albedo,
             light_defs,
+            light_exterior,
             interior_camera,
         }
     }
@@ -1265,11 +1302,15 @@ impl Village {
         }
     }
 
-    fn render_lights(&self, origin: WorldPos, out: &mut Vec<Light>) {
+    fn render_lights(&self, time_of_day: f32, origin: WorldPos, out: &mut Vec<Light>) {
         out.clear();
         let shift = Vec3::new(-origin.x as f32, -origin.y as f32, -origin.z as f32);
-        for l in &self.light_defs {
+        let dusk = exterior_lamp_factor(time_of_day);
+        for (l, &exterior) in self.light_defs.iter().zip(self.light_exterior.iter()) {
             let mut c = *l;
+            // Exterior lanterns switch on only through dusk/night/dawn; hearths stay softly lit in daytime
+            // embers and burn full at night.
+            c.intensity *= if exterior { dusk } else { 0.45 + 0.55 * dusk };
             c.pos += shift;
             out.push(c);
         }
@@ -1975,7 +2016,8 @@ impl TerrainScene {
         );
         self.village
             .emit_instances(origin, prev_origin, shifted, &mut self.instances);
-        self.village.render_lights(origin, &mut self.lights);
+        self.village
+            .render_lights(self.time_of_day, origin, &mut self.lights);
         self.prev_render_origin = origin;
         self.last_foliage_instances = foliage_count;
         self.last_foliage_tiles = self.foliage_cache.active_tiles();

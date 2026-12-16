@@ -410,7 +410,7 @@ impl GiVolume {
                 None => {
                     c.traced = Some(d.grid);
                     c.lit_with = None;
-                    c.settle = 2;
+                    c.settle = 3;
                 }
                 Some(e) => {
                     if c.traced == Some(d.grid) {

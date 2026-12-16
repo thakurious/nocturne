@@ -16,8 +16,11 @@ members = [
     "crates/nocturne_platform",
     "crates/nocturne_app",
     "crates/nocturne_foliage",
+    "crates/nocturne_world",
+    "crates/nocturne",
     "samples",
     "tools/lab",
+    "tools/cli",
 ]
 
 [workspace.package]
@@ -54,6 +57,9 @@ nocturne_terrain = { path = "crates/nocturne_terrain" }
 nocturne_platform = { path = "crates/nocturne_platform" }
 nocturne_app = { path = "crates/nocturne_app" }
 nocturne_foliage = { path = "crates/nocturne_foliage" }
+nocturne_world = { path = "crates/nocturne_world" }
+nocturne = { path = "crates/nocturne" }
+nocturne_cli = { path = "tools/cli" }
 
 # One profile for everything: always build/test/run with --release.
 [profile.release]

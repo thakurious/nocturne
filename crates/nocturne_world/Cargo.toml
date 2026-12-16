@@ -1,0 +1,9 @@
+[package]
+name = "nocturne_world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nocturne_core = { workspace = true }
+glam = { workspace = true }
