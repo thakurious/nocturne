@@ -12,6 +12,10 @@ No game-specific layouts, material recipes or models live here; games build thos
 - `src/meshkit/mod.rs`: re-exports; submodules `core` (`Xf`, `MeshExt`), `prims` (box/bevel/lathe/sweep/stairs/beams), `part` (`Part`, `Piece`, `Assembly`, `Detail`, generic over the material key), `ao` (vertex AO bake).
 - `src/texgen/mod.rs`: `TextureSet`; submodule `kit` (tileable float-field toolkit and `Pbr` material output) and `materials` (24 generic procedural PBR material presets, split into `materials/{masonry,natural,metals,fabric}.rs`, plus cavity-hugging weathering).
 - `src/scatter.rs`: Poisson-disc placement, exclusions, density radii, scatter clusters.
+- `src/wfc3d.rs`: deterministic data-driven 3D Wave Function Collapse (`SocketId`, `Dir3D`, `RotY`, `WfcTileDesc`, `TileVariant`, `WfcGridConfig`, `WfcSolver3D`, `WfcSolution3D`, `WfcError`): oriented variants with `+X -> +Z -> -X -> -Z` socket rotation, `pin_cell` boundary constraints, Shannon-entropy selection with seeded tie-breaking, AC-3 propagation queue and snapshot backtracking.
+- `src/interior.rs`: shared cross-system metadata (`MaterialRole`, `LightAnchor`, `ColliderBox`, `PortalSpec`, `BannerAnchor`) and collision-checked furnished room kits (`RoomKind`, `RoomFurnitureSpec`, `InteriorLayout`, `populate_room`, `doorway_clearance_box`) with trestle tables, benches, shelving, banded barrels, crates, beds, rugs, weapon racks, wall sconces, chandeliers and fireplace grates.
+- `src/building.rs`: multi-story enterable buildings (`BuildingArchetype`, `BuildingSpec`, `DoorSpec`, `StairStepInfo`, `BuildingMeshes`, `build_building`, `build_wfc_ruined_keep`) with grounded foundation skirts, punched door/window openings, walkable stairs with stairwell cutouts, Rapier-ready revolute doors, shelter AABBs, acoustic portals, colliders, light anchors and WFC-driven watchtower/ruined keep variants.
+- `src/settlement.rs`: terrain-conforming settlements for any height query (`SettlementKind`, `SettlementSpec`, `RoadStrip`, `PlacedBuilding`, `Settlement`, `generate_settlement`) with curved cobblestone roads, plaza + well, slope-aware grounded buildings (no floating corners or overlapping footprints), perimeter walls, gate arch, lantern posts, banners and scatter props.
 - `src/types.rs`: generic level contract (`LevelGenParams`, `LevelDesc`, `NamedMesh`, `MaterialDef`, `StaticProp`, `ScatterBatch`, `PropKind`, `PropDef`, `LightDef`, `PartLibrary`, `WaterVolume`).
 - `src/lib.rs`: re-exports all `types`.
 
@@ -62,15 +66,26 @@ No game-specific layouts, material recipes or models live here; games build thos
 | `LevelGenParams` | `pub struct LevelGenParams` | Seed, texture size (256/512/1024), terrain samples and erosion droplet count. |
 | `LevelGenParams::fast` | `pub fn fast() -> Self` | Smaller textures and fewer droplets for tests and quick captures. |
 | `LevelDesc` | `pub struct LevelDesc` | Generic level description: heightfield, mesh/material libraries, statics, scatter, props, lights, spawns, parts. |
+| `WfcSolver3D` | `pub struct WfcSolver3D` | Deterministic 3D Wave Function Collapse solver with pinned boundaries, AC-3 propagation and backtracking. |
+| `WfcTileDesc` | `pub struct WfcTileDesc` | Data-driven modular tile sockets/weights/rotation description for `WfcSolver3D`. |
+| `build_building` | `pub fn build_building(spec: &BuildingSpec) -> BuildingMeshes` | Build a multi-story enterable building (or WFC ruined/fortified tower) with doors, stairs, shelter boxes, portals and colliders. |
+| `build_wfc_ruined_keep` | `pub fn build_wfc_ruined_keep(seed: u64) -> WfcRuinedKeep` | Generate a 3D WFC modular ruined stone keep with arches, battlements, broken walls and courtyard rubble. |
+| `populate_room` | `pub fn populate_room(spec: &RoomFurnitureSpec) -> InteriorLayout` | Furnish a collision-checked interior room kit keeping doorway, staircase and hearth clear. |
+| `DoorSpec` | `pub struct DoorSpec` | Physically hinged door leaf metadata (hinge position/axis, leaf size, angle range, mesh) ready for `JointDesc::Revolute`. |
+| `generate_settlement` | `pub fn generate_settlement(spec: &SettlementSpec, height_fn: impl Fn(f32, f32) -> f32) -> Settlement` | Generate a terrain-conforming settlement with organic cobble roads, grounded buildings, walls, lanterns, banners and props. |
 
 ## Tests
 
-- `nice -n 10 cargo test --release -p nocturne_procgen` — 39 unit + 3 integration tests passed, 1 ignored (the
-  `part.rs` doc-test skeleton), 0 failed, about 2 s wall time: generic noise, terrain, scatter, meshkit primitive,
-  texgen kit and the 24 tileable material presets (determinism, PBR ranges, seamless wrap, 512x512 budget under
-  150 ms per preset and contact-sheet PNG dump).
+- `nice -n 10 cargo test --release -p nocturne_procgen` — all unit and integration tests pass with 0 warnings and
+  0 `unsafe`: generic noise, terrain, scatter, meshkit primitives, texgen kit and 24 tileable material presets, plus
+  W6-5 acceptance tests covering deterministic 3D WFC socket matching/backtracking, multi-story enterable buildings
+  with stairs and shelter AABBs, terrain-conforming settlements on sloped hills (zero floating/overlapping
+  buildings) and a Rapier `Revolute`-hinged door swing.
 - `nice -n 10 cargo run --release -p nocturne_samples --example gen_level` — generic terrain + meshkit + scatter +
   PBR texture sample using only this crate (see `docs/ENGINE_GUIDE.md`).
+- `flock /data/nocturne/target/gpu.lock nice -n 10 cargo run --release -p nocturne_procgen --example settlement_showcase`
+  — renders the W6-5 settlement/WFC showcase (4 PNGs at 1280x800 + 5 s 150-frame H.264 video) into
+  `/data/nocturne-scratch/w6-5/` with 0 wgpu validation errors.
 
 ## Feature limits
 

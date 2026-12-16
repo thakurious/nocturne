@@ -19,6 +19,9 @@ pub use nocturne_terrain as terrain;
 pub use nocturne_foliage as foliage;
 pub use nocturne_platform as platform;
 pub use nocturne_app as app;
+pub use nocturne_cloth as cloth;
+pub use nocturne_fracture as fracture;
+pub use nocturne_vehicle as vehicle;
 
 pub use glam;
 

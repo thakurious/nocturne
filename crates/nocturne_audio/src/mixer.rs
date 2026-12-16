@@ -17,6 +17,7 @@ use crate::reverb::Reverb;
 use crate::ring::{Consumer, Producer};
 use crate::types::*;
 use crate::voice::{Listener, Voice, BLOCK};
+use nocturne_core::Vec3;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -34,6 +35,10 @@ pub enum Cmd {
     BusGain { bus: Bus, gain: f32, fade_s: f32 },
     Env(AcousticEnv),
     TimeScale(f32),
+    /// Smoothed geometric-propagation result for one voice.
+    VoicePropagation { vid: u32, occlusion: f32, lowpass_hz: Option<f32>, apparent_pos: Option<Vec3>, reverb_send: Option<f32> },
+    /// Dynamic room reverb parameters from `RoomAcoustics`.
+    ReverbRoom { decay_s: f32, damping: f32, wet_scale: f32 },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -243,6 +248,18 @@ impl Core {
                 }
                 Cmd::Env(e) => self.reverb.set_env(e),
                 Cmd::TimeScale(s) => self.time_scale_target = s.clamp(0.1, 4.0),
+                Cmd::VoicePropagation { vid, occlusion, lowpass_hz, apparent_pos, reverb_send } => {
+                    if let Some(i) = self.find_voice(vid) {
+                        let v = &mut self.voices[i];
+                        v.occlusion = occlusion.clamp(0.0, 1.0);
+                        v.lowpass_hz = lowpass_hz.map(|hz| hz.clamp(200.0, 20000.0));
+                        v.apparent_pos = apparent_pos;
+                        if let Some(r) = reverb_send {
+                            v.reverb_send = r.clamp(0.0, 1.0);
+                        }
+                    }
+                }
+                Cmd::ReverbRoom { decay_s, damping, wet_scale } => self.reverb.set_room(decay_s, damping, wet_scale),
             }
         }
     }
@@ -304,6 +321,8 @@ impl Core {
         v.priority = p.priority;
         v.occlusion = p.occlusion.clamp(0.0, 1.0);
         v.reverb_send = p.reverb_send.clamp(0.0, 1.0);
+        v.lowpass_hz = None;
+        v.apparent_pos = None;
         v.delay_frames = (p.start_delay_s.max(0.0) * sr).round();
         v.phase = 0.0;
         if p.looped && p.seed != 0 {

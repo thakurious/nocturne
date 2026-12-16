@@ -1,10 +1,13 @@
 # nocturne_gameplay
 
 Reusable gameplay feel primitives for any 3D game built on the Nocturne engine: closed-form damped springs,
-angle/rotation/pose interpolation, a fly camera for inspection overrides, static geometry ray probing, and generic
-3D camera rigs (third-person spring arm, orbit camera, deterministic trauma shake).
+angle/rotation/pose interpolation, a fly camera for inspection overrides, static geometry ray probing, generic
+3D camera rigs (third-person spring arm, orbit camera, deterministic trauma shake), grounded physical presence
+(weapon obstruction, tactical lean, body inertia, foot IK) and per-part compound hitboxes with obliquity- and
+durability-aware armor penetration.
 
-Depends only on `glam`, `nocturne_core` and `nocturne_render` — no game crates, procgen, `wgpu` or `winit`.
+Depends on `glam`, `nocturne_core`, `nocturne_physics` and `nocturne_render` — no game crates, procgen
+(at runtime), `wgpu` or `winit`.
 
 ## Modules
 
@@ -13,6 +16,8 @@ Depends only on `glam`, `nocturne_core` and `nocturne_render` — no game crates
 - `crates/nocturne_gameplay/src/freecam.rs`: `FreeCam`, `FlyInput` — fly camera overriding the main view while the sim keeps running.
 - `crates/nocturne_gameplay/src/probe.rs`: `StaticProbe`, `ray_obb`, `wall_penetration` — ray vs OBB slab test, optional heightfield terrain, and five-ray weapon penetration.
 - `crates/nocturne_gameplay/src/camera_rig.rs`: `SpringArmCamera`, `OrbitCamera`, `CameraShake`, `SPRING_ARM_CLEARANCE` — chase, inspection and shake rigs.
+- `crates/nocturne_gameplay/src/presence.rs`: `WeaponObstructionConfig`, `WeaponObstructionSolver`, `WeaponObstructionState`, `LeanConfig`, `LeanController`, `BodyPresenceConfig`, `BodyPresenceRig`, `PresencePose`, `FootIkConfig`, `FootIkSolver`, `FootIkPose` — grounded physical presence against a Rapier-backed `PhysicsWorld`.
+- `crates/nocturne_gameplay/src/armor.rs`: `ArmorMaterial`, `ArmorLayer`, `HitZoneShape`, `HitZone`, `HitboxRig`, `ProjectileSpec`, `DamageKind`, `ImpactOutcome`, `LayerResult`, `ImpactReport` — data-driven compound hitboxes, obliquity effective thickness, glancing ricochet, layered pass-through, durability degradation and hit telemetry.
 
 ## Public types and functions
 
@@ -40,10 +45,40 @@ Depends only on `glam`, `nocturne_core` and `nocturne_render` — no game crates
 | `OrbitCamera` | `pub struct OrbitCamera` | Inspection/strategy orbit rig with `orbit`, `pan`, `zoom` and `camera`. |
 | `CameraShake` | `pub struct CameraShake` | Deterministic seeded trauma shake plus damped kick springs; `add_trauma`, `add_kick`, `update`, `apply`. |
 
+## Wave 6 types and functions
+
+| Name | Signature | When to use |
+|---|---|---|
+| `WeaponObstructionConfig` | `pub struct WeaponObstructionConfig` | Barrel length, clearance radius, cone rays, pullback/cant limits and spring tuning. |
+| `WeaponObstructionSolver` | `pub struct WeaponObstructionSolver` | `new`/`update` probes a `PhysicsWorld` and exposes smoothed `pullback_m`, `cant_pitch_rad`, `cant_yaw_rad`, `obstructed` and `hit_distance_m`. |
+| `WeaponObstructionState` | `pub struct WeaponObstructionState` | Copyable snapshot returned by `WeaponObstructionSolver::update`. |
+| `LeanConfig` | `pub struct LeanConfig` | Max lateral offset/roll, chest/head probe heights, clearance radius and spring tuning. |
+| `LeanController` | `pub struct LeanController` | `set_target` / `update` clamp left-right tactical lean against lateral walls and expose `effective_lean`, `offset` and `roll_rad`. |
+| `BodyPresenceConfig` | `pub struct BodyPresenceConfig` | Stride bob, turn sway, strafe roll, landing dip, recoil, breathing and spring tuning. |
+| `BodyPresenceRig` | `pub struct BodyPresenceRig` | `update`, `on_land`, `add_recoil`, `set_weapon_obstructed` and `pose` drive inertia, landing compression, recoil recovery and breathing. |
+| `PresencePose` | `pub struct PresencePose` | Composed `eye_offset`, `eye_rot`, `weapon_offset`, `weapon_rot` and `weapon_obstructed`. |
+| `FootIkConfig` | `pub struct FootIkConfig` | Stance half-width, leg length, probe lengths, pelvis drop limit and ankle alignment. |
+| `FootIkSolver` | `pub struct FootIkSolver` | Dual vertical foot raycasts from hip anchors returning grounded foot heights, normals, ankle angles and non-positive `pelvis_drop_y`. |
+| `FootIkPose` | `pub struct FootIkPose` | Copyable result returned by `FootIkSolver::update` and `pose`. |
+| `ArmorMaterial` | `pub struct ArmorMaterial` | Hardness, density, RHA multiplier, ricochet onset/range, spall and brittleness, with eight built-in presets. |
+| `ArmorLayer` | `pub struct ArmorLayer` | One armor layer (`material`, `thickness_mm`, live `integrity` `1..0`); construct with `new`. |
+| `HitZoneShape` | `pub enum HitZoneShape` | Analytical `Box`, `Sphere` and `Capsule` hit shapes. |
+| `HitZone` | `pub struct HitZone` | Id, name, part tag, damage multiplier, local transform, shape and ordered armor layers. |
+| `HitboxRig` | `pub struct HitboxRig` | Data-driven compound hitbox rig with live world transforms, `resolve_impact` and `armored_knight`, `tactical_operator`, `armored_vehicle_hull` presets. |
+| `ProjectileSpec` | `pub struct ProjectileSpec` | Mass, caliber, velocity, reference RHA penetration, damage, `DamageKind` and ricochet resistance. |
+| `DamageKind` | `pub enum DamageKind` | Ballistic AP/FMJ/hollow-point and melee slash/thrust/blunt behaviour. |
+| `ImpactOutcome` | `pub enum ImpactOutcome` | `Ricochet { deflected_dir, residual_velocity_mps, spark_intensity }`, `Stopped`, `PartialPenetration` or `FullPenetration`. |
+| `LayerResult` | `pub struct LayerResult` | Per-layer effective thickness, RHA resistance, penetration flag, residual integrity and velocity. |
+| `ImpactReport` | `pub struct ImpactReport` | Full hit telemetry: zone, point/normal, obliquity, effective thickness, outcome, health/armor damage, exit point/dir, residual velocity, spark intensity and layer results. |
+
 ## Tests
 
-- `nice -n 10 cargo test --release -p nocturne_gameplay` — springs, interp, freecam, probe and camera-rig tests
-  (spring arm obstruction/relaxation, orbit facing/pan/zoom clamps, deterministic trauma decay and zero-trauma identity).
+- `nice -n 10 cargo test --release -p nocturne_gameplay` — 25 existing unit tests plus 6 Wave 6 integration tests
+  (`tests/armor_presence.rs`: obliquity/ricochet, AP vs hollow-point vs melee, ceramic degradation until penetration,
+  weapon obstruction + lean clamp, dual-foot stair IK and the 1000-impact hitbox benchmark budget).
+- `flock /data/nocturne/target/gpu.lock nice -n 10 cargo run --release -p nocturne_gameplay --example armor_showcase`
+  — renders the W6-7 proving-range showcase (three 1280x800 PNGs and a 120-frame 960x600 H.264 video) into
+  `/data/nocturne-scratch/w6-7/`.
 
 ## Feature limits
 
@@ -52,3 +87,12 @@ Depends only on `glam`, `nocturne_core` and `nocturne_render` — no game crates
 - `SpringArmCamera` probes a single centre ray with 0.20 m clearance, not a camera volume; tight corners can clip.
 - `CameraShake` is local to one camera (no propagating spatial impulses) and is deterministic from `seed` + `update(dt)`.
 - `OrbitCamera` has no damping built in; ease `yaw`/`pitch`/`distance` yourself or drive it with `Spring`.
+- `WeaponObstructionSolver` and `LeanController` query static geometry only (`QueryFilter::statics_only`); dynamic
+  bodies do not obstruct held weapons or peeking heads. The obstruction solver uses a hard pullback safety floor so
+  the muzzle cannot enter a wall, plus critically damped spring smoothing for recovery and cant.
+- `FootIkSolver` grounds feet with straight vertical raycasts and solves the pelvis drop analytically; knee bending
+  and leg mesh IK are left to the game (the showcase demonstrates a two-bone leg solve driven by the solver output).
+  Ankle alignment is clamped to `FootIkConfig::max_ankle_angle_rad`.
+- `HitboxRig` supports multi-zone pass-through and ricochets deterministically from `(origin, dir, spec, seed)`; the
+  primary report fields describe the first zone contacted while `health_damage`/`armor_damage`/`zones_hit` aggregate
+  the whole path. Armor degradation is persistent per layer; there is no separate fracture/shard spawner.

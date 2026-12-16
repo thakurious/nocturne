@@ -6,6 +6,7 @@
 
 use crate::mixer::{AudioConfig, Cmd, Core, Shared, MAX_SOUNDS};
 use crate::music::MusicCmd;
+use crate::propagation::{DirectPropagation, RoomAcoustics};
 use crate::ring::{self, Consumer, Producer};
 use crate::types::*;
 use crate::voice::{Listener, SPEED_OF_SOUND};
@@ -368,6 +369,43 @@ impl AudioEngine {
 
     pub fn set_environment(&mut self, env: AcousticEnv) {
         self.push(Cmd::Env(env), 50);
+    }
+
+    /// Current listener pose last passed to `set_listener`.
+    pub fn listener(&self) -> Listener {
+        self.listener
+    }
+
+    /// Push a geometric-propagation result for one spatial voice (occlusion, low-pass cutoff,
+    /// apparent doorway position). Runs entirely through the lock-free command ring.
+    pub fn set_voice_propagation(&mut self, v: VoiceHandle, p: &DirectPropagation) {
+        self.push(
+            Cmd::VoicePropagation {
+                vid: v.0,
+                occlusion: p.occlusion_factor,
+                lowpass_hz: Some(p.lowpass_hz),
+                apparent_pos: Some(p.apparent_pos),
+                reverb_send: None,
+            },
+            0,
+        );
+    }
+
+    /// Push a listener room-acoustics probe result: dynamically adapts reverb decay, damping and
+    /// wet level (and the open/room crossfade via `enclosure`).
+    pub fn set_room_acoustics(&mut self, room: &RoomAcoustics) {
+        self.push(
+            Cmd::ReverbRoom { decay_s: room.rt60_s, damping: room.damping(), wet_scale: room.reverb_send_scale },
+            50,
+        );
+        self.push(
+            Cmd::Env(AcousticEnv {
+                enclosed: room.enclosure.clamp(0.0, 1.0),
+                reverb_time_s: room.rt60_s.clamp(0.2, 8.0),
+                reverb_level: 1.0,
+            }),
+            50,
+        );
     }
 
     pub fn set_time_scale(&mut self, scale: f32) {

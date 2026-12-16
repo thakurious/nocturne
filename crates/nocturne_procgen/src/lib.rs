@@ -10,11 +10,15 @@
 #![allow(unused_mut)]
 
 pub mod arch;
+pub mod building;
+pub mod interior;
 pub mod meshkit;
 pub mod noise;
 pub mod scatter;
+pub mod settlement;
 pub mod terrain;
 pub mod texgen;
 pub mod types;
+pub mod wfc3d;
 
 pub use types::*;

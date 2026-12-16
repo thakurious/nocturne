@@ -1219,3 +1219,25 @@ to copy out of the `kestrel_*` crates because it is not in the engine yet:
     `/data/kestrel-range/crates/kestrel_content/src/level/builder.rs` and selected by `crates/nocturne_render/src/lod.rs`; imported models are
     loaded synchronously in `crates/nocturne_asset/src/glb.rs` with no LOD builder or background loading. A driving game
     with car models must generate LODs offline or extend the importer.
+
+---
+
+## Wave 5 & Wave 6 Engine Additions (Public API Quick Reference)
+
+Many gaps listed in the Wave 3 baseline above have since been filled by Wave 5 and Wave 6 crates. New games
+should depend on the single facade crate **`nocturne`** (`path = "/data/nocturne/crates/nocturne"`), which
+re-exports every subsystem (`nocturne::{core, world, physics, audio, procgen, ai, render, asset, ui, gameplay, terrain, foliage, platform, app, cloth, fracture, vehicle}`) plus `nocturne::prelude::*`.
+
+| Subsystem | Key Public Entry Points | Documentation |
+|---|---|---|
+| Facade & Game Loop | `nocturne::Game`, `nocturne::prelude::*`, `nocturne_app::App`, `nocturne_platform` | `crates/nocturne/README.md`, `crates/nocturne_app/README.md` |
+| World & Seasons/Weather | `nocturne_world::{World, CommandBus, environment::{EnvironmentController, Season, ClimateProfile, WeatherPreset, WorldEnvironmentSnapshot}}` | `crates/nocturne_world/README.md` |
+| Renderer Weather & Tracks | `Renderer::{set_weather, set_season_tint, set_shelter_boxes, stamp_ground_track}`, `WeatherState`, `WeatherPreset`, `TrackStamp`, verified WGSL stdlib in `shaders/lib/` | `crates/nocturne_render/README.md`, `docs/SHADER_SKILL.md` |
+| Physics (Rapier Backend) | `PhysicsWorld::{add_static_shape, add_joint}`, `Shape::{convex_hull, trimesh, compound}`, `JointDesc::{Spherical, Revolute, Prismatic, Spring}` | `crates/nocturne_physics/README.md` |
+| Procedural PBR, WFC & Settlements | `nocturne_procgen::texgen::materials` (24 tileable PBR presets + `apply_weathering`), `wfc3d::WfcSolver3D`, `building::{generate_building, BuildingSpec, DoorSpec}`, `interior::populate_room`, `settlement::{generate_settlement, SettlementSpec}` | `crates/nocturne_procgen/README.md` |
+| Hybrid Cloth | `nocturne_cloth::{ClothWorld, ClothBackend::{XpbdFast, NeDoHero}, ClothMaterial, BodySdf, WindField}` | `crates/nocturne_cloth/README.md` |
+| Structural Destruction | `nocturne_fracture::{FractureStructure, fracture_mesh, fracture_hollow_box, fracture_concave_mesh, FractureOptions, FractureMode}` | `crates/nocturne_fracture/README.md` |
+| Realistic Vehicles | `nocturne_vehicle::{Vehicle, VehicleDesc::{offroad_truck, rally_coupe, buggy}, AssistConfig, VehicleCameraRig, VehicleInput}` | `crates/nocturne_vehicle/README.md` |
+| Spatial Acoustics | `nocturne_audio::{AcousticScene, AcousticSolver, AcousticMaterial, AcousticPortal, AcousticMixerBridge}`, `AudioEngine::{set_voice_propagation, set_room_acoustics}` | `crates/nocturne_audio/README.md` |
+| Physical Presence & Armor | `nocturne_gameplay::{WeaponObstructionSolver, LeanController, BodyPresenceRig, FootIkSolver, HitboxRig, ProjectileSpec, ArmorMaterial, ImpactOutcome}` | `crates/nocturne_gameplay/README.md` |
+| Terrain, Foliage & Tiled Nav | `nocturne_terrain::WorldTerrain`, `nocturne_foliage::FoliageBlueprint`, `nocturne_ai::nav::TiledNavGrid` | `crates/nocturne_terrain/README.md`, `crates/nocturne_foliage/README.md`, `crates/nocturne_ai/README.md` |

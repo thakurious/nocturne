@@ -1160,8 +1160,10 @@ dependencies = [
  "nocturne_app",
  "nocturne_asset",
  "nocturne_audio",
+ "nocturne_cloth",
  "nocturne_core",
  "nocturne_foliage",
+ "nocturne_fracture",
  "nocturne_gameplay",
  "nocturne_physics",
  "nocturne_platform",
@@ -1169,6 +1171,7 @@ dependencies = [
  "nocturne_render",
  "nocturne_terrain",
  "nocturne_ui",
+ "nocturne_vehicle",
  "nocturne_world",
 ]
 
@@ -1209,6 +1212,7 @@ dependencies = [
  "cpal",
  "glam 0.34.3",
  "nocturne_core",
+ "nocturne_physics",
  "png",
 ]
 
@@ -1282,7 +1286,10 @@ version = "0.1.0"
 dependencies = [
  "glam 0.34.3",
  "nocturne_core",
+ "nocturne_physics",
+ "nocturne_procgen",
  "nocturne_render",
+ "png",
 ]
 
 [[package]]
@@ -1333,6 +1340,8 @@ version = "0.1.0"
 dependencies = [
  "glam 0.34.3",
  "nocturne_core",
+ "nocturne_physics",
+ "nocturne_render",
  "png",
 ]
 

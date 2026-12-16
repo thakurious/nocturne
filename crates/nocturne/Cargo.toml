@@ -19,4 +19,7 @@ nocturne_terrain = { workspace = true }
 nocturne_foliage = { workspace = true }
 nocturne_platform = { workspace = true }
 nocturne_app = { workspace = true }
+nocturne_cloth = { workspace = true }
+nocturne_fracture = { workspace = true }
+nocturne_vehicle = { workspace = true }
 glam = { workspace = true }

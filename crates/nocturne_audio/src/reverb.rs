@@ -133,6 +133,11 @@ pub struct Reverb {
     block_counter: u32,
     open_on: bool,
     room_on: bool,
+    room_override: bool,
+    damp_cur: f32,
+    damp_target: f32,
+    wet_cur: f32,
+    wet_target: f32,
 }
 
 impl Reverb {
@@ -174,6 +179,11 @@ impl Reverb {
             block_counter: 0,
             open_on: true,
             room_on: true,
+            room_override: false,
+            damp_cur: 0.0,
+            damp_target: 0.0,
+            wet_cur: 1.0,
+            wet_target: 1.0,
         };
         r.apply_params();
         r
@@ -187,11 +197,26 @@ impl Reverb {
         };
     }
 
+    /// Dynamic room parameters from geometric propagation. `damping` is 0 (bright) .. 1 (dark);
+    /// `wet_scale` multiplies the reverb return level smoothly.
+    pub fn set_room(&mut self, decay_s: f32, damping: f32, wet_scale: f32) {
+        self.room_override = true;
+        self.target.reverb_time_s = decay_s.clamp(0.15, 3.5);
+        self.damp_target = damping.clamp(0.0, 1.0);
+        self.wet_target = wet_scale.clamp(0.0, 2.5);
+    }
+
     fn apply_params(&mut self) {
-        // The open network uses the full RT60 but stays dark; the room network decays faster
-        // and stays bright (reverb_time_s scales both).
-        self.open.set(self.rt, 2000.0);
-        self.room.set((self.rt * 0.8).min(1.6), 9500.0);
+        if self.room_override {
+            let d = self.damp_cur.clamp(0.0, 1.0);
+            self.open.set(self.rt, 2000.0 * (1.0 - 0.45 * d));
+            self.room.set(self.rt * 0.95, (9500.0 * (1.0 - 0.78 * d)).max(1800.0));
+        } else {
+            // The open network uses the full RT60 but stays dark; the room network decays faster
+            // and stays bright (reverb_time_s scales both).
+            self.open.set(self.rt, 2000.0);
+            self.room.set((self.rt * 0.8).min(1.6), 9500.0);
+        }
     }
 
     /// Process one block: mono wet input -> adds stereo return into out_l/out_r.
@@ -201,13 +226,15 @@ impl Reverb {
         self.enclosed += k * (self.target.enclosed - self.enclosed);
         self.rt += k * (self.target.reverb_time_s - self.rt);
         self.level += k * (self.target.reverb_level - self.level);
+        self.damp_cur += k * (self.damp_target - self.damp_cur);
+        self.wet_cur += k * (self.wet_target - self.wet_cur);
         self.block_counter = self.block_counter.wrapping_add(1);
         self.apply_params();
         let e = self.enclosed;
         let w_open = (1.0 - e).sqrt() * 0.9;
         let w_room = e.sqrt() * 1.1;
         let w_slap = (1.0 - e) * 0.28;
-        let lvl = self.level;
+        let lvl = self.level * self.wet_cur;
         let pm = self.pre.len() - 1;
         // Run each network only while it is audible: the unused one is cleared and skipped (saves ~half the cost).
         let open_now = w_open > 2e-3 || w_slap > 2e-3;

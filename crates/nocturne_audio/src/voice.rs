@@ -75,6 +75,10 @@ pub struct Voice {
     pub priority: u8,
     pub occlusion: f32,
     pub reverb_send: f32,
+    /// Explicit low-pass cutoff override from geometric propagation (None = legacy occlusion curve).
+    pub lowpass_hz: Option<f32>,
+    /// Directional apparent position (e.g. an open doorway) when diffraction dominates.
+    pub apparent_pos: Option<Vec3>,
     /// Output frames still to wait before playback begins.
     pub delay_frames: f32,
     /// Read position in source frames.
@@ -188,6 +192,8 @@ impl Voice {
             priority: 128,
             occlusion: 0.0,
             reverb_send: 0.0,
+            lowpass_hz: None,
+            apparent_pos: None,
             delay_frames: 0.0,
             phase: 0.0,
             stop_left: 0.0,
@@ -229,6 +235,8 @@ impl Voice {
         self.age_blocks = 0;
         self.dop_s = 1.0;
         self.stopping = false;
+        self.lowpass_hz = None;
+        self.apparent_pos = None;
     }
 
     /// Geometry relative to the listener: (distance, lateral x in [-1,1] (+right), front z (+ahead), doppler factor).
@@ -238,7 +246,11 @@ impl Voice {
         if d < 0.05 {
             return (d, 0.0, 1.0, 1.0);
         }
-        let u = rel / d;
+        let dir_rel = match self.apparent_pos {
+            Some(p) if (p - l.pos).length_squared() > 1e-6 => p - l.pos,
+            _ => rel,
+        };
+        let u = dir_rel.normalize();
         let dop = (SPEED_OF_SOUND + l.vel.dot(u)) / (SPEED_OF_SOUND + self.vel.dot(u)).max(50.0);
         (d, u.dot(l.right).clamp(-1.0, 1.0), u.dot(l.fwd).clamp(-1.0, 1.0), dop.clamp(0.5, 2.0))
     }
@@ -265,7 +277,13 @@ impl Voice {
         let rate = src_rate / sr * self.pitch.max(0.01) * self.dop_s * ts;
 
         let fc_air = (20000.0 / (1.0 + dist / 45.0)).max(700.0);
-        let fc = if occ > 0.0 { fc_air * 0.03f32.powf(occ) } else { fc_air };
+        let fc = if let Some(override_hz) = self.lowpass_hz {
+            fc_air.min(override_hz.clamp(200.0, 20000.0))
+        } else if occ > 0.0 {
+            fc_air * 0.03f32.powf(occ)
+        } else {
+            fc_air
+        };
 
         let mut p = BlockParams { rate, lp_a: lp_coef(fc, sr), sh_l: 1.0, sh_r: 1.0, ..Default::default() };
         let wet_amt = {

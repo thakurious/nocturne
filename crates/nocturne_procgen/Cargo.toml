@@ -10,3 +10,5 @@ glam = { workspace = true }
 
 [dev-dependencies]
 png = { workspace = true }
+nocturne_render = { workspace = true }
+nocturne_physics = { workspace = true }

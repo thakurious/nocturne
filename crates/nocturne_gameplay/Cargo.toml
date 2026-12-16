@@ -7,4 +7,9 @@ license.workspace = true
 [dependencies]
 glam = { workspace = true }
 nocturne_core = { workspace = true }
+nocturne_physics = { workspace = true }
 nocturne_render = { workspace = true }
+
+[dev-dependencies]
+png = { workspace = true }
+nocturne_procgen = { workspace = true }
