@@ -25,3 +25,50 @@ Wave 7 (completed 17 Dec 2026) proves two foundational engine capabilities end t
 - **Ashen Vanguard** (`29,982` tris, `2K` PBR, 58 bones) wielding **Gothic Greatsword** (`7,998` tris, `1K` PBR) + live `nocturne_cloth` tattered crimson-gold mantle (`0.0000 mm` max penetration across `513,912` vertex-frame checks) vs **Abyssal Stag-Wyvern** (`35,994` tris, `2K` PBR, 74 bones) in a 100 m ruined Gothic cliffside sanctuary with 8 sculpted fire braziers, 4 live cloth banners, 16 real `.glb` trees, storm-dusk clouds, volumetric god rays, and wet flagstones.
 - Full 20.0 s (`600` frames @ `30 fps`) multi-phase combat choreography (lock-on prowl → boss roar & wing flare → double-claw combo vs i-frame dodge roll → 3-hit combo culminating in 360° airborne *Lion's Claw* flip-slam with hit-stop → 270° tail whip & timed greatsword parry deflect → poise-break stagger → lunging riposte thrust) muxed with a `48 kHz` stereo procedural combat soundtrack driven by `38` `AnimNotifyEvent` cues.
 - **Performance & Precision**: **`9.58 ms` avg GPU (`104.4 FPS`)** / `1.28 ms` CPU, **`0.0002 mm` max off-hand greatsword hilt error**, **`0.0000 mm` max cloak penetration**, `0` wgpu validation errors.
+
+---
+
+## To Do Next — Core Engine Priorities (Post-Wave 7 Honest Audit)
+
+Visual review of the Wave 7 / Wave 8.4 city and boss-fight showcases revealed that further tweaking monolithic showcases hits a real **core engine ceiling**. Before building more showcases, work should pivot back to strengthening Nocturne's core engine subsystems—verified on small, ruthless technical test rigs instead of 6,000-line one-off examples.
+
+### Honest Root-Cause Diagnosis
+
+1. **Animation & Creature Movement (`crates/nocturne_anim`, `crates/nocturne_physics`)**:
+   - Procedural Python trigonometric clips (`tools/character_forge/retarget_ual_mocap.py`) on static AI-generated meshes inherently move like stiff toys—no authentic mass, anticipation, paw planting, or wing aerodynamics.
+   - Even with real human mocap (`ashen_vanguard_mocap.glb`), raw clip playback without runtime **Motion Matching**, **Stride/Orientation/Motion Warping**, **Full-Body IK**, and **PD-controlled Physical Animation** causes foot skating, awkward one-handed grips, and disconnected attacks.
+   - Industry practice (FromSoftware, Capcom *Monster Hunter*, Guerrilla *Horizon*, UE5, Ubisoft La Forge) separates **offline motion authoring** (hand-keyed Maya/Blender + Cascadeur physics-assisted blocking, animal/stunt mocap retargeting, or neural locomotion such as MANN / Learned Motion Matching / AMP) from **six runtime engine layers**:
+     1. **Motion Matching / Pose Search** against a predicted future trajectory (`+0.2 s, +0.4 s, +0.6 s`) with Inertialization.
+     2. **Pose Warping** (stride, orientation, and slope warping) so limb stride matches exact physics velocity without foot slip.
+     3. **Motion Warping** to align root-motion attacks/pounces onto exact live target distances and angles.
+     4. **Full-Body IK (FBIK) + Multi-Raycast Terrain Adaptation** solving all limbs, pelvis height/pitch/roll, and spine compensation simultaneously with world-space foot locking.
+     5. **Spline Spine/Tail + Active Ragdoll / PD Joint Controllers** driving articulated physics motors for centrifugal tail lag, wing drag, wall bracing, and real hit reactions.
+     6. **Composable Data-Driven Animation Graph** (locomotion → upper-body masks → additive breathing/flinch → aim offsets → warping → FBIK → physical animation).
+
+2. **Rendering, Reflections & Lighting (`crates/nocturne_render`)**:
+   - The current half-res linear-march SSR + wide 9-tap blur (`crates/nocturne_render/src/shaders/ssr.wgsl`) smears wet streets when global wetness lowers road roughness across the full asphalt surface.
+   - Local point/spot lights currently lack shadow maps (light leaks through walls/props), there is no volumetric froxel fog for 3D streetlamp/torch cones in mist/rain, and there is no reflection-probe/cubemap fallback behind SSR.
+
+3. **Asset & Engine Architecture (`crates/nocturne_asset`, `crates/nocturne_world`)**:
+   - Code-assembled sharp boxes (`add_box_mesh`) + synthetic math-noise textures hit a ~2000-era visual ceiling compared to real photogrammetry PBR assets and beveled artist-authored meshes.
+   - Subsystems (`nocturne_anim`, `nocturne_cloth`, `nocturne_physics`, `nocturne_ai`, `nocturne_render`) are mostly glued inside standalone example binaries rather than running as reusable, composable ECS systems inside `crates/nocturne_world`.
+
+### Planned Engine-First Roadmap (Next Resume Point)
+
+#### Pillar 1 — Production Animation Runtime (`crates/nocturne_anim` + `crates/nocturne_physics`)
+- [ ] **Composable Animation Graph & `AnimPlayer` ECS component** in `crates/nocturne_anim` + `crates/nocturne_world` (reusable across games, zero bespoke clip schedulers).
+- [ ] **Motion Matching (Pose Search Database + Trajectory Predictor)** with Inertialized blending for both bipeds and quadrupeds (smooth starts, stops, 180° pivots, multi-gait transitions).
+- [ ] **Pose Warping (Stride, Orientation & Slope) + Motion Warping** for target-aligned root-motion attacks and leaps.
+- [ ] **Full-Body IK (FBIK) + Multi-Raycast Quadruped/Biped Terrain Foot Placement** (pelvis height/pitch/roll, shoulder/spine compensation, strict `< 2 mm/step` foot-lock gym gate).
+- [ ] **Articulated Ragdoll & PD-Controlled Physical Animation** exposed from `crates/nocturne_physics` (Rapier angular motors for tails, necks, wings, hit flinches, and dynamic balance).
+- [ ] Verify all of the above on clean, fast locomotion/IK/impact test gyms (flat, slopes, stairs, turns, hits) using real artist-authored / mocap glTF rigs.
+
+#### Pillar 2 — Modern Lighting, Crisp Reflections & Grounding (`crates/nocturne_render`)
+- [ ] **Hi-Z Depth Pyramid + Crisp Full-Res SSR** (strictly puddle/gloss-gated with temporal denoising and zero asphalt smear) + **Reflection Probe / Cubemap fallback**.
+- [ ] **Local Light Shadow Atlas** (shadow-casting spot & point lights so streetlamps, headlights, and braziers cast real crisp shadows without leaking through walls).
+- [ ] **Volumetric Froxel Fog** (true 3D light cones and shafts from local lights and sun/moon through mist and rain) + refined **GTAO & contact shadows** for sharp object grounding.
+- [ ] Verify on a focused wet-street / shadow / fog material calibration test room with hard numeric sharpness, zero-leak, and GPU frame-budget gates.
+
+#### Pillar 3 — Real PBR Asset Pipeline & ECS Unification (`crates/nocturne_asset` + `crates/nocturne_render` + `crates/nocturne_world`)
+- [ ] Extend PBR shading for **organic materials** (subsurface scattering / sheen for skin, wing membranes, foliage, and cloth; clearcoat for wet paint/car bodies) and verify full 16× anisotropic mip sharpness across grazing floors.
+- [ ] First-class pipeline for **real CC0 photogrammetry PBR material packs** (cracked asphalt, concrete, metal, stone) and **artist-rigged/animated glTF assets**—retiring synthetic box-and-sine-wave demos once the core engine pillars pass their technical gyms.
