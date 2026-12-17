@@ -68,6 +68,26 @@ pub fn decode_png(bytes: &[u8]) -> Result<TextureData, String> {
 /// back sRGB; normal maps are renormalised after the filter so the result stays a
 /// unit tangent-space normal (+Y up). Other linear textures are filtered as-is.
 pub fn resize_texture(src: &TextureData, width: u32, height: u32) -> TextureData {
+    resize_impl(src, width, height, None)
+}
+
+/// Resize a linear data map (ORM, packed ARM, roughness/AO/metallic) without the
+/// normal-map renormalisation heuristic, which would corrupt packed channel data.
+pub(crate) fn resize_texture_plain(src: &TextureData, width: u32, height: u32) -> TextureData {
+    resize_impl(src, width, height, Some(false))
+}
+
+/// Resize a tangent-space normal map, always renormalising each filtered sample.
+pub(crate) fn resize_texture_normal(src: &TextureData, width: u32, height: u32) -> TextureData {
+    resize_impl(src, width, height, Some(true))
+}
+
+fn resize_impl(
+    src: &TextureData,
+    width: u32,
+    height: u32,
+    force_normal: Option<bool>,
+) -> TextureData {
     if width == 0 || height == 0 || src.width == 0 || src.height == 0 {
         return TextureData::new(width, height, src.kind);
     }
@@ -76,7 +96,7 @@ pub fn resize_texture(src: &TextureData, width: u32, height: u32) -> TextureData
     }
     let down = width <= src.width && height <= src.height;
     let mut out = TextureData::new(width, height, src.kind);
-    let normal = is_normal(src);
+    let normal = force_normal.unwrap_or_else(|| is_normal(src));
     for y in 0..height {
         for x in 0..width {
             let rgba = if down {

@@ -3,12 +3,364 @@
 //! Every prop is compiled once into a small group of single-material kit meshes and then
 //! GPU-instanced across the city. Geometry is driven by `StreetFurnitureRule` slots and flags.
 
+use super::bevel::push_quad_weighted;
 use super::blueprint::{MatSlot, StreetFurnitureRule};
 use super::facade::SlotMeshes;
+use crate::meshkit::core::MeshExt;
 use crate::meshkit::prims;
 use glam::{Mat4, Vec3};
 use nocturne_core::MeshData;
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
+
+/// Generic UV-region contract for a graphic signage / poster atlas.
+///
+/// Games can author a 2048x2048 neon sign or billboard atlas externally and pass
+/// its grid layout here; prop meshes map each sign face to one `panel_uvs` rect
+/// instead of using hardcoded procedural glyph scribbles. `emissive_tint_per_slot`
+/// holds per-panel linear RGB tint/intensity multipliers (default 1,1,1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignageAtlasLayout {
+    pub atlas_cols: u32,
+    pub atlas_rows: u32,
+    /// One `[u0, v0, u1, v1]` rect per sign panel, in engine UV space (v down).
+    pub panel_uvs: Vec<[f32; 4]>,
+    /// Linear RGB emissive tint multiplier per panel slot.
+    pub emissive_tint_per_slot: Vec<[f32; 3]>,
+}
+
+impl Default for SignageAtlasLayout {
+    fn default() -> Self {
+        Self::grid(4, 4, [1.0, 1.0, 1.0])
+    }
+}
+
+impl SignageAtlasLayout {
+    /// Regular `cols x rows` grid with a small cell inset to keep mipmaps from
+    /// bleeding neighbouring signs into each panel border.
+    pub fn grid(cols: u32, rows: u32, tint: [f32; 3]) -> Self {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        let margin = 0.004;
+        let mut panel_uvs = Vec::with_capacity((cols * rows) as usize);
+        for row in 0..rows {
+            for col in 0..cols {
+                let u0 = (col as f32 + margin) / cols as f32;
+                let u1 = (col as f32 + 1.0 - margin) / cols as f32;
+                let v0 = (row as f32 + margin) / rows as f32;
+                let v1 = (row as f32 + 1.0 - margin) / rows as f32;
+                panel_uvs.push([u0, v0, u1, v1]);
+            }
+        }
+        let count = panel_uvs.len();
+        Self {
+            atlas_cols: cols,
+            atlas_rows: rows,
+            panel_uvs,
+            emissive_tint_per_slot: vec![tint; count],
+        }
+    }
+
+    /// Number of panels described by this layout.
+    pub fn slot_count(&self) -> usize {
+        self.panel_uvs.len().max(self.emissive_tint_per_slot.len())
+    }
+
+    /// Sanitised UV rect for a slot. Out-of-range slots wrap deterministically and
+    /// malformed rects fall back to the full texture instead of producing NaNs.
+    pub fn uv_for_slot(&self, slot: usize) -> [f32; 4] {
+        let raw = if self.panel_uvs.is_empty() {
+            [0.0, 0.0, 1.0, 1.0]
+        } else {
+            self.panel_uvs[slot % self.panel_uvs.len()]
+        };
+        if raw.iter().all(|v| v.is_finite()) && raw[2] > raw[0] && raw[3] > raw[1] {
+            [
+                raw[0].clamp(0.0, 1.0),
+                raw[1].clamp(0.0, 1.0),
+                raw[2].clamp(0.0, 1.0),
+                raw[3].clamp(0.0, 1.0),
+            ]
+        } else {
+            [0.0, 0.0, 1.0, 1.0]
+        }
+    }
+
+    /// Linear RGB tint multiplier for a slot; missing entries default to white.
+    pub fn tint_for_slot(&self, slot: usize) -> [f32; 3] {
+        let raw = self
+            .emissive_tint_per_slot
+            .get(slot)
+            .copied()
+            .or_else(|| {
+                if self.emissive_tint_per_slot.is_empty() {
+                    None
+                } else {
+                    Some(self.emissive_tint_per_slot[slot % self.emissive_tint_per_slot.len()])
+                }
+            })
+            .unwrap_or([1.0, 1.0, 1.0]);
+        [
+            if raw[0].is_finite() { raw[0].clamp(0.0, 8.0) } else { 1.0 },
+            if raw[1].is_finite() { raw[1].clamp(0.0, 8.0) } else { 1.0 },
+            if raw[2].is_finite() { raw[2].clamp(0.0, 8.0) } else { 1.0 },
+        ]
+    }
+}
+
+/// Material slots and physical thickness for one mounted signage panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SignagePanelSpec {
+    pub width_m: f32,
+    pub height_m: f32,
+    pub depth_m: f32,
+    pub frame_width_m: f32,
+    pub bevel_m: f32,
+    pub housing_mat: MatSlot,
+    pub frame_mat: MatSlot,
+    pub face_mat: MatSlot,
+    pub glass_mat: MatSlot,
+}
+
+impl Default for SignagePanelSpec {
+    fn default() -> Self {
+        Self {
+            width_m: 1.6,
+            height_m: 3.4,
+            depth_m: 0.12,
+            frame_width_m: 0.09,
+            bevel_m: 0.02,
+            housing_mat: MatSlot(0),
+            frame_mat: MatSlot(0),
+            face_mat: MatSlot(1),
+            glass_mat: MatSlot(2),
+        }
+    }
+}
+
+fn push_quad_uv(
+    mesh: &mut MeshData,
+    mut pts: [Vec3; 4],
+    mut uvs: [[f32; 2]; 4],
+    normal: Vec3,
+    color: [f32; 4],
+) {
+    let face = (pts[1] - pts[0]).cross(pts[2] - pts[0]);
+    if face.dot(normal) < 0.0 {
+        pts.swap(1, 3);
+        uvs.swap(1, 3);
+    }
+    let base = mesh.positions.len() as u32;
+    for k in 0..4 {
+        mesh.positions.push(pts[k].to_array());
+        mesh.normals.push(normal.to_array());
+        mesh.tangents.push([1.0, 0.0, 0.0, 1.0]);
+        mesh.uvs.push(uvs[k]);
+        mesh.colors.push(color);
+    }
+    mesh.indices
+        .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+fn atlas_face_mesh(
+    width: f32,
+    height: f32,
+    z: f32,
+    atlas: &SignageAtlasLayout,
+    slot: usize,
+    emissive_color: [f32; 4],
+) -> MeshData {
+    let hw = width.abs().max(1e-3) * 0.5;
+    let hh = height.abs().max(1e-3) * 0.5;
+    let [u0, v0, u1, v1] = atlas.uv_for_slot(slot);
+    let pts = [
+        Vec3::new(-hw, hh, z),
+        Vec3::new(hw, hh, z),
+        Vec3::new(hw, -hh, z),
+        Vec3::new(-hw, -hh, z),
+    ];
+    let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+    let mut mesh = MeshData::default();
+    push_quad_uv(&mut mesh, pts, uvs, Vec3::Z, emissive_color);
+    mesh
+}
+
+/// Build one mounted signage panel in local space: front face at z = 0 facing +Z,
+/// dark recessed metal housing extending to z = -depth, a chamfered frame ring,
+/// an atlas-mapped emissive face, and a thin glass cover rim (the engine has no
+/// transparent glass pass yet, so the cover is a narrow protruding rim rather
+/// than an opaque quad that would hide the sign). Returns per-material meshes.
+pub fn build_signage_panel(
+    spec: &SignagePanelSpec,
+    atlas: &SignageAtlasLayout,
+    slot: usize,
+) -> Vec<(MatSlot, MeshData)> {
+    let w = spec.width_m.abs().max(0.04);
+    let h = spec.height_m.abs().max(0.04);
+    let d = spec.depth_m.abs().clamp(0.01, 4.0);
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let fw = spec.frame_width_m.abs().clamp(0.008, hw.min(hh) * 0.45);
+    let b = spec.bevel_m.clamp(0.002, fw * 0.35);
+    let inner_hw = (hw - fw).max(0.005);
+    let inner_hh = (hh - fw).max(0.005);
+
+    let mut rm = SlotMeshes::new();
+    // Dark recessed metal housing body behind the frame.
+    let housing = prims::box_(Vec3::new(hw, hh, d * 0.5));
+    rm.merge_mesh(
+        spec.housing_mat,
+        &housing,
+        &Mat4::from_translation(Vec3::new(0.0, 0.0, -d * 0.5)),
+    );
+    // Dark backing plate just behind the emissive face.
+    rm.add_quad(
+        spec.housing_mat,
+        [
+            Vec3::new(-inner_hw, -inner_hh, 0.008),
+            Vec3::new(inner_hw, -inner_hh, 0.008),
+            Vec3::new(inner_hw, inner_hh, 0.008),
+            Vec3::new(-inner_hw, inner_hh, 0.008),
+        ],
+        Vec3::Z,
+    );
+    // Beveled frame ring protruding slightly in front of the housing.
+    let frame = prop_sign_frame(w, h, fw, 0.075, b);
+    rm.merge_mesh(
+        spec.frame_mat,
+        &frame,
+        &Mat4::from_translation(Vec3::new(0.0, 0.0, 0.03)),
+    );
+    // Emissive atlas face, recessed inside the frame opening.
+    let tint = atlas.tint_for_slot(slot);
+    let face = atlas_face_mesh(
+        inner_hw * 2.0,
+        inner_hh * 2.0,
+        0.014,
+        atlas,
+        slot,
+        [tint[0], tint[1], tint[2], 1.0],
+    );
+    rm.merge_mesh(spec.face_mat, &face, &Mat4::IDENTITY);
+    // Thin glass cover rim strips around the opening (visible as a glossy border).
+    let gw = (inner_hw.min(inner_hh) * 0.035).clamp(0.006, 0.022);
+    let gz = 0.021;
+    let glass_rects = [
+        (
+            Vec3::new(-inner_hw, inner_hh - gw, gz),
+            Vec3::new(inner_hw, inner_hh, gz),
+        ),
+        (
+            Vec3::new(-inner_hw, -inner_hh, gz),
+            Vec3::new(inner_hw, -inner_hh + gw, gz),
+        ),
+        (
+            Vec3::new(-inner_hw, -inner_hh + gw, gz),
+            Vec3::new(-inner_hw + gw, inner_hh - gw, gz),
+        ),
+        (
+            Vec3::new(inner_hw - gw, -inner_hh + gw, gz),
+            Vec3::new(inner_hw, inner_hh - gw, gz),
+        ),
+    ];
+    for (a, b2) in glass_rects {
+        let pts = [
+            Vec3::new(a.x, a.y, gz),
+            Vec3::new(b2.x, a.y, gz),
+            Vec3::new(b2.x, b2.y, gz),
+            Vec3::new(a.x, b2.y, gz),
+        ];
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let mut gm = MeshData::default();
+        push_quad_uv(&mut gm, pts, uvs, Vec3::Z, [1.0; 4]);
+        rm.merge_mesh(spec.glass_mat, &gm, &Mat4::IDENTITY);
+    }
+    rm.finish().into_iter().collect()
+}
+
+/// Lean 32-triangle mounted frame border for prop lightboxes: outer wall,
+/// front bevel, front ring and inner reveal (no hidden back ring; the housing is
+/// directly behind it). The standalone watertight `chamfered_window_frame`
+/// builder is used where a closed frame is needed.
+fn prop_sign_frame(width: f32, height: f32, fw: f32, depth: f32, bevel: f32) -> MeshData {
+    let w = width.abs().max(0.04);
+    let h = height.abs().max(0.04);
+    let hw = w * 0.5;
+    let hh = h * 0.5;
+    let fw = fw.abs().clamp(0.008, hw.min(hh) * 0.45);
+    let ihw = (hw - fw).max(0.005);
+    let ihh = (hh - fw).max(0.005);
+    let d = depth.abs().max(0.01);
+    let front = d * 0.5;
+    let back = -d * 0.5;
+    let b = bevel.clamp(0.001, fw * 0.38).min(d * 0.35);
+    let mut m = MeshData::default();
+    let sides = [
+        (Vec3::NEG_Y, 0usize),
+        (Vec3::X, 1),
+        (Vec3::Y, 2),
+        (Vec3::NEG_X, 3),
+    ];
+    let outer = |ex: f32, ey: f32, z: f32| -> [Vec3; 4] {
+        [
+            Vec3::new(-ex, -ey, z),
+            Vec3::new(ex, -ey, z),
+            Vec3::new(ex, ey, z),
+            Vec3::new(-ex, ey, z),
+        ]
+    };
+    let ob = outer(hw, hh, back);
+    let om = outer(hw, hh, front - b);
+    let of = outer(hw - b, hh - b, front);
+    let inf = outer(ihw + b, ihh + b, front);
+    let inb = outer(ihw, ihh, back);
+    for &(n, k) in &sides {
+        let j = (k + 1) % 4;
+        let ni = -n;
+        // Outer wall.
+        push_quad_weighted(
+            &mut m,
+            [ob[k], ob[j], om[j], om[k]],
+            [n; 4],
+            n,
+        );
+        // Front outer bevel: weighted normals from outer face into +Z.
+        push_quad_weighted(
+            &mut m,
+            [om[k], om[j], of[j], of[k]],
+            [n, n, Vec3::Z, Vec3::Z],
+            n + Vec3::Z,
+        );
+        // Front ring.
+        push_quad_weighted(
+            &mut m,
+            [of[k], of[j], inf[j], inf[k]],
+            [Vec3::Z; 4],
+            Vec3::Z,
+        );
+        // Inner reveal.
+        push_quad_weighted(
+            &mut m,
+            [inf[k], inf[j], inb[j], inb[k]],
+            [ni; 4],
+            ni,
+        );
+    }
+    m.fill_missing();
+    m.recompute_tangents();
+    m
+}
+
+fn merge_panel(
+    rm: &mut SlotMeshes,
+    spec: &SignagePanelSpec,
+    atlas: &SignageAtlasLayout,
+    slot: usize,
+    xf: &Mat4,
+) {
+    for (mat, mesh) in build_signage_panel(spec, atlas, slot) {
+        rm.merge_mesh(mat, &mesh, xf);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum PropKind {
@@ -265,9 +617,12 @@ fn build_kiosk(rule: &StreetFurnitureRule) -> PropKit {
     // Base plinth and feet.
     rm.add_box(metal, Vec3::new(-1.02, 0.0, -0.58), Vec3::new(1.02, 0.14, 0.58));
     rm.add_bevel_box(metal, Vec3::new(0.0, 1.84, 0.0), Vec3::new(1.02, 0.07, 0.60), 0.03, &Mat4::IDENTITY);
-    // Front service window + glowing screen.
+    // Front service window + atlas-mapped glowing screen.
     rm.add_box(metal, Vec3::new(-0.78, 0.35, 0.50), Vec3::new(0.78, 1.64, 0.56));
-    rm.add_box(glow, Vec3::new(-0.64, 0.86, 0.56), Vec3::new(0.56, 1.52, 0.59));
+    let atlas = SignageAtlasLayout::default();
+    let tint = atlas.tint_for_slot(4);
+    let screen = atlas_face_mesh(1.20, 0.66, 0.575, &atlas, 4, [tint[0], tint[1], tint[2], 1.0]);
+    rm.merge_mesh(glow, &screen, &Mat4::from_translation(Vec3::new(-0.04, 1.19, 0.0)));
     rm.add_box(rule.wood_mat, Vec3::new(-0.82, 0.68, 0.52), Vec3::new(0.82, 0.78, 0.86));
     // Side panels, vents and canisters.
     for sx in [-0.93f32, 0.93] {
@@ -428,36 +783,41 @@ fn build_neon_sign_blade(rule: &StreetFurnitureRule) -> PropKit {
             &(Mat4::from_translation(mid) * Mat4::from_rotation_x(-ang)),
         );
     }
-    // Dark steel sign lightbox frame, vertical blade oriented perpendicular to the facade.
+    // Vertical neon blade oriented perpendicular to the facade. The two opposing
+    // atlas panels' recessed housings form the lightbox body itself.
     let zc = 1.86f32;
     let yc = 4.05f32;
     let hw = 0.13f32;
     let wd = 0.84f32;
     let hh = 1.88f32;
-    rm.add_bevel_box(metal, Vec3::new(0.0, yc, zc), Vec3::new(hw, hh, wd), 0.03, &Mat4::IDENTITY);
-    // Emissive neon face panels on both broad faces (+X / -X) with glyph texture UVs.
-    let w = wd - 0.10;
-    let h = hh - 0.10;
-    for sx in [-1.0f32, 1.0] {
-        let x = sx * (hw + 0.012);
-        let n = Vec3::new(sx, 0.0, 0.0);
-        let pts = if sx > 0.0 {
-            [
-                Vec3::new(x, yc - h, zc - w),
-                Vec3::new(x, yc - h, zc + w),
-                Vec3::new(x, yc + h, zc + w),
-                Vec3::new(x, yc + h, zc - w),
-            ]
-        } else {
-            [
-                Vec3::new(x, yc - h, zc + w),
-                Vec3::new(x, yc - h, zc - w),
-                Vec3::new(x, yc + h, zc - w),
-                Vec3::new(x, yc + h, zc + w),
-            ]
-        };
-        rm.add_quad(glow, pts, n);
-    }
+    let atlas = SignageAtlasLayout::default();
+    let panel_spec = SignagePanelSpec {
+        width_m: 2.0 * wd,
+        height_m: 2.0 * hh,
+        depth_m: 0.24,
+        frame_width_m: 0.10,
+        bevel_m: 0.022,
+        housing_mat: metal,
+        frame_mat: metal,
+        face_mat: glow,
+        glass_mat: rule.glass_mat,
+    };
+    let rot_x_pos = Mat4::from_cols(
+        Vec3::new(0.0, 0.0, -1.0).extend(0.0),
+        Vec3::Y.extend(0.0),
+        Vec3::X.extend(0.0),
+        glam::Vec4::W,
+    );
+    let rot_x_neg = Mat4::from_cols(
+        Vec3::new(0.0, 0.0, 1.0).extend(0.0),
+        Vec3::Y.extend(0.0),
+        Vec3::NEG_X.extend(0.0),
+        glam::Vec4::W,
+    );
+    let xf_pos = Mat4::from_translation(Vec3::new(hw * 1.5, yc, zc)) * rot_x_pos;
+    let xf_neg = Mat4::from_translation(Vec3::new(-hw * 1.5, yc, zc)) * rot_x_neg;
+    merge_panel(&mut rm, &panel_spec, &atlas, 0, &xf_pos);
+    merge_panel(&mut rm, &panel_spec, &atlas, 1, &xf_neg);
     // Top/bottom finial caps and conduit loop.
     rm.add_bevel_box(metal, Vec3::new(0.0, yc + hh + 0.10, zc), Vec3::new(0.18, 0.07, wd + 0.05), 0.02, &Mat4::IDENTITY);
     rm.add_cyl(metal, Vec3::new(0.0, yc + hh + 0.16, zc - 0.38), 0.028, 0.7, 5);
@@ -505,48 +865,26 @@ fn build_holo_billboard(rule: &StreetFurnitureRule) -> PropKit {
         let x1 = -hw + 0.45 + (2.0 * (hw - 0.45)) * (k as f32 + 0.5) / 7.0;
         rm.add_box(metal, Vec3::new(x0, panel_y0, -0.06), Vec3::new(x1.max(x0 + 0.06), panel_y0 + 0.08, 0.06));
     }
-    // Big emissive holographic panel double-sided with thick dark steel border frame.
-    let hw_i = hw - 0.18;
-    let hy0 = panel_y0 + 0.15;
-    let hy1 = panel_y1 - 0.15;
-    for sz in [-1.0f32, 1.0] {
-        let z = sz * 0.10;
-        let n = Vec3::new(0.0, 0.0, sz);
-        let pts = if sz > 0.0 {
-            [
-                Vec3::new(-hw_i, hy0, z),
-                Vec3::new(hw_i, hy0, z),
-                Vec3::new(hw_i, hy1, z),
-                Vec3::new(-hw_i, hy1, z),
-            ]
-        } else {
-            [
-                Vec3::new(hw_i, hy0, z),
-                Vec3::new(-hw_i, hy0, z),
-                Vec3::new(-hw_i, hy1, z),
-                Vec3::new(hw_i, hy1, z),
-            ]
-        };
-        rm.add_quad(glow, pts, n);
-        // Frame bars on each face.
-        for y in [panel_y0, panel_y1] {
-            rm.add_box(
-                metal,
-                Vec3::new(-hw, y - 0.08, z.min(0.0) - 0.10),
-                Vec3::new(hw, y + 0.08, z.max(0.0) + 0.10),
-            );
-        }
-        for x in [-hw, hw] {
-            rm.add_box(
-                metal,
-                Vec3::new(x - 0.08, panel_y0, z.min(0.0) - 0.10),
-                Vec3::new(x + 0.08, panel_y1, z.max(0.0) + 0.10),
-            );
-        }
-    }
-    // Panel backing core so it stays solid from grazing angles.
-    rm.add_box(metal, Vec3::new(-hw_i, hy0, -0.07), Vec3::new(hw_i, hy1, 0.07));
-    let _ = zc;
+    // Big atlas-mapped holographic billboard, double-sided with recessed metal
+    // housing, chamfered border frames and glass cover rims.
+    let atlas = SignageAtlasLayout::default();
+    let panel_spec = SignagePanelSpec {
+        width_m: 2.0 * hw,
+        height_m: panel_y1 - panel_y0,
+        depth_m: 0.14,
+        frame_width_m: 0.16,
+        bevel_m: 0.04,
+        housing_mat: metal,
+        frame_mat: metal,
+        face_mat: glow,
+        glass_mat: rule.glass_mat,
+    };
+    let y_mid = (panel_y0 + panel_y1) * 0.5;
+    let xf_pos = Mat4::from_translation(Vec3::new(0.0, y_mid, 0.12));
+    let xf_neg = Mat4::from_translation(Vec3::new(0.0, y_mid, -0.12)) * Mat4::from_rotation_y(PI);
+    merge_panel(&mut rm, &panel_spec, &atlas, 2, &xf_pos);
+    merge_panel(&mut rm, &panel_spec, &atlas, 3, &xf_neg);
+    let _ = (zc, PI);
     PropKit {
         kind: PropKind::HoloBillboard,
         parts: to_parts("holo_billboard", rm, &[(glow, 1.5)]),
@@ -566,9 +904,15 @@ fn build_vending_machine(rule: &StreetFurnitureRule) -> PropKit {
     rm.add_bevel_box(metal, Vec3::new(0.0, 0.10, 0.0), Vec3::new(0.56, 0.10, 0.42), 0.03, &Mat4::IDENTITY);
     rm.add_bevel_box(metal, Vec3::new(0.0, 1.12, 0.0), Vec3::new(0.52, 0.96, 0.38), 0.03, &Mat4::IDENTITY);
     rm.add_bevel_box(metal, Vec3::new(0.0, 2.20, 0.0), Vec3::new(0.56, 0.16, 0.42), 0.03, &Mat4::IDENTITY);
-    // Glowing front display and side ad panel.
+    // Glowing front display and side ad panel (atlas-mapped faces).
     rm.add_box(glass, Vec3::new(-0.36, 1.05, 0.38), Vec3::new(0.22, 1.88, 0.41));
-    rm.add_box(glow, Vec3::new(-0.20, 1.96, 0.38), Vec3::new(0.42, 2.10, 0.415));
+    let atlas = SignageAtlasLayout::default();
+    let tint = atlas.tint_for_slot(5);
+    let screen = atlas_face_mesh(0.48, 0.72, 0.416, &atlas, 5, [tint[0], tint[1], tint[2], 1.0]);
+    rm.merge_mesh(glow, &screen, &Mat4::from_translation(Vec3::new(-0.07, 1.46, 0.0)));
+    let top_tint = atlas.tint_for_slot(6);
+    let top_sign = atlas_face_mesh(0.58, 0.12, 0.416, &atlas, 6, [top_tint[0], top_tint[1], top_tint[2], 1.0]);
+    rm.merge_mesh(glow, &top_sign, &Mat4::from_translation(Vec3::new(0.11, 2.03, 0.0)));
     rm.add_box(glow, Vec3::new(-0.47, 1.28, 0.06), Vec3::new(-0.44, 1.78, 0.28));
     // Front dispensing slot, buttons and side vents.
     rm.add_box(metal, Vec3::new(-0.34, 0.46, 0.40), Vec3::new(0.28, 0.66, 0.44));
@@ -1200,4 +1544,94 @@ pub(crate) fn build_prop_kits(rule: &StreetFurnitureRule, stone_medieval: bool) 
         ));
     }
     kits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signage_atlas_layout_grid_and_sanitisation() {
+        let layout = SignageAtlasLayout::default();
+        assert_eq!((layout.atlas_cols, layout.atlas_rows), (4, 4));
+        assert_eq!(layout.panel_uvs.len(), 16);
+        assert_eq!(layout.slot_count(), 16);
+        for (i, uv) in layout.panel_uvs.iter().enumerate() {
+            assert!(uv[0] >= 0.0 && uv[0] < uv[2] && uv[2] <= 1.0);
+            assert!(uv[1] >= 0.0 && uv[1] < uv[3] && uv[3] <= 1.0);
+            // Small inset prevents mip bleeding.
+            assert!(uv[0] > 0.0 && uv[1] > 0.0);
+            let _ = i;
+        }
+        // Slot 0 top-left, slot 5 row 1 col 1.
+        let uv5 = layout.uv_for_slot(5);
+        assert!(uv5[0] >= 0.25 && uv5[0] < 0.5);
+        assert!(uv5[1] >= 0.25 && uv5[1] < 0.5);
+        // Out-of-range slots wrap deterministically.
+        assert_eq!(layout.uv_for_slot(17), layout.uv_for_slot(1));
+        // Malformed rect and non-finite tint fall back safely.
+        let broken = SignageAtlasLayout {
+            atlas_cols: 1,
+            atlas_rows: 1,
+            panel_uvs: vec![[f32::NAN, 0.0, 0.2, 0.2], [0.8, 0.1, 0.2, 0.4]],
+            emissive_tint_per_slot: vec![[1.0, f32::INFINITY, 0.5]],
+        };
+        assert_eq!(broken.uv_for_slot(0), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(broken.uv_for_slot(1), [0.0, 0.0, 1.0, 1.0]);
+        let t = broken.tint_for_slot(0);
+        assert!(t.iter().all(|v| v.is_finite()));
+        assert_eq!(t, [1.0, 1.0, 0.5]);
+    }
+
+    #[test]
+    fn signage_panel_has_housing_beveled_frame_atlas_face_and_glass() {
+        let atlas = SignageAtlasLayout::grid(4, 4, [1.0, 0.8, 0.5]);
+        let spec = SignagePanelSpec {
+            width_m: 2.4,
+            height_m: 1.2,
+            depth_m: 0.12,
+            frame_width_m: 0.10,
+            bevel_m: 0.02,
+            housing_mat: MatSlot(0),
+            frame_mat: MatSlot(1),
+            face_mat: MatSlot(2),
+            glass_mat: MatSlot(3),
+        };
+        let parts = build_signage_panel(&spec, &atlas, 5);
+        assert_eq!(parts.len(), 4, "housing, frame, emissive face and glass rim");
+        let face_uv = atlas.uv_for_slot(5);
+        let mut saw_face = false;
+        let mut saw_weighted_frame = false;
+        for (slot, mesh) in &parts {
+            assert!(mesh.is_consistent());
+            assert!(mesh.validate().is_ok(), "slot {} invalid: {:?}", slot.0, mesh.validate());
+            assert!(mesh.positions.iter().all(|p| p.iter().all(|v| v.is_finite())));
+            if *slot == MatSlot(2) {
+                saw_face = true;
+                assert_eq!(mesh.uvs.len(), 4);
+                for uv in &mesh.uvs {
+                    assert!(uv[0] >= face_uv[0] - 1e-6 && uv[0] <= face_uv[2] + 1e-6);
+                    assert!(uv[1] >= face_uv[1] - 1e-6 && uv[1] <= face_uv[3] + 1e-6);
+                }
+                // Per-slot emissive tint is carried in vertex colour RGB.
+                for c in &mesh.colors {
+                    assert!((c[0] - 1.0).abs() < 1e-4);
+                    assert!((c[1] - 0.8).abs() < 1e-4);
+                    assert!((c[2] - 0.5).abs() < 1e-4);
+                }
+                assert!(mesh.normals.iter().all(|n| n[2] > 0.99));
+            }
+            if *slot == MatSlot(1) {
+                for tri in mesh.indices.chunks_exact(3) {
+                    let n0 = Vec3::from_array(mesh.normals[tri[0] as usize]);
+                    let n1 = Vec3::from_array(mesh.normals[tri[1] as usize]);
+                    if (n0 - n1).length() > 0.5 {
+                        saw_weighted_frame = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_face);
+        assert!(saw_weighted_frame, "frame should have weighted bevel normals");
+    }
 }

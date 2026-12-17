@@ -9,3 +9,4 @@ nocturne_core = { workspace = true }
 glam = { workspace = true }
 png = { workspace = true }
 meshopt = "0.7" # W4-W6
+zune-jpeg = "0.5" # PBR photogrammetry packs ship JPEG maps as well as PNG

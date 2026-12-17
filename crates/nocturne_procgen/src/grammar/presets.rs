@@ -75,6 +75,7 @@ fn facade(
         fire_escape: false,
         external_elevator: false,
         lit_window_mat: None,
+        bevel_m: 0.035,
         wall_mat: MatSlot(wall_mat),
         trim_mat: MatSlot(trim_mat),
         window_mat: MatSlot(window_mat),

@@ -4,6 +4,7 @@
 //! jamb clearance >= 0.10 m), walkable stairs to a mezzanine gallery, sculpted furniture,
 //! `shelter_boxes`, `acoustic_portals`, lights, banner anchors and matching Rapier colliders.
 
+use super::bevel::{beveled_box, beveled_pillar};
 use super::blueprint::{ArchitectureBlueprint, FacadeRule, MatSlot};
 use super::facade::{build_hero_shell, HeroShellInfo, SlotMeshes};
 use crate::building::{DoorSpec, StairStepInfo};
@@ -50,7 +51,7 @@ fn build_door_leaf_mesh(leaf_w: f32, leaf_h: f32, leaf_t: f32, seed: u64) -> Mes
     let hw = leaf_w * 0.5;
     let center = Vec3::new(hw, leaf_h * 0.5, 0.0);
     // Slab with chamfered edges.
-    let slab = prims::bevel_box(Vec3::new(hw, leaf_h * 0.5, leaf_t * 0.5), 0.018, 1);
+    let slab = beveled_box(Vec3::new(hw, leaf_h * 0.5, leaf_t * 0.5), 0.018);
     m.merge_xf(&slab, &Mat4::from_translation(center));
     // Raised stile/rail framing on both faces and recessed panel boxes.
     let inset = 0.12f32;
@@ -59,10 +60,9 @@ fn build_door_leaf_mesh(leaf_w: f32, leaf_h: f32, leaf_t: f32, seed: u64) -> Mes
     for face in [-1.0f32, 1.0] {
         let z = face * (leaf_t * 0.5 + 0.018);
         for py in [leaf_h * 0.27, leaf_h * 0.70] {
-            let panel = prims::bevel_box(
+            let panel = beveled_box(
                 Vec3::new(panel_w * 0.5, panel_h * 0.5, 0.022),
                 0.012,
-                1,
             );
             m.merge_xf(
                 &panel,
@@ -469,12 +469,14 @@ pub(crate) fn build_grammar_hero(
     // Stoop steps in front of the door (walkable).
     let step1_top = floor_y + 0.02;
     let step1_half_y = (step1_top + 0.20) * 0.5;
-    rm.add_bevel_box(
-        facade.trim_mat,
-        Vec3::new(0.0, step1_top - step1_half_y, hz + 0.80),
+    let step1 = beveled_box(
         Vec3::new(info.clear_w * 0.5 + 1.1, step1_half_y, 0.80),
         0.04,
-        &Mat4::IDENTITY,
+    );
+    rm.merge_mesh(
+        facade.trim_mat,
+        &step1,
+        &Mat4::from_translation(Vec3::new(0.0, step1_top - step1_half_y, hz + 0.80)),
     );
     push_col(
         &mut cols,
@@ -483,12 +485,14 @@ pub(crate) fn build_grammar_hero(
     );
     let step2_top = floor_y * 0.55;
     let step2_half_y = (step2_top + 0.20) * 0.5;
-    rm.add_bevel_box(
-        facade.trim_mat,
-        Vec3::new(0.0, step2_top - step2_half_y, hz + 1.95),
+    let step2 = beveled_box(
         Vec3::new(info.clear_w * 0.5 + 1.55, step2_half_y, 0.42),
         0.04,
-        &Mat4::IDENTITY,
+    );
+    rm.merge_mesh(
+        facade.trim_mat,
+        &step2,
+        &Mat4::from_translation(Vec3::new(0.0, step2_top - step2_half_y, hz + 1.95)),
     );
     push_col(
         &mut cols,
@@ -748,9 +752,15 @@ pub(crate) fn build_grammar_hero(
             continue;
         }
         let base = Vec3::new(col_x, floor_y, cz);
-        rm.add_bevel_box(facade.trim_mat, base + Vec3::new(0.0, 0.12, 0.0), Vec3::new(0.34, 0.12, 0.34), 0.03, &Mat4::IDENTITY);
-        rm.add_bevel_box(facade.trim_mat, base + Vec3::new(0.0, 1.3, 0.0), Vec3::new(0.23, 1.18, 0.23), 0.03, &Mat4::IDENTITY);
-        rm.add_bevel_box(facade.trim_mat, base + Vec3::new(0.0, 2.52, 0.0), Vec3::new(0.36, 0.12, 0.36), 0.03, &Mat4::IDENTITY);
+        let column = beveled_pillar(
+            Vec3::new(0.24, 1.30, 0.24),
+            facade.bevel_m.clamp(0.02, 0.05),
+        );
+        rm.merge_mesh(
+            facade.trim_mat,
+            &column,
+            &Mat4::from_translation(base + Vec3::new(0.0, 1.30, 0.0)),
+        );
         push_col(
             &mut cols,
             base + Vec3::new(-0.28, 0.0, -0.28),

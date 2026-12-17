@@ -4,10 +4,13 @@
 //! theme switch: a pointed arch, a curtain-wall glass bay or a recessed window are all produced by
 //! the same aperture evaluator, and roofs follow the `RoofRule` variant.
 
+use super::bevel::{
+    beveled_cornice, beveled_viaduct_deck, chamfered_window_frame, push_quad_weighted,
+};
 use super::blueprint::{
     ApertureKind, ArchitectureBlueprint, FacadeRule, FootprintShape, MassingTier, MatSlot, RoofRule,
 };
-use crate::meshkit::core::MeshExt;
+use crate::meshkit::core::{triangulate, MeshExt};
 use crate::meshkit::prims;
 use glam::{Mat4, Vec2, Vec3};
 use nocturne_core::MeshData;
@@ -74,6 +77,16 @@ impl SlotMeshes {
 
     pub fn add_quad(&mut self, slot: MatSlot, pts: [Vec3; 4], normal: Vec3) {
         push_quad(self.role(slot), pts, normal);
+    }
+
+    pub fn add_quad_weighted(
+        &mut self,
+        slot: MatSlot,
+        pts: [Vec3; 4],
+        normals: [Vec3; 4],
+        reference: Vec3,
+    ) {
+        push_quad_weighted(self.role(slot), pts, normals, reference);
     }
 
     pub fn add_tri(&mut self, slot: MatSlot, pts: [Vec3; 3], normal: Vec3) {
@@ -477,6 +490,242 @@ impl FaceFrame {
         rm.add_quad(
             slot,
             [p(u0, y0, d0), p(u1, y0, d0), p(u1, y0, d1), p(u0, y0, d1)],
+            Vec3::NEG_Y,
+        );
+    }
+
+    /// Face-local rigid transform: local X = -side (so local +Z maps to +normal,
+    /// keeping the basis right-handed), local Y = up, local Z = outward normal.
+    fn frame_matrix(&self, u: f32, y: f32, d: f32) -> Mat4 {
+        let s = -self.side3();
+        let n = self.normal3();
+        let t = self.point(u, y, d);
+        Mat4::from_cols(
+            s.extend(0.0),
+            Vec3::Y.extend(0.0),
+            n.extend(0.0),
+            t.extend(1.0),
+        )
+    }
+
+    /// Full six-sided pier with its two exposed front vertical corners chamfered.
+    /// 20 tris (6 side quads + two hexagon caps) and smooth weighted bevel normals.
+    #[allow(clippy::too_many_arguments)]
+    fn face_box_chamfered(
+        &self,
+        rm: &mut SlotMeshes,
+        slot: MatSlot,
+        u0: f32,
+        u1: f32,
+        y0: f32,
+        y1: f32,
+        d0: f32,
+        d1: f32,
+        bevel: f32,
+    ) {
+        if u1 - u0 <= 1e-4 || y1 - y0 <= 1e-4 || d1 - d0 <= 1e-4 || bevel <= 1e-4 {
+            self.face_box(rm, slot, u0, u1, y0, y1, d0, d1);
+            return;
+        }
+        let (dl, dh) = (d0.min(d1), d0.max(d1));
+        let b = bevel.clamp(1e-4, (u1 - u0).min(dh - dl) * 0.35);
+        let cu = (u0 + u1) * 0.5;
+        let hu = (u1 - u0) * 0.5;
+        let pts2 = [
+            (cu - hu, dl),
+            (cu + hu, dl),
+            (cu + hu, dh - b),
+            (cu + hu - b, dh),
+            (cu - hu + b, dh),
+            (cu - hu, dh - b),
+        ];
+        let s = self.side3();
+        let n = self.normal3();
+        let mut edge_n = [Vec3::ZERO; 6];
+        for i in 0..6 {
+            let (ua, da) = pts2[i];
+            let (ub, db) = pts2[(i + 1) % 6];
+            let du = ub - ua;
+            let dd = db - da;
+            let len = (du * du + dd * dd).sqrt().max(1e-9);
+            let n2u = dd / len;
+            let n2d = -du / len;
+            edge_n[i] = (s * n2u + n * n2d).normalize_or_zero();
+        }
+        for i in 0..6 {
+            let j = (i + 1) % 6;
+            let (ua, da) = pts2[i];
+            let (ub, db) = pts2[j];
+            let flat = edge_n[i];
+            let (n0, n1) = if i == 2 || i == 4 {
+                (edge_n[(i + 5) % 6], edge_n[j])
+            } else {
+                (flat, flat)
+            };
+            let pts = [
+                self.point(ua, y0, da),
+                self.point(ub, y0, db),
+                self.point(ub, y1, db),
+                self.point(ua, y1, da),
+            ];
+            rm.add_quad_weighted(slot, pts, [n0, n0, n1, n1], flat);
+        }
+        let poly: Vec<Vec2> = pts2.iter().map(|&(u, d)| Vec2::new(u, d)).collect();
+        let tris = triangulate(&poly);
+        for (yy, capn) in [(y0, Vec3::NEG_Y), (y1, Vec3::Y)] {
+            for tri in &tris {
+                let (a, b2, c) = (pts2[tri[0]], pts2[tri[1]], pts2[tri[2]]);
+                rm.add_tri(
+                    slot,
+                    [
+                        self.point(a.0, yy, a.1),
+                        self.point(b2.0, yy, b2.1),
+                        self.point(c.0, yy, c.1),
+                    ],
+                    capn,
+                );
+            }
+        }
+    }
+
+    /// Protruding vertical fin with its two exposed front corners chamfered
+    /// (10 tris vs 6 un-beveled; open back/top/bottom hidden in the wall).
+    #[allow(clippy::too_many_arguments)]
+    fn face_vert_fin_chamfered(
+        &self,
+        rm: &mut SlotMeshes,
+        slot: MatSlot,
+        u0: f32,
+        u1: f32,
+        y0: f32,
+        y1: f32,
+        d0: f32,
+        d1: f32,
+        bevel: f32,
+    ) {
+        if u1 - u0 <= 1e-4 || y1 - y0 <= 1e-4 || d1 - d0 <= 1e-4 || bevel <= 1e-4 {
+            self.face_vert_fin(rm, slot, u0, u1, y0, y1, d0, d1);
+            return;
+        }
+        let b = bevel.clamp(1e-4, (u1 - u0).min(d1 - d0) * 0.40);
+        let n = self.normal3();
+        let s = self.side3();
+        let p = |u: f32, y: f32, d: f32| self.point(u, y, d);
+        rm.add_quad(
+            slot,
+            [
+                p(u0 + b, y0, d1),
+                p(u1 - b, y0, d1),
+                p(u1 - b, y1, d1),
+                p(u0 + b, y1, d1),
+            ],
+            n,
+        );
+        rm.add_quad_weighted(
+            slot,
+            [
+                p(u1 - b, y0, d1),
+                p(u1, y0, d1 - b),
+                p(u1, y1, d1 - b),
+                p(u1 - b, y1, d1),
+            ],
+            [n, s, s, n],
+            n + s,
+        );
+        rm.add_quad_weighted(
+            slot,
+            [
+                p(u0, y0, d1 - b),
+                p(u0 + b, y0, d1),
+                p(u0 + b, y1, d1),
+                p(u0, y1, d1 - b),
+            ],
+            [-s, n, n, -s],
+            n - s,
+        );
+        rm.add_quad(
+            slot,
+            [
+                p(u1, y0, d0),
+                p(u1, y1, d0),
+                p(u1, y1, d1 - b),
+                p(u1, y0, d1 - b),
+            ],
+            s,
+        );
+        rm.add_quad(
+            slot,
+            [
+                p(u0, y0, d0),
+                p(u0, y0, d1 - b),
+                p(u0, y1, d1 - b),
+                p(u0, y1, d0),
+            ],
+            -s,
+        );
+    }
+
+    /// Projecting slab / cornice with its exposed top-front edge chamfered
+    /// (8 tris vs 6 un-beveled, with weighted normals across the bevel strip).
+    #[allow(clippy::too_many_arguments)]
+    fn face_horiz_bar_chamfered(
+        &self,
+        rm: &mut SlotMeshes,
+        slot: MatSlot,
+        u0: f32,
+        u1: f32,
+        y0: f32,
+        y1: f32,
+        d0: f32,
+        d1: f32,
+        bevel: f32,
+    ) {
+        if u1 - u0 <= 1e-4 || y1 - y0 <= 1e-4 || d1 - d0 <= 1e-4 || bevel <= 1e-4 {
+            self.face_horiz_bar(rm, slot, u0, u1, y0, y1, d0, d1);
+            return;
+        }
+        let b = bevel.clamp(1e-4, (y1 - y0).min(d1 - d0) * 0.40);
+        let p = |u: f32, y: f32, d: f32| self.point(u, y, d);
+        let n = self.normal3();
+        rm.add_quad(
+            slot,
+            [
+                p(u0, y0, d1),
+                p(u1, y0, d1),
+                p(u1, y1 - b, d1),
+                p(u0, y1 - b, d1),
+            ],
+            n,
+        );
+        rm.add_quad_weighted(
+            slot,
+            [
+                p(u0, y1 - b, d1),
+                p(u1, y1 - b, d1),
+                p(u1, y1, d1 - b),
+                p(u0, y1, d1 - b),
+            ],
+            [n, n, Vec3::Y, Vec3::Y],
+            n + Vec3::Y,
+        );
+        rm.add_quad(
+            slot,
+            [
+                p(u0, y1, d0),
+                p(u0, y1, d1 - b),
+                p(u1, y1, d1 - b),
+                p(u1, y1, d0),
+            ],
+            Vec3::Y,
+        );
+        rm.add_quad(
+            slot,
+            [
+                p(u0, y0, d0),
+                p(u1, y0, d0),
+                p(u1, y0, d1),
+                p(u0, y0, d1),
+            ],
             Vec3::NEG_Y,
         );
     }
@@ -1047,6 +1296,7 @@ fn build_recessed_curtain_facade(
     let glass = facade.window_mat;
     let lit_glass = facade.lit_window_mat.unwrap_or(glass);
     let accent = facade.accent_mat;
+    let bevel = facade.bevel_m.clamp(0.0, 0.12);
 
     let recess = facade.window_recess_m.clamp(0.30, 0.60);
     let fin_d = facade.fin_depth_m.clamp(0.32, 0.72);
@@ -1401,7 +1651,21 @@ fn build_recessed_curtain_facade(
         let fw = if is_corner { pier_w * 1.45 } else { pier_w * 0.82 };
         let fd = if is_corner { fin_d + taper.max(0.0) * 0.35 } else { fin_d * 0.84 };
         let mat = if is_corner || balc_d > 0.15 { wall } else { trim };
-        frame.face_vert_fin(rm, mat, u - fw * 0.5, u + fw * 0.5, y_start, y_start + height, fin_back, fd);
+        if is_corner && bevel > 1e-4 {
+            frame.face_vert_fin_chamfered(
+                rm,
+                mat,
+                u - fw * 0.5,
+                u + fw * 0.5,
+                y_start,
+                y_start + height,
+                fin_back,
+                fd,
+                bevel,
+            );
+        } else {
+            frame.face_vert_fin(rm, mat, u - fw * 0.5, u + fw * 0.5, y_start, y_start + height, fin_back, fd);
+        }
         if is_corner {
             // Exposed dark steel H-beam flange strips wrapping the corner pier (bold H-profile
             // silhouette; rivets/brushing come from the 1024 IndustrialSteel normal map).
@@ -1604,7 +1868,21 @@ fn build_recessed_curtain_facade(
     // ---- 9) Deep layered tier cornice & shadow reveal ----
     let ch = facade.cornice_height_m.max(0.32);
     let co = facade.cornice_outset_m.max(spandrel_d + 0.10);
-    frame.face_horiz_bar(rm, trim, -width * 0.5 - co * 0.30, width * 0.5 + co * 0.30, y_start + height - ch, y_start + height, -0.10, co);
+    if bevel > 1e-4 {
+        frame.face_horiz_bar_chamfered(
+            rm,
+            trim,
+            -width * 0.5 - co * 0.30,
+            width * 0.5 + co * 0.30,
+            y_start + height - ch,
+            y_start + height,
+            -0.10,
+            co,
+            bevel.min(ch * 0.35),
+        );
+    } else {
+        frame.face_horiz_bar(rm, trim, -width * 0.5 - co * 0.30, width * 0.5 + co * 0.30, y_start + height - ch, y_start + height, -0.10, co);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1651,6 +1929,7 @@ fn build_facade_side(
     let pier_d = facade.pier_depth_m.max(0.02);
     let wall = facade.wall_mat;
     let trim = facade.trim_mat;
+    let bevel = facade.bevel_m.clamp(0.0, 0.12);
     let _ = seed;
 
     // Base course / plinth band around the tier (cheap raised band).
@@ -1908,7 +2187,21 @@ fn build_facade_side(
         let u = if p == 0 { -width * 0.5 } else { width * 0.5 };
         let pw = if p == 0 || p == bays { pier_w * 1.05 } else { pier_w * 0.80 };
         let d = if is_ground { pier_d + 0.12 } else { pier_d };
-        frame.face_box(rm, trim, u - pw * 0.5, u + pw * 0.5, y_start, y_start + height, 0.0, d);
+        if bevel > 1e-4 {
+            frame.face_box_chamfered(
+                rm,
+                trim,
+                u - pw * 0.5,
+                u + pw * 0.5,
+                y_start,
+                y_start + height,
+                0.0,
+                d,
+                bevel.min(pw * 0.30),
+            );
+        } else {
+            frame.face_box(rm, trim, u - pw * 0.5, u + pw * 0.5, y_start, y_start + height, 0.0, d);
+        }
     }
 
     // Buttresses on gothic / heavy masonry ground storeys.
@@ -3126,10 +3419,17 @@ pub(crate) fn build_hero_shell(
                         let ym = oy0 + (oy1 - oy0) * r as f32 / rows as f32;
                         add_face_solid_box(rm, trim, frame, ou0, ou1, ym - 0.04, ym + 0.04, -0.26, -0.14);
                     }
-                    add_face_solid_box(rm, trim, frame, ou0 - 0.10, ou0, oy0, oy1, -0.02, 0.14);
-                    add_face_solid_box(rm, trim, frame, ou1, ou1 + 0.10, oy0, oy1, -0.02, 0.14);
+                    let fw = 0.11f32;
+                    let frame_m = chamfered_window_frame(
+                        (ou1 - ou0) + fw * 2.0,
+                        (oy1 - oy0) + fw * 2.0,
+                        fw,
+                        0.20,
+                        facade.bevel_m.clamp(0.008, 0.035),
+                    );
+                    let xf = frame.frame_matrix(cu, (oy0 + oy1) * 0.5, 0.04);
+                    rm.merge_mesh(trim, &frame_m, &xf);
                     add_face_solid_box(rm, trim, frame, ou0 - 0.16, ou1 + 0.16, oy0 - 0.12, oy0, -0.02, 0.24);
-                    add_face_solid_box(rm, trim, frame, ou0 - 0.12, ou1 + 0.12, oy1, oy1 + 0.10, -0.02, 0.18);
                     // Interior recessed stone window embrasure (carved inner sill, lintel & splayed jambs).
                     add_face_solid_box(rm, trim, frame, ou0 - 0.12, ou0, oy0, oy1, -wt - 0.08, -0.24);
                     add_face_solid_box(rm, trim, frame, ou1, ou1 + 0.12, oy0, oy1, -wt - 0.08, -0.24);
@@ -3193,30 +3493,27 @@ pub(crate) fn build_hero_shell(
             -0.01,
             facade.pier_depth_m.max(0.10) + 0.08,
         );
-        // Cornice.
+        // Cornice: two stacked beveled moldings catching the rim light.
         let ch = facade.cornice_height_m.max(0.22);
         let co = facade.cornice_outset_m.max(0.15);
-        add_face_solid_box(
-            rm,
-            trim,
-            frame,
-            -w * 0.5 - co,
-            w * 0.5 + co,
-            wall_height - ch * 0.55,
-            wall_height,
-            0.0,
-            co,
+        let bevel = facade.bevel_m.clamp(0.012, 0.06);
+        let upper = beveled_cornice(
+            Vec3::new(w * 0.5 + co, ch * 0.55 * 0.5, co * 0.5),
+            bevel.min(ch * 0.12),
         );
-        add_face_solid_box(
-            rm,
+        rm.merge_mesh(
             trim,
-            frame,
-            -w * 0.5 - co * 0.5,
-            w * 0.5 + co * 0.5,
-            wall_height - ch,
-            wall_height - ch * 0.55,
-            0.0,
-            co * 0.55,
+            &upper,
+            &frame.frame_matrix(0.0, wall_height - ch * 0.55 * 0.5, co * 0.5),
+        );
+        let lower = beveled_cornice(
+            Vec3::new(w * 0.5 + co * 0.5, ch * 0.45 * 0.5, co * 0.55 * 0.5),
+            bevel.min(ch * 0.10),
+        );
+        rm.merge_mesh(
+            trim,
+            &lower,
+            &frame.frame_matrix(0.0, wall_height - ch * 0.775, co * 0.55 * 0.5),
         );
         // Buttresses for gothic facades.
         if facade.buttress_depth_m > 0.10 {
@@ -3358,7 +3655,8 @@ pub(crate) fn build_bridge_meshes(
     match kind {
         super::blueprint::BridgeKind::Skybridge => {
             // Deck slab + inset walking surface.
-            rm.add_bevel_box(trim, Vec3::new(0.0, -thick * 0.5, 0.0), Vec3::new(half, thick * 0.5, hw), 0.04, &Mat4::IDENTITY);
+            let deck_mesh = beveled_viaduct_deck(Vec3::new(half, thick * 0.5, hw), 0.04);
+            rm.merge_mesh(trim, &deck_mesh, &Mat4::IDENTITY);
             rm.add_box(material, Vec3::new(-half + 0.25, 0.0, -hw + 0.25), Vec3::new(half - 0.25, 0.025, hw - 0.25));
             // Glowing lane strips + underside neon.
             for sz in [-hw + 0.45f32, hw - 0.45] {
@@ -3421,7 +3719,8 @@ pub(crate) fn build_bridge_meshes(
         super::blueprint::BridgeKind::StoneViaduct => {
             let elev = elevation.max(4.0);
             // Stone deck + parapets.
-            rm.add_bevel_box(material, Vec3::new(0.0, -thick * 0.5, 0.0), Vec3::new(half, thick * 0.5, hw), 0.05, &Mat4::IDENTITY);
+            let deck_mesh = beveled_viaduct_deck(Vec3::new(half, thick * 0.5, hw), 0.05);
+            rm.merge_mesh(material, &deck_mesh, &Mat4::IDENTITY);
             rm.add_box(trim, Vec3::new(-half, 0.0, -hw + 0.25), Vec3::new(half, 0.035, hw - 0.25));
             for sz in [-hw, hw] {
                 let z = sz;

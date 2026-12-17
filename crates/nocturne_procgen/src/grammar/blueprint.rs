@@ -92,6 +92,9 @@ pub struct FacadeRule {
     pub external_elevator: bool,
     /// Optional recessed interior lit-window slot for selective 15-20% illuminated rooms.
     pub lit_window_mat: Option<MatSlot>,
+    /// Edge chamfer/bevel width in metres applied to structural corners, piers,
+    /// cornices and frames. 0 disables beveling (cheapest geometry).
+    pub bevel_m: f32,
     pub wall_mat: MatSlot,
     pub trim_mat: MatSlot,
     pub window_mat: MatSlot,

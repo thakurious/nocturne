@@ -11,6 +11,7 @@ mod image;
 mod json;
 mod lod; // W4-W6
 mod ops;
+mod pbr_pack;
 
 pub use error::AssetError;
 pub use glb::{
@@ -26,3 +27,6 @@ pub use ops::{
 };
 pub use ops::{parse_events_json, parse_parts_pose_json, ClipMoment, EventClip, EventClips, PartPoseSpec, PartsPoseMap}; // W4-W3
 pub use lod::{build_lods, LodLevel, LodSettings}; // W4-W6
+pub use pbr_pack::{
+    load_pbr_pack, PbrTexturePack, DEFAULT_PBR_RESOLUTION, DEFAULT_PBR_ROUGHNESS,
+};

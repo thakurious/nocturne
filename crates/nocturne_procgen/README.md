@@ -17,7 +17,7 @@ No game-specific layouts, material recipes or models live here; games build thos
 - `src/building.rs`: multi-story enterable buildings (`BuildingArchetype`, `BuildingSpec`, `DoorSpec`, `StairStepInfo`, `BuildingMeshes`, `build_building`, `build_wfc_ruined_keep`) with grounded foundation skirts, punched door/window openings, walkable stairs with stairwell cutouts, Rapier-ready revolute doors, shelter AABBs, acoustic portals, colliders, light anchors and WFC-driven watchtower/ruined keep variants.
 - `src/settlement.rs`: terrain-conforming settlements for any height query (`SettlementKind`, `SettlementSpec`, `RoadStrip`, `PlacedBuilding`, `Settlement`, `generate_settlement`) with curved cobblestone roads, plaza + well, slope-aware grounded buildings (no floating corners or overlapping footprints), perimeter walls, gate arch, lantern posts, banners and scatter props.
 - `src/texgen/graph.rs`: composable data-driven PBR material graph (`PatternLayer`, `WearLayer`, `MaterialBlueprint`, `MaterialTextureSet`, `synthesize_material`) with tileable albedo/normal/ORM and optional emissive masks for windows and neon signage.
-- `src/grammar/mod.rs`: universal blueprint-over-grammar architectural engine: `blueprint` (theme-agnostic `SiteBlueprint`, `ArchitectureBlueprint`, `FacadeRule`, `MassingTier`, `RoofRule`, `DistrictRule`, rules for walls/landmarks/bridges/furniture), `facade` (data-driven facades, pointed arches, rose windows, roofs, bridges), `building` (enterable hero interiors with fixed jamb clearance), `props` (detail street furniture / ruined arches / watchtowers), `city` (instancing, terrain-conforming streets/plazas/walls, colliders, lights, banners, waypoints) and `presets` (500 m cyberpunk metropolis, 500 m fantasy kingdom, 100 m ruined arena blueprints + material palettes).
+- `src/grammar/mod.rs`: universal blueprint-over-grammar architectural engine: `blueprint` (theme-agnostic `SiteBlueprint`, `ArchitectureBlueprint`, `FacadeRule` with `bevel_m`, `MassingTier`, `RoofRule`, `DistrictRule`, rules for walls/landmarks/bridges/furniture), `bevel` (watertight chamfered `beveled_box`, `beveled_pillar`, `beveled_cornice`, `beveled_viaduct_deck`, `chamfered_window_frame` with weighted bevel normals), `facade` (data-driven facades, beveled corner fins/piers/cornices/window frames, pointed arches, rose windows, roofs, bridges), `building` (enterable hero interiors with fixed jamb clearance), `props` (detail street furniture / ruined arches / watchtowers plus the `SignageAtlasLayout` UV-region contract and `build_signage_panel` housing + beveled frame + emissive atlas face + glass rim), `city` (instancing, terrain-conforming streets/plazas/walls, colliders, lights, banners, waypoints) and `presets` (500 m cyberpunk metropolis, 500 m fantasy kingdom, 100 m ruined arena blueprints + material palettes).
 - `src/types.rs`: generic level contract (`LevelGenParams`, `LevelDesc`, `NamedMesh`, `MaterialDef`, `StaticProp`, `ScatterBatch`, `PropKind`, `PropDef`, `LightDef`, `PartLibrary`, `WaterVolume`).
 - `src/lib.rs`: re-exports all `types`.
 
@@ -85,6 +85,14 @@ No game-specific layouts, material recipes or models live here; games build thos
 | `FacadeRule` | `pub struct FacadeRule` | Facade rhythm/aperture rule (bays, piers, aperture kind, recess, mullions, cornice, balconies, buttresses, conduits, trim). |
 | `MassingTier` | `pub struct MassingTier` | One massing tier (footprint scale, height, stories, taper, cantilever, footprint shape). |
 | `RoofRule` | `pub enum RoofRule` | Roof silhouette vocabulary (parapet, gable, gothic spire, stepped crown, dome, mechanical rooftop, battlement). |
+| `beveled_box` | `pub fn beveled_box(half: Vec3, bevel: f32) -> MeshData` | Watertight full-edge chamfered box (44 tris) with weighted smooth bevel strip normals. |
+| `beveled_pillar` | `pub fn beveled_pillar(half: Vec3, bevel: f32) -> MeshData` | Chamfered octagonal shaft plus plinth/capital (52 tris, 1.44x a 3-box pillar). |
+| `beveled_cornice` | `pub fn beveled_cornice(half: Vec3, bevel: f32) -> MeshData` | Horizontal cornice molding with front-top bevel (16 tris, 1.33x box). |
+| `beveled_viaduct_deck` | `pub fn beveled_viaduct_deck(half: Vec3, bevel: f32) -> MeshData` | Viaduct/bridge deck slab with both top outer edges chamfered (20 tris). |
+| `chamfered_window_frame` | `pub fn chamfered_window_frame(width: f32, height: f32, frame_w: f32, depth: f32, bevel: f32) -> MeshData` | Watertight rectangular window/sign frame with front outer+inner rim bevels (48 tris vs 32 plain, 1.5x). |
+| `SignageAtlasLayout` | `pub struct SignageAtlasLayout` | Generic UV-region contract (`atlas_cols`, `atlas_rows`, `panel_uvs`, `emissive_tint_per_slot`) for artist-authored signage atlases. |
+| `SignagePanelSpec` | `pub struct SignagePanelSpec` | Material slots and dimensions for a mounted signage panel. |
+| `build_signage_panel` | `pub fn build_signage_panel(spec: &SignagePanelSpec, atlas: &SignageAtlasLayout, slot: usize) -> Vec<(MatSlot, MeshData)>` | Build local-space housing, beveled frame, atlas-mapped emissive face and glass rim meshes for one signage slot. |
 | `DistrictRule` | `pub struct DistrictRule` | Radial district zoning rule (density, height scale, archetypes, walkways, prop density, lighting). |
 | `SynthesizedCity` | `pub struct SynthesizedCity` | Complete instancing-ready city output (`kit_meshes`, `instances`, `unique_meshes`, `hero_enterables`, colliders, lights, banners, waypoints, placements). |
 | `KitMesh` | `pub struct KitMesh` | Reusable single-material modular mesh tagged with `MatSlot` and local AABB for GPU instancing. |
@@ -106,7 +114,9 @@ No game-specific layouts, material recipes or models live here; games build thos
   stairs and shelter AABBs, terrain-conforming settlements on sloped hills (zero floating/overlapping buildings) and
   a Rapier `Revolute`-hinged door swing, plus W7-1C acceptance tests for the composable material graph, deterministic
   500 m cyberpunk/fantasy city synthesis with zero overlaps/floating foundations, Rapier walkability across curb,
-  plaza, stairs and enterable doorways, and the 100 m gothic sanctuary arena.
+  plaza, stairs and enterable doorways, and the 100 m gothic sanctuary arena. Track B4 adds `grammar::bevel::tests`
+  (watertight closed shells, valid outward normals/tangents, 1.6x structural pier/frame triangle budgets) and
+  `grammar::props::tests` (signage atlas grid/UV sanitisation + panel housing/frame/emissive/glass contract).
 - `nice -n 10 cargo run --release -p nocturne_samples --example gen_level` — generic terrain + meshkit + scatter +
   PBR texture sample using only this crate (see `docs/ENGINE_GUIDE.md`).
 - `flock /data/nocturne/target/gpu.lock nice -n 10 cargo run --release -p nocturne_procgen --example settlement_showcase`
@@ -121,3 +131,4 @@ No game-specific layouts, material recipes or models live here; games build thos
 - No skeletal rigs, skinning, morph targets, UV unwrap or boolean mesh operations.
 - Texture synthesis is CPU-only and tileable; sizes 256 to 2048 work but larger sizes cost seconds at startup.
 - Mesh kit output is static meshes with baked vertex colour/AO; animation is the game's responsibility.
+- Signage atlases are an external showcase asset: the crate provides the UV-region contract and panel mesh builder, while authored 2048x2048 PNG sheets live outside git under `/data/nocturne-scratch/w9-city-b4/signage/` (generated by `tools/generate_signage_atlas.py`). The engine has no transparent glass pass yet, so the glass cover is modeled as a narrow glossy rim rather than an occluding quad.
