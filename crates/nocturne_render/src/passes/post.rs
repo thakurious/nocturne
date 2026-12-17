@@ -11,9 +11,10 @@
 
 use super::*;
 use crate::layouts::{depth_tex, filtering_sampler, float_tex};
-use crate::settings::{RenderSettings, Tonemapper};
+use crate::settings::{RenderSettings, Tonemapper, COLOR_LUT_BYTES, COLOR_LUT_SIZE};
 use crate::shader;
 use bytemuck::{Pod, Zeroable};
+use wgpu::util::DeviceExt;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -30,6 +31,8 @@ struct PostParams {
     grade: [f32; 4],
     bloomp: [f32; 4],
     misc: [f32; 4],
+    tone_shadow: [f32; 4],
+    tone_highlight: [f32; 4],
 }
 
 #[repr(C)]
@@ -80,6 +83,9 @@ pub struct PostPass {
     bloom_ready: bool,
     black: wgpu::Texture,
     black_view: wgpu::TextureView,
+    /// Hardware-sampled 16^3 Rgba8Unorm colour-grading LUT (initially exact identity).
+    _lut_tex: wgpu::Texture,
+    lut_view: wgpu::TextureView,
     // metering
     meter_layout: wgpu::BindGroupLayout,
     meter_pipe: wgpu::ComputePipeline,
@@ -127,7 +133,7 @@ pub fn bloom_norm(levels: u32) -> f32 {
 }
 
 impl PostPass {
-    pub fn new(device: &wgpu::Device, _layouts: &BindLayouts) -> Self {
+    pub fn new(device: &wgpu::Device, _queue: &wgpu::Queue, _layouts: &BindLayouts) -> Self {
         let f = wgpu::ShaderStages::FRAGMENT;
         let d2 = wgpu::TextureViewDimension::D2;
         let private_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -141,6 +147,7 @@ impl PostPass {
                 float_tex(4, f, d2),
                 float_tex(5, f, d2),
                 uniform_entry(6, f),
+                float_tex(7, f, wgpu::TextureViewDimension::D3),
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -181,6 +188,20 @@ impl PostPass {
         let pipe_up = fullscreen_pipeline(device, "bloom up", &bloom_module, &bloom_pl, "fs_up", BLOOM_FORMAT, Some(wgpu::BlendState { color: add, alpha: add }));
         let black = simple_2d_texture(device, "bloom off (black)", (1, 1), BLOOM_FORMAT, wgpu::TextureUsages::TEXTURE_BINDING);
         let black_view = black.create_view(&Default::default());
+        let identity_lut = crate::settings::color_lut_preset_bytes(crate::settings::ColorLutPreset::Neutral);
+        let lut_desc = wgpu::TextureDescriptor {
+            label: Some("color grade LUT (16^3)"),
+            size: wgpu::Extent3d { width: COLOR_LUT_SIZE, height: COLOR_LUT_SIZE, depth_or_array_layers: COLOR_LUT_SIZE },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D3),
+        };
+        let lut_tex = device.create_texture_with_data(_queue, &lut_desc, wgpu::util::TextureDataOrder::LayerMajor, &identity_lut);
+        let lut_view = lut_tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D3), ..Default::default() });
 
         // metering
         let c = wgpu::ShaderStages::COMPUTE;
@@ -219,6 +240,8 @@ impl PostPass {
             bloom_ready: false,
             black,
             black_view,
+            _lut_tex: lut_tex,
+            lut_view,
             meter_layout,
             meter_pipe,
             meter_params,
@@ -228,6 +251,22 @@ impl PostPass {
             latest: None,
             metered_frames: 0,
         }
+    }
+
+    /// Replace the 16^3 colour-grading LUT (Rgba8Unorm, x = red, y = green, z = blue, x fastest). The pass owns a
+    /// single LUT texture so the bind group view identity never changes and no per-frame bind group rebuild is needed.
+    pub fn set_color_lut(&self, queue: &wgpu::Queue, data: &[u8; COLOR_LUT_BYTES]) {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self._lut_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(COLOR_LUT_SIZE * 4), rows_per_image: Some(COLOR_LUT_SIZE) },
+            wgpu::Extent3d { width: COLOR_LUT_SIZE, height: COLOR_LUT_SIZE, depth_or_array_layers: COLOR_LUT_SIZE },
+        );
     }
 
     fn pipeline(&mut self, device: &wgpu::Device, layouts: &BindLayouts, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
@@ -447,12 +486,15 @@ impl PostPass {
         }
 
         let st = &ctx.settings.post;
+        let cg = &st.color_grade;
         let bloom_on = self.bloom_ready;
         let levels = self.bloom.as_ref().map_or(1, |b| b.levels);
         let pp = PostParams {
             grade: [st.contrast, st.saturation, st.vignette, st.grain],
             bloomp: [if bloom_on { st.bloom_strength } else { 0.0 }, bloom_norm(levels), 0.0, 0.0],
-            misc: [ctx.settings.sharpen, tonemapper_id(st.tonemapper), 0.0, 0.0],
+            misc: [ctx.settings.sharpen, tonemapper_id(st.tonemapper), cg.lut_strength.clamp(0.0, 1.0), cg.halation.max(0.0)],
+            tone_shadow: [cg.split_tone_shadow[0], cg.split_tone_shadow[1], cg.split_tone_shadow[2], 0.0],
+            tone_highlight: [cg.split_tone_highlight[0], cg.split_tone_highlight[1], cg.split_tone_highlight[2], 0.0],
         };
         ctx.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&pp));
         let bloom_view = if bloom_on { &self.bloom.as_ref().unwrap().views[0] } else { &self.black_view };
@@ -468,6 +510,7 @@ impl PostPass {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&t.velocity.view) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(bloom_view) },
                 wgpu::BindGroupEntry { binding: 6, resource: self.params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&self.lut_view) },
             ],
         });
         let pipeline = self.pipeline(ctx.device, ctx.layouts, format).clone();

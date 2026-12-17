@@ -38,7 +38,7 @@ pub use nocturne_trace;
 pub use gpu::{create_device, create_device_with, create_instance, Gpu, GpuCapabilities};
 pub use renderer::{FrameStats, Renderer};
 pub use resources::{DynamicMeshPool, DynamicMeshPoolStats, ImportedMaterialDesc};
-pub use settings::{DebugView, Level, MaterialSettings, PostSettings, QualityPreset, RenderSettings, ShadowSettings, Tonemapper, Upscaler};
+pub use settings::{ColorGrade, ColorLutPreset, DebugView, Level, MaterialSettings, PostSettings, QualityPreset, RenderSettings, ShadowSettings, Tonemapper, Upscaler, COLOR_LUT_BYTES, COLOR_LUT_SIZE};
 pub use skinning::{DualQuatGpu, SkinnedInstance, SkinnedMeshData, SkinnedMeshId, TrailRibbon, TrailVertex}; // W7-1A
 pub use timing::{pass_names, PassStat};
 pub use types::*;

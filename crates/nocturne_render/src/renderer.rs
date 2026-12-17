@@ -167,7 +167,7 @@ impl Renderer {
         let ssr = SsrPass::new(&device);
         materials.set_tracks_view(&device, &layouts.material, tracks.track_view().clone());
         let taa = TaaPass::new(&device);
-        let post = PostPass::new(&device, &layouts);
+        let post = PostPass::new(&device, &queue, &layouts);
         let ui = UiPass::new(&device, &queue);
         let timer = PassTimer::new(&device, gpu.timestamps, gpu.timestamp_period_ns);
         Self {
@@ -512,6 +512,20 @@ impl Renderer {
     /// The currently installed weather state.
     pub fn weather(&self) -> &WeatherState {
         &self.weather
+    }
+
+    /// Upload a custom 16x16x16 `Rgba8Unorm` colour-grading LUT (x = red, y = green, z = blue, x fastest). Values
+    /// are display-referred sRGB-encoded bytes applied after tonemapping when `PostSettings::color_grade.lut_strength`
+    /// is greater than zero. The renderer keeps one LUT texture, so calling this replaces the previous table.
+    pub fn set_color_lut(&mut self, data: &[u8; crate::settings::COLOR_LUT_BYTES]) {
+        self.post.set_color_lut(&self.queue, data);
+    }
+
+    /// Upload one of the built-in procedural filmic colour-grading LUT presets (`Neutral`, `CyberpunkNoir`,
+    /// `GoldenKingdom`, `SoulsAshen`). Pair with `PostSettings::color_grade.lut_strength` > 0 to opt in.
+    pub fn set_color_lut_preset(&mut self, preset: crate::settings::ColorLutPreset) {
+        let data = crate::settings::color_lut_preset_bytes(preset);
+        self.post.set_color_lut(&self.queue, &data);
     }
 
     /// Install the multiplicative seasonal foliage/grass tint (linear RGB). Default is `[1.0, 1.0, 1.0]`

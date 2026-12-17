@@ -148,6 +148,60 @@ pub enum Upscaler {
     Spatial = 1,
 }
 
+/// Resolution of the hardware-sampled 3D colour-grading LUT (N x N x N, `Rgba8Unorm`).
+pub const COLOR_LUT_SIZE: u32 = 16;
+/// Byte length of an `[R,G,B,A]` 16x16x16 colour LUT upload.
+pub const COLOR_LUT_BYTES: usize = 16 * 16 * 16 * 4;
+
+/// Built-in procedural filmic colour-grading LUT presets (all applied after tonemapping in display-referred
+/// sRGB-encoded space; `Neutral` is an exact identity LUT).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ColorLutPreset {
+    /// Bit-exact identity (matches disabling the LUT within 1 LSB).
+    Neutral,
+    /// Deep teal-indigo shadows, clean neutral midtones, electric magenta/cyan/amber highlights preserved.
+    CyberpunkNoir,
+    /// Warm sunlit golden highlights, cool slate-blue shadows, rich filmic contrast.
+    GoldenKingdom,
+    /// Brooding desaturated slate-silver with warm ember-gold highlights.
+    SoulsAshen,
+}
+
+impl ColorLutPreset {
+    pub const ALL: [ColorLutPreset; 4] = [Self::Neutral, Self::CyberpunkNoir, Self::GoldenKingdom, Self::SoulsAshen];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Neutral => "neutral",
+            Self::CyberpunkNoir => "cyberpunk_noir",
+            Self::GoldenKingdom => "golden_kingdom",
+            Self::SoulsAshen => "souls_ashen",
+        }
+    }
+}
+
+/// Generic filmic display-referred colour grade applied after the display transform (tonemapper).
+/// Defaults are a pure identity: `lut_strength = 0`, zero split-tone offsets, no halation, so existing scenes are
+/// bit-identical unless the caller opts in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorGrade {
+    /// Blend strength of the 3D colour LUT in `[0, 1]` (0 = off, 1 = full LUT output). Opt in after uploading a LUT
+    /// with `Renderer::set_color_lut` or selecting a built-in `ColorLutPreset`.
+    pub lut_strength: f32,
+    /// Additive RGB split-tone offset applied to shadows in display-encoded space (`[0, 0, 0]` = neutral).
+    pub split_tone_shadow: [f32; 3],
+    /// Additive RGB split-tone offset applied to highlights in display-encoded space (`[0, 0, 0]` = neutral).
+    pub split_tone_highlight: [f32; 3],
+    /// Warm red-orange highlight halation sampled from the bloom pyramid (0 = off; typical 0.05..0.2). Requires the
+    /// bloom pyramid to be enabled (`RenderSettings::bloom` and `PostSettings::bloom_strength > 0`).
+    pub halation: f32,
+}
+
+impl Default for ColorGrade {
+    fn default() -> Self {
+        Self { lut_strength: 0.0, split_tone_shadow: [0.0; 3], split_tone_highlight: [0.0; 3], halation: 0.0 }
+    }
+}
+
 /// Final composite look. Defaults are a restrained, photographic grade (slight contrast, no oversaturation).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PostSettings {
@@ -162,12 +216,150 @@ pub struct PostSettings {
     pub contrast: f32,
     /// Saturation after the display transform (1 = identity).
     pub saturation: f32,
+    /// Optional filmic 3D LUT / split-tone / halation polish (default identity = zero change).
+    pub color_grade: ColorGrade,
 }
 
 impl Default for PostSettings {
     fn default() -> Self {
-        Self { tonemapper: Tonemapper::AgX, bloom_strength: 0.06, vignette: 0.18, grain: 0.012, contrast: 1.14, saturation: 1.10 }
+        Self {
+            tonemapper: Tonemapper::AgX,
+            bloom_strength: 0.06,
+            vignette: 0.18,
+            grain: 0.012,
+            contrast: 1.14,
+            saturation: 1.10,
+            color_grade: ColorGrade::default(),
+        }
     }
+}
+
+// ------------------------------------------------------------------------------------------ procedural LUT presets
+
+#[inline]
+fn lut_luma(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+#[inline]
+fn lut_smooth(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+#[inline]
+fn lut_mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+#[inline]
+fn lut_contrast(c: [f32; 3], amount: f32) -> [f32; 3] {
+    [
+        {
+            let x = c[0].clamp(0.0, 1.0);
+            x + (x * x * (3.0 - 2.0 * x) - x) * amount
+        },
+        {
+            let x = c[1].clamp(0.0, 1.0);
+            x + (x * x * (3.0 - 2.0 * x) - x) * amount
+        },
+        {
+            let x = c[2].clamp(0.0, 1.0);
+            x + (x * x * (3.0 - 2.0 * x) - x) * amount
+        },
+    ]
+}
+#[inline]
+fn lut_sat(c: [f32; 3], k: f32) -> [f32; 3] {
+    let l = lut_luma(c);
+    [l + (c[0] - l) * k, l + (c[1] - l) * k, l + (c[2] - l) * k]
+}
+
+fn grade_preset_sample(preset: ColorLutPreset, c: [f32; 3]) -> [f32; 3] {
+    let mut o = [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)];
+    match preset {
+        ColorLutPreset::Neutral => {}
+        ColorLutPreset::CyberpunkNoir => {
+            o = lut_contrast(o, 0.20);
+            o = lut_sat(o, 1.10);
+            let l = lut_luma(o);
+            let chroma = o[0].max(o[1]).max(o[2]) - o[0].min(o[1]).min(o[2]);
+            // Deep teal-indigo shadows: lift green/blue while pulling red down in the darks.
+            let s = (1.0 - lut_smooth(0.0, 0.55, l)).powi(2);
+            o[0] -= 0.014 * s;
+            o[1] += 0.016 * s;
+            o[2] += 0.052 * s;
+            // Electric highlight preservation: boost chroma on saturated magenta/cyan/amber hues, keep neutral
+            // highlights clean with only a faint warm-amber catch.
+            let h = lut_smooth(0.50, 1.0, l);
+            let chroma_w = lut_smooth(0.10, 0.42, chroma);
+            o = lut_sat(o, 1.0 + 0.14 * h * chroma_w);
+            let neutral_w = 1.0 - chroma_w;
+            o[0] += 0.014 * h * neutral_w;
+            o[1] += 0.006 * h * neutral_w;
+            o[2] -= 0.006 * h * neutral_w;
+        }
+        ColorLutPreset::GoldenKingdom => {
+            o = lut_contrast(o, 0.26);
+            o = lut_sat(o, 1.08);
+            let l = lut_luma(o);
+            // Cool slate-blue shadows.
+            let s = (1.0 - lut_smooth(0.0, 0.55, l)).powi(2);
+            o[0] -= 0.012 * s;
+            o[1] += 0.004 * s;
+            o[2] += 0.036 * s;
+            // Warm sunlit golden highlights with a rich filmic midtone warmth.
+            let h = lut_smooth(0.42, 1.0, l);
+            o[0] += 0.050 * h + 0.010 * (1.0 - s) * l;
+            o[1] += 0.022 * h + 0.004 * (1.0 - s) * l;
+            o[2] -= 0.022 * h + 0.008 * s;
+        }
+        ColorLutPreset::SoulsAshen => {
+            // Desaturate toward slate-silver, deepen contrast, cool the shadows, and let bright embers/gold highlights
+            // glow warm against the ashen midtones.
+            let l = lut_luma(o);
+            o = lut_mix3(o, [l, l, l], 0.50);
+            o = lut_contrast(o, 0.24);
+            o = lut_sat(o, 0.84);
+            let l2 = lut_luma(o);
+            let s = (1.0 - lut_smooth(0.0, 0.55, l2)).powi(2);
+            o[0] -= 0.006 * s;
+            o[1] += 0.008 * s;
+            o[2] += 0.034 * s;
+            let h = lut_smooth(0.42, 1.0, l2);
+            o[0] += 0.058 * h;
+            o[1] += 0.027 * h;
+            o[2] -= 0.004 * h;
+        }
+    }
+    o
+}
+
+/// Generate the RGBA8 payload for a built-in 3D colour-grading LUT preset. Layout: `x = red`, `y = green`,
+/// `z = blue` texel axes (x fastest), input values are display-referred sRGB-encoded `[0, 1]`. `Neutral` writes
+/// exact `i * 17` lattice values (255 / 15 = 17), making hardware trilinear sampling an exact identity.
+pub fn color_lut_preset_bytes(preset: ColorLutPreset) -> [u8; COLOR_LUT_BYTES] {
+    let n = COLOR_LUT_SIZE as usize;
+    let mut out = [0u8; COLOR_LUT_BYTES];
+    for bi in 0..n {
+        for gi in 0..n {
+            for ri in 0..n {
+                let idx = ((bi * n + gi) * n + ri) * 4;
+                if matches!(preset, ColorLutPreset::Neutral) {
+                    out[idx] = (ri * 17) as u8;
+                    out[idx + 1] = (gi * 17) as u8;
+                    out[idx + 2] = (bi * 17) as u8;
+                    out[idx + 3] = 255;
+                    continue;
+                }
+                let inv = 1.0 / (n - 1) as f32;
+                let c = [ri as f32 * inv, gi as f32 * inv, bi as f32 * inv];
+                let o = grade_preset_sample(preset, c);
+                out[idx] = (o[0].clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
+                out[idx + 1] = (o[1].clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
+                out[idx + 2] = (o[2].clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
+                out[idx + 3] = 255;
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -309,7 +501,7 @@ impl RenderSettings {
             volumetric_fog_quality: Level::Medium,
             ssr_quality: Level::Low,
             water_quality: Level::High, // W4-W1
-            post: PostSettings { tonemapper: Tonemapper::AgX, bloom_strength: 0.06, vignette: 0.18, grain: 0.012, contrast: 1.14, saturation: 1.10 },
+            post: PostSettings { tonemapper: Tonemapper::AgX, bloom_strength: 0.06, vignette: 0.18, grain: 0.012, contrast: 1.14, saturation: 1.10, color_grade: ColorGrade::default() },
             upscaler: Upscaler::Temporal,
             dynamic_resolution: false,
             drs_target_ms: 14.6,

@@ -8,7 +8,7 @@ use super::*;
 use crate::layouts::depth_tex;
 use crate::shader;
 use crate::targets::HDR_FORMAT;
-use glam::{Mat4, Vec4};
+use glam::{Mat4, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 const SHAPE_SIZE: u32 = 64;
@@ -51,6 +51,7 @@ struct CloudUniformGpu {
     wind_time: Vec4, // xy wind, z time, w coverage
     params: Vec4,    // x steps, y light_steps, z out_w, w out_h
     params2: Vec4,   // x night factor (1 night..0 day), y precipitation, zw unused
+    horizon_glow: Vec4, // xyz physical horizon-glow radiance, w elevation falloff (1/radians)
 }
 
 /// Cache entry for the fullscreen composite bind group (group 3). Rebuilt only when the depth target
@@ -178,6 +179,7 @@ impl CloudsPass {
                 wind_time: Vec4::ZERO,
                 params: Vec4::new(20.0, 3.0, 1.0, 1.0),
                 params2: Vec4::ZERO,
+                horizon_glow: Vec4::new(0.0, 0.0, 0.0, 4.0),
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -326,6 +328,12 @@ impl CloudsPass {
         let ambient_bottom = (amb.horizon * env.sun_outer_illuminance * 0.6 + env.ambient_fill) * 0.5;
 
         let r_km = 6360.0 + (ctx.frame.camera.pos.y.max(0.0)) / 1000.0;
+        // Horizon glow is authored as a display-referred target (globals store color * intensity); convert it to
+        // scene-linear radiance by dividing by the frame pre-exposure so the cloud composite lands on that target.
+        let glow_intensity = if env.horizon_glow_intensity.is_finite() { env.horizon_glow_intensity.max(0.0) } else { 0.0 };
+        let glow_color = if env.horizon_glow_color.is_finite() { env.horizon_glow_color.max(Vec3::ZERO) } else { Vec3::ZERO };
+        let glow_phys = glow_color * glow_intensity / ctx.globals.exposure.x.max(1e-4);
+        let glow_falloff = if env.horizon_glow_falloff.is_finite() { env.horizon_glow_falloff.clamp(0.25, 16.0) } else { 4.0 };
         let u = CloudUniformGpu {
             inv_view_proj: ctx.globals.inv_view_proj,
             camera_pos_r: ctx.frame.camera.pos.extend(r_km),
@@ -338,6 +346,7 @@ impl CloudsPass {
             wind_time: Vec4::new(env.wind.x, env.wind.y, ctx.frame.time, env.cloud_coverage),
             params: Vec4::new(steps, light_steps, self.out_size.0 as f32, self.out_size.1 as f32),
             params2: Vec4::new((1.0 - env.day).clamp(0.0, 1.0), ctx.globals.weather.x.max(ctx.globals.weather.y).clamp(0.0, 1.0), 0.0, 0.0),
+            horizon_glow: glow_phys.extend(glow_falloff),
         };
         ctx.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
 

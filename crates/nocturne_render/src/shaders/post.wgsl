@@ -13,11 +13,14 @@
 @group(3) @binding(3) var normal_tex: texture_2d<f32>;
 @group(3) @binding(4) var vel_tex: texture_2d<f32>;
 @group(3) @binding(5) var bloom_tex: texture_2d<f32>;
+@group(3) @binding(7) var color_lut: texture_3d<f32>;
 
 struct PostParams {
-    grade: vec4f,    // x contrast, y saturation, z vignette, w grain
-    bloomp: vec4f,   // x mix strength (0 = off), y 1 / sum of the decay series (energy normalisation), z/w unused
-    misc: vec4f,     // x sharpness 0..1, y tonemapper (0 AgX, 1 Neutral, 2 ACES), z/w unused
+    grade: vec4f,        // x contrast, y saturation, z vignette, w grain
+    bloomp: vec4f,       // x mix strength (0 = off), y 1 / sum of the decay series (energy normalisation), z/w unused
+    misc: vec4f,         // x sharpness 0..1, y tonemapper (0 AgX, 1 Neutral, 2 ACES), z LUT strength, w halation
+    tone_shadow: vec4f,  // rgb additive shadow split-tone offset (display-encoded), w unused
+    tone_highlight: vec4f, // rgb additive highlight split-tone offset (display-encoded), w unused
 }
 @group(3) @binding(6) var<uniform> PP: PostParams;
 
@@ -209,8 +212,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     let ipx = vec2i(in.uv * sz);
     var col = max(rcas(ipx, PP.misc.x), vec3f(0.0));
     // Bloom: an energy-preserving mix of the (decay-normalised) pyramid into the scene, before the display transform.
+    var bloom_sample = vec3f(0.0);
     if (PP.bloomp.x > 0.0) {
-        let b = textureSampleLevel(bloom_tex, hdr_samp, in.uv, 0.0).rgb * PP.bloomp.y;
+        let b = max(textureSampleLevel(bloom_tex, hdr_samp, in.uv, 0.0).rgb * PP.bloomp.y, vec3f(0.0));
+        bloom_sample = b;
         col = mix(col, b, PP.bloomp.x);
     }
     // Vignette in linear light, in stops.
@@ -223,6 +228,25 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     e = clamp((e - vec3f(0.5)) * PP.grade.x + vec3f(0.5), vec3f(0.0), vec3f(1.0));
     let l = luma(e);
     e = clamp(vec3f(l) + (e - vec3f(l)) * PP.grade.y, vec3f(0.0), vec3f(1.0));
+    // 3D colour-grading LUT: trilinear hardware sample in display-referred sRGB-encoded space. Mapping texel
+    // centres i/15 to (i + 0.5)/16 keeps an identity lattice bit-exact (no edge half-texel shift).
+    let lut_strength = clamp(PP.misc.z, 0.0, 1.0);
+    if (lut_strength > 0.0) {
+        let uvw = clamp(e, vec3f(0.0), vec3f(1.0)) * (15.0 / 16.0) + vec3f(0.5 / 16.0);
+        let graded = textureSampleLevel(color_lut, hdr_samp, uvw, 0.0).rgb;
+        e = clamp(mix(e, graded, lut_strength), vec3f(0.0), vec3f(1.0));
+    }
+    // Split tone (display-referred additive offsets, gated to zero by default): shadow and highlight RGB tints.
+    let lt = clamp(luma(e), 0.0, 1.0);
+    let shadow_w = 1.0 - smoothstep(0.0, 0.55, lt);
+    let high_w = smoothstep(0.45, 1.0, lt);
+    e = clamp(e + PP.tone_shadow.rgb * shadow_w + PP.tone_highlight.rgb * high_w, vec3f(0.0), vec3f(1.0));
+    // Warm red-orange highlight halation sampled from the bloom pyramid (off when halation == 0).
+    if (PP.misc.w > 0.0 && PP.bloomp.x > 0.0) {
+        let halo_e = linear_to_srgb(display_transform(bloom_sample * 1.35));
+        let halo_l = luma(halo_e);
+        e = clamp(e + vec3f(1.0, 0.42, 0.18) * halo_l * PP.misc.w, vec3f(0.0), vec3f(1.0));
+    }
     // Film grain (monochrome, strongest in the mid-tones, animated), then 8-bit dither, both on the encoded value.
     let shape = 0.35 + 0.65 * 4.0 * l * (1.0 - l);
     e = e + vec3f(white(in.pos.xy) * PP.grade.w * shape);

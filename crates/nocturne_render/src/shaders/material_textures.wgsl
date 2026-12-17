@@ -560,11 +560,21 @@ fn eval_weather_tracks(o_in: MatOut, p: vec3f, ng: vec3f, ddx_p: vec3f, ddy_p: v
         let field = smoothstep(p_thresh - soft, p_thresh + soft, n);
         let not_veg = 1.0 - 0.98 * pre_wet_veg;
         let terrain_cap = select(1.0, 0.55, is_ground);
-        let puddle = field * flat * smoothstep(0.02, 0.35, puddle_lvl) * not_veg * terrain_cap;
+        let shore_base = flat * smoothstep(0.02, 0.35, puddle_lvl) * not_veg * terrain_cap;
+        let puddle = field * shore_base;
         // Tracks that sit inside puddles slightly deepen the pooled water look (still suppressed on meadow grass).
-        let pd = max(puddle, trough * tr.mask * puddle_lvl * 0.85 * flat * not_veg);
+        let trough_w = trough * tr.mask * puddle_lvl * 0.85 * flat * not_veg;
+        let pd = max(puddle, trough_w);
+        // Normal flattening uses a wider anti-aliased shoreline feather than the surface mask: the puddle
+        // interior stays a razor-sharp mirror while the mirror plane eases across the damp rim, removing the
+        // 1-px bright normal discontinuity right at the water edge.
+        let soft_n = max(0.022, fwidth(n) * 2.2);
+        let field_n = smoothstep(p_thresh - soft_n, p_thresh + soft_n, n);
+        let pd_n = max(field_n * shore_base, trough_w);
+        if (pd_n > 0.001) {
+            o.normal = normalize(mix(o.normal, normalize(ng), pd_n * 0.97));
+        }
         if (pd > 0.001) {
-            o.normal = normalize(mix(o.normal, normalize(ng), pd * 0.97));
             if (rain > 0.001) {
                 let rg = puddle_ripple_gradient(p.xz, G.time.x, rain);
                 let rg_c = clamp(rg, vec2f(-1.5), vec2f(1.5));

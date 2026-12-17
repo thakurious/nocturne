@@ -322,6 +322,17 @@ pub struct Environment {
     pub day: f32,
     /// Ambient irradiance (klx RGB) on surfaces facing +X, -X, +Y, -Y, +Z, -Z (sky dome + ground bounce + night fill).
     pub ambient_cube: [Vec3; 6],
+    /// Linear RGB tint of generic horizon glow / light-pollution scatter (smoky teal-cyan or sodium-amber for a
+    /// metropolis, warm dust for a desert kingdom). `Vec3::ZERO` (default) disables all horizon-glow effects so
+    /// existing outdoor scenes render unchanged.
+    pub horizon_glow_color: Vec3,
+    /// Strength of the horizon glow (0.0 = off). Positive values lift the lower sky dome near the horizon, dissolve
+    /// distant geometry into glowing haze, and under-illuminate low overcast clouds from below. The glow is applied
+    /// as a display-referred additive radiance target divided by the frame exposure, so the look is consistent from
+    /// moonless night to dusk; typical moody night-city values are 0.15 to 0.5.
+    pub horizon_glow_intensity: f32,
+    /// Angular elevation decay of the horizon glow in 1/radians (typical 3.0 to 6.0; larger = tighter band).
+    pub horizon_glow_falloff: f32,
 }
 
 impl Default for Environment {
@@ -365,6 +376,9 @@ impl Environment {
             ev100: l.ev100,
             day: l.day,
             ambient_cube: l.ambient_cube,
+            horizon_glow_color: Vec3::ZERO,
+            horizon_glow_intensity: 0.0,
+            horizon_glow_falloff: 4.0,
         }
     }
 }

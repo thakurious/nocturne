@@ -46,6 +46,7 @@ struct Globals {
     shelter_count: vec4u,       // x = number of shelter boxes (0..16); yzw unused
     shelter_box: array<vec4f, 32>, // up to 16 interleaved AABB min/max pairs (2 per box)
     foliage_season_tint: vec4f, // rgb = seasonal foliage/grass tint (default 1,1,1), w = storm wind gust strength 0..1
+    horizon_glow: vec4f,        // xyz = horizon glow color * intensity (display-referred target), w = elevation falloff (1/rad)
 }
 
 struct InstanceData {

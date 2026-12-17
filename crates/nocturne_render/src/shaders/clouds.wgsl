@@ -24,6 +24,7 @@ struct CloudUniform {
     wind_time: vec4f,        // xy wind (m/s), z time (s), w coverage 0..1
     params: vec4f,           // x steps, y light_steps, z out_w, w out_h
     params2: vec4f,          // x night factor (1 night .. 0 day), y precipitation, zw unused
+    horizon_glow: vec4f,     // xyz physical horizon-glow radiance, w elevation falloff (1/radians)
 }
 
 @group(0) @binding(0) var cloud_out: texture_storage_2d<rgba16float, write>;
@@ -46,9 +47,9 @@ fn vertical_profile(h: f32) -> f32 {
     return bottom * top;
 }
 
-fn weather_coverage(xz_km: vec2f) -> f32 {
+fn weather_sample(xz_km: vec2f) -> vec2f {
     let uv = xz_km / 40.0 + cu.wind_time.xy * cu.wind_time.z * 0.00002;
-    return textureSampleLevel(weather_tex, cloud_samp, uv, 0.0).r;
+    return textureSampleLevel(weather_tex, cloud_samp, uv, 0.0).rg;
 }
 
 // Density model (3.3.3), simplified: coverage-remap, then erode the shape with the detail octaves.
@@ -59,30 +60,49 @@ fn cloud_density(p_km: vec3f, h: f32, dist_km: f32, cheap: bool) -> f32 {
     // meaningful (0 => no clouds, 1 => overcast) while actually producing visible fair-weather puffs at the
     // scene's default 0.35.
     let coverage = clamp(sqrt(cu.wind_time.w) * 1.18, 0.0, 0.92);
-    let cov_raw = weather_coverage(p_km.xz);
-    let cov = clamp((cov_raw - (1.0 - coverage)) / max(coverage, 0.05), 0.0, 1.0);
+    let w = weather_sample(p_km.xz);
+    let cov_raw = w.x;
+    // Overcast/storm boosts coverage so the cloud deck fills into thick billowing masses instead of staying
+    // sparse fair-weather puffs; default fair-weather coverage (<= 0.62) is completely unchanged.
+    let storm_boost = 1.0 + 1.55 * smoothstep(0.62, 0.88, cu.wind_time.w);
+    let cov = clamp((cov_raw - (1.0 - coverage)) / max(coverage, 0.05) * storm_boost, 0.0, 1.0);
     let profile = vertical_profile(h);
     let dist_fade = 1.0 - smoothstep(18.0, 36.0, dist_km);
     let dim = profile * cov * dist_fade;
     if (dim <= 0.001) { return 0.0; }
 
+    // Rotate the horizontal sampling axes off the wind/weather grid, then add a slow weather-driven domain
+    // warp (~ +/-2.6 km at the 6 km shape tile) so the tile repetition never lines up into grazing-angle stripes.
+    // The same warp is used by the cheap light-march density evaluations so shadowing stays consistent.
+    let rot_xz = vec2f(p_km.x * 0.94 - p_km.z * 0.34, p_km.x * 0.34 + p_km.z * 0.94);
     let wind_skew = cu.wind_time.xy * 0.001 * h; // height-dependent wind shear (3.3.3)
-    let shape_p = p_km / SHAPE_TILE_KM + vec3f(wind_skew.x, 0.0, wind_skew.y);
+    let wx = w.x - 0.5;
+    let wy = w.y - 0.5;
+    let warp = vec3f(wx * 1.05 + wy * 0.35, wy * 0.65 + wx * 0.25, -wy * 1.05 + wx * 0.35) * (0.55 + 0.65 * h);
+    let shape_p = vec3f(rot_xz.x, p_km.y, rot_xz.y) / SHAPE_TILE_KM + vec3f(wind_skew.x, 0.0, wind_skew.y) + warp;
     let shape = textureSampleLevel(shape_tex, cloud_samp, shape_p, 0.0);
-    // shape.r is already the baked Perlin-Worley composite (atmo_noise::build_shape_rgba8): a single
-    // coverage/profile remap here is enough (applying a SECOND independent remap on top compounded the
-    // sparsity of both and left almost nothing above zero -- see the final report).
-    let d0_raw = clamp((shape.r - (1.0 - dim)) / max(dim, 0.1), 0.0, 1.0);
+    // Multi-octave billowing: shape.r is the baked Perlin-Worley composite while shape.gba are the 4/8/16-cell
+    // Worley bulb layers already present in the same fetch. Modulating the shape by a centred bulb field adds
+    // lumpy cauliflower relief without a second fetch (the old single shape.r read looked like a flat stippled
+    // ceiling at night/overcast).
+    let bulb = clamp(shape.g * 0.58 + shape.b * 0.28 + shape.a * 0.14, 0.0, 1.0);
+    let shape_r = clamp(shape.r * mix(0.70, 1.32, bulb), 0.0, 1.0);
+    let d0_raw = clamp((shape_r - (1.0 - dim)) / max(dim, 0.1), 0.0, 1.0);
     // Night overcast: soften the density edge so thick storm puffs melt into the canopy instead of reading as hard polygons.
     let edge_soft = clamp(cu.params2.x, 0.0, 1.0) * smoothstep(0.65, 0.90, cu.wind_time.w);
     let d0 = mix(d0_raw, d0_raw * d0_raw * (3.0 - 2.0 * d0_raw), edge_soft);
     let detail_fade = 1.0 - smoothstep(5.0, 15.0, dist_km);
     if (d0 <= 0.0 || cheap || detail_fade <= 0.01) { return d0; }
 
-    let detail_p = p_km / DETAIL_TILE_KM + vec3f(wind_skew.x, 0.0, wind_skew.y) * 2.0;
+    // Rotate + warp the detail tile too: the old axis-aligned 0.6 km lattice read as a repeating stippled
+    // ceiling at mid distance. Erosion combines the Worley fBm with a billow term so pockets are rounded.
+    let rot_d = vec2f(p_km.x * 0.82 - p_km.z * 0.57, p_km.x * 0.57 + p_km.z * 0.82);
+    let detail_warp = vec3f(wx * 2.6, wy * 1.4, -wy * 2.6);
+    let detail_p = vec3f(rot_d.x, p_km.y * 1.13, rot_d.y) / DETAIL_TILE_KM + vec3f(wind_skew.x, 0.0, wind_skew.y) * 2.0 + detail_warp;
     let detail = textureSampleLevel(detail_tex, cloud_samp, detail_p, 0.0);
     let detail_fbm = detail.r * 0.625 + detail.g * 0.25 + detail.b * 0.125;
-    let erosion = detail_fbm * (1.0 - h) * 0.18 * detail_fade * mix(1.0, 0.6, edge_soft); // erode more toward the base (wispy underside, 3.3.3)
+    let billow = 1.0 - abs(detail.g * 2.0 - 1.0);
+    let erosion = (detail_fbm * 0.74 + billow * 0.26) * (1.0 - h) * 0.20 * detail_fade * mix(1.0, 0.6, edge_soft);
     let d1 = clamp((d0 - erosion) / max(1.0 - erosion, 0.05), 0.0, 1.0);
     return d1;
 }
@@ -196,7 +216,11 @@ fn cs_clouds(@builtin(global_invocation_id) gid: vec3u) {
         let pow_d = std_powder(sigma_t * 0.3, cos_vs);
         let sun_term = cu.sun_cloud_color.xyz * t_sun * phase * pow_d;
         let moon_term = cu.moon_cloud_color.xyz * t_moon * std_hg_phase(0.6, dot(dir, cu.moon_dir.xyz)) * 0.5;
-        let ambient = mix(cu.ambient_bottom.xyz, cu.ambient_top.xyz, h) * 0.6;
+        // Horizon-glow under-lighting: city light pollution scatters upward into the cloud slab and decays with
+        // height, so low overcast bottoms glow from underneath while the cloud tops stay dark (Blade Runner look).
+        let under = exp(-h * max(cu.horizon_glow.w * 0.55, 0.60));
+        let glow_under = cu.horizon_glow.xyz * ((under * 0.92 + 0.08) * 2.8);
+        let ambient = mix(cu.ambient_bottom.xyz, cu.ambient_top.xyz, h) * 0.6 + glow_under;
         // Source term S must carry a sigma_s (~= sigma_t, cloud albedo ~= 1) factor, same as the atmosphere
         // LUT's `phase` variable does (sky_luts.wgsl folds ray_s/mie_s into it) -- `sun_term`/`moon_term`/
         // `ambient` above are pure phase-function-weighted radiances (sr^-1, not yet a per-length source), so
@@ -249,11 +273,13 @@ fn fs_clouds_composite(in: VsOut) -> @location(0) vec4f {
     var base_rgb = max(c.rgb, vec3f(0.0));
     // Brooding overcast storm deck (coverage > 0.65): mute stark white storm puffs into heavy slate-grey
     // stratus so rain/storm/blizzard skies read moody and dramatic. Clear's 0.35 default is untouched.
+    let glow_present = select(0.0, 1.0, max(G.horizon_glow.r, max(G.horizon_glow.g, G.horizon_glow.b)) > 1e-6);
     let storm = smoothstep(0.65, 0.90, clamp(G.sky_zenith.w, 0.0, 1.0));
     if (storm > 0.001) {
         let lum = dot(base_rgb, vec3f(0.2126, 0.7152, 0.0722));
         let slate = vec3f(lum) * vec3f(0.72, 0.79, 0.94) * 0.62;
-        base_rgb = mix(base_rgb, slate, storm * 0.72);
+        // Keep the coloured horizon-glow under-lighting alive on storm decks; default glow=0 keeps the old slate mix.
+        base_rgb = mix(base_rgb, slate, storm * 0.72 * (1.0 - 0.92 * glow_present));
     }
     // Night storm overcast: compress cloud luminance into the dark smoky indigo canopy (same target colours as
     // sky.wgsl) so dense night clouds blend organically into the dome with zero bright white-grey cutouts.
@@ -274,7 +300,7 @@ fn fs_clouds_composite(in: VsOut) -> @location(0) vec4f {
         let cloud_l = dot(base_rgb, lvec);
         let ratio = clamp(cloud_l / canopy_l, 0.82, 1.15);
         let toned = canopy * ratio * vec3f(0.95, 0.98, 1.03);
-        base_rgb = mix(base_rgb, toned, night_storm);
+        base_rgb = mix(base_rgb, toned, night_storm * (1.0 - 0.94 * glow_present));
     }
     let rgb = base_rgb * (1.0 + 1.9 * flash)
         + vec3f(0.55, 0.68, 0.95) * flash * flash_rad * cloud_amt;

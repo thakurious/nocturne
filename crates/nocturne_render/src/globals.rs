@@ -3,7 +3,7 @@
 use crate::settings::RenderSettings;
 use crate::types::{Camera, Environment};
 use crate::weather::{WeatherState, MAX_SHELTER_BOXES};
-use glam::{Mat4, Vec2, Vec4};
+use glam::{Mat4, Vec2, Vec3, Vec4};
 use nocturne_core::Aabb;
 
 #[repr(C)]
@@ -63,6 +63,9 @@ pub struct GlobalsGpu {
     pub shelter_box: [Vec4; 2 * MAX_SHELTER_BOXES],
     /// xyz = foliage seasonal tint (linear RGB, default 1,1,1), w = storm wind gust strength 0..1.
     pub foliage_season_tint: Vec4,
+    /// xyz = horizon glow color * intensity (display-referred target radiance; divide by exposure in shaders),
+    /// w = angular elevation falloff (1/radians, default 4.0).
+    pub horizon_glow: Vec4,
 }
 
 /// Camera matrices that survive to the next frame (previous-frame matrices for velocity).
@@ -180,6 +183,12 @@ impl GlobalsGpu {
                 i.foliage_season_tint[2],
                 i.wind_gust_strength.clamp(0.0, 1.0),
             ),
+            horizon_glow: {
+                let intensity = if e.horizon_glow_intensity.is_finite() { e.horizon_glow_intensity.max(0.0) } else { 0.0 };
+                let color = if e.horizon_glow_color.is_finite() { e.horizon_glow_color.max(Vec3::ZERO) } else { Vec3::ZERO };
+                let falloff = if e.horizon_glow_falloff.is_finite() { e.horizon_glow_falloff.clamp(0.25, 16.0) } else { 4.0 };
+                (color * intensity).extend(falloff)
+            },
         };
         (g, HistoryMatrices { view_proj_nj, vm_view_proj_nj, jitter: i.jitter })
     }
@@ -191,7 +200,7 @@ mod tests {
     #[test]
     fn size_is_multiple_of_16() {
         assert_eq!(std::mem::size_of::<GlobalsGpu>() % 16, 0);
-        assert_eq!(std::mem::size_of::<GlobalsGpu>(), 11 * 64 + 26 * 16 + 32 + 3 * 16 + 16 + 32 * 16 + 16);
-        assert_eq!(std::mem::size_of::<GlobalsGpu>(), 109 * 16);
+        assert_eq!(std::mem::size_of::<GlobalsGpu>(), 11 * 64 + 26 * 16 + 32 + 3 * 16 + 16 + 32 * 16 + 32);
+        assert_eq!(std::mem::size_of::<GlobalsGpu>(), 110 * 16);
     }
 }

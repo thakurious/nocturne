@@ -197,6 +197,20 @@ fn cirrus_layer(dir: vec3f, px_angle: f32) -> vec4f {
     return vec4f(lit * alpha, alpha);
 }
 
+// Generic horizon glow / light-pollution scatter shape: x = angular band (1 at the horizon, decaying with
+// elevation), y = slow smoky multi-octave variation so the glow never reads as a flat coloured band.
+fn horizon_glow_shape(dir: vec3f, falloff: f32, time_s: f32) -> vec2f {
+    let elev = max(dir.y, 0.0);
+    let band = exp(-elev * falloff);
+    let inv_y = 1.0 / (elev + 0.32);
+    let flow = dir.xz * inv_y * 0.34 + G.wind.xy * (0.0022 * time_s);
+    // The cirrus noise texture (already bound to this pass and tileable) packs streaky/wispy/round octaves
+    // in its RGBA channels: one fetch gives slow smoky break-up at a tiny fraction of a 3D value-noise stack's ALU.
+    let smoke_t = textureSampleLevel(cirrus_tex, cirrus_samp, flow + vec2f(0.31, 0.57), 0.0);
+    let smoke = 0.58 + 0.42 * (smoke_t.g * 0.55 + smoke_t.b * 0.45);
+    return vec2f(band, smoke);
+}
+
 @fragment
 fn fs_sky(in: VsOut) -> @location(0) vec4f {
     let d = textureLoad(scene_depth, vec2i(in.pos.xy), 0);
@@ -281,6 +295,21 @@ fn fs_sky(in: VsOut) -> @location(0) vec4f {
         let lift = canopy / max(G.exposure.x, 1e-4);
         col = mix(col, lift, night_overcast);
     }
+    // Data-driven urban / atmospheric horizon glow: lifts the lower sky dome out of any black void with a smoky
+    // tint that decays smoothly toward the zenith (default 0 lets existing daylight/wilderness scenes stay untouched).
+    // G.horizon_glow.xyz is a display-referred target colour * intensity; dividing by exposure converts it to the
+    // physical scene-linear radiance this pass writes (pre-exposed once at the end of fs_sky).
+    let glow_amt = max(G.horizon_glow.r, max(G.horizon_glow.g, G.horizon_glow.b));
+    if (glow_amt > 1e-6) {
+        let falloff = max(G.horizon_glow.w, 0.25);
+        let elev = max(dir.y, 0.0);
+        if (elev * falloff < 8.0) {
+            let gs = horizon_glow_shape(dir, falloff, G.time.x);
+            let core = gs.x * gs.x * gs.x;
+            let shape = (0.70 * gs.x + 0.30 * core) * gs.y;
+            col += G.horizon_glow.xyz * shape / max(G.exposure.x, 1e-4);
+        }
+    }
     // Storm lightning flash: illuminate the whole sky dome, strongest near the horizon, in cool blue-white.
     let flash = clamp(G.weather2.y, 0.0, 1.0);
     if (flash > 0.001) {
@@ -353,6 +382,21 @@ fn fs_fog(in: VsOut) -> @location(0) vec4f {
         let mist_dir = normalize(vec3f(dir.x, max(dir.y, 0.0) * 0.22 + 0.015, dir.z));
         let mist_src = sky_radiance(mist_dir) * 0.62 + G.ambient_fill.xyz * 0.08;
         col = mix(col, max(mist_src, vec3f(0.0)), mist);
+    }
+
+    // Generic horizon haze: distant skyline/terrain dissolves organically into the same smoky horizon glow as the
+    // sky dome, so silhouettes never cut hard against the sky. Gated off by default when horizon glow intensity == 0.
+    let glow_amt = max(G.horizon_glow.r, max(G.horizon_glow.g, G.horizon_glow.b));
+    let dist_w = smoothstep(25.0, 420.0, dist);
+    if (glow_amt > 1e-6 && dist_w > 0.001) {
+        let falloff = max(G.horizon_glow.w, 0.25);
+        let gs = horizon_glow_shape(dir, falloff, G.time.x);
+        let band = gs.x;
+        let smoke = gs.y;
+        let haze_amt = clamp(dist_w * (0.14 + 0.86 * band) * (0.55 + 0.45 * smoke) * 0.78, 0.0, 0.95);
+        let glow_rad = G.horizon_glow.xyz * (0.55 + 0.45 * band) * smoke / max(G.exposure.x, 1e-4);
+        col = col * (1.0 - haze_amt) + glow_rad * haze_amt;
+        trans *= (1.0 - haze_amt);
     }
 
     return vec4f(max(col, vec3f(0.0)) * G.exposure.x, clamp(trans, 0.0, 1.0));
