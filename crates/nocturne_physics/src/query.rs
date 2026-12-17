@@ -494,3 +494,207 @@ impl PhysicsWorld {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Deterministic swept combat queries (blade segment vs hurtbox capsules)
+// ---------------------------------------------------------------------------
+
+/// One capsule-shaped hurtbox (body limb/torso segment) for swept combat tests.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HurtboxCapsule {
+    pub id: u32,
+    pub a: Vec3,
+    pub b: Vec3,
+    pub radius: f32,
+    pub zone_tag: u32,
+}
+
+/// Exact geometric contact between a swept blade segment and one hurtbox
+/// capsule. `hit_normal` points outward from the capsule surface toward the
+/// blade, and `t_sweep` is the first-contact fraction in `0..=1` of the sweep.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BladeHit {
+    pub hit_point: Vec3,
+    pub hit_normal: Vec3,
+    pub capsule_id: u32,
+    pub zone_tag: u32,
+    pub t_sweep: f32,
+}
+
+fn closest_segment_segment(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (Vec3, Vec3, f32) {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+    let eps = 1e-10f32;
+    if a <= eps && e <= eps {
+        return (p1, p2, p1.distance(p2));
+    }
+    if a <= eps {
+        let t = (f / e).clamp(0.0, 1.0);
+        let c2 = p2 + d2 * t;
+        return (p1, c2, p1.distance(c2));
+    }
+    let c = d1.dot(r);
+    if e <= eps {
+        let s = (-c / a).clamp(0.0, 1.0);
+        let c1 = p1 + d1 * s;
+        return (c1, p2, c1.distance(p2));
+    }
+    let b = d1.dot(d2);
+    let denom = a * e - b * b;
+    let s_raw = if denom > eps { ((b * f - c * e) / denom).clamp(0.0, 1.0) } else { 0.0 };
+    let t_raw = (b * s_raw + f) / e;
+    let (s, t) = if t_raw < 0.0 {
+        (0.0, (-c / a).clamp(0.0, 1.0))
+    } else if t_raw > 1.0 {
+        (1.0, ((b - c) / a).clamp(0.0, 1.0))
+    } else {
+        (s_raw, t_raw)
+    };
+    let c1 = p1 + d1 * s;
+    let c2 = p2 + d2 * t;
+    (c1, c2, c1.distance(c2))
+}
+
+fn fallback_normal(cap: &HurtboxCapsule) -> Vec3 {
+    let axis = cap.b - cap.a;
+    let mut n = axis.cross(Vec3::Y);
+    if n.length_squared() < 1e-8 {
+        n = axis.cross(Vec3::X);
+    }
+    if n.length_squared() < 1e-8 {
+        Vec3::Y
+    } else {
+        n.normalize()
+    }
+}
+
+/// Sweep a blade core segment from `(base_prev, tip_prev)` to
+/// `(base_curr, tip_curr)` against a set of hurtbox capsules.
+///
+/// The motion is sub-stepped so even a fast swing cannot tunnel through a thin
+/// hurtbox; the first contact time inside the entering substep is refined by
+/// bisection on exact segment-segment distance, yielding the exact capsule
+/// surface contact point and outward normal. Returns at most one hit per
+/// capsule, sorted deterministically by `(t_sweep, capsule_id)`.
+pub fn sweep_blade_against_hurtboxes(
+    base_prev: Vec3,
+    tip_prev: Vec3,
+    base_curr: Vec3,
+    tip_curr: Vec3,
+    capsules: &[HurtboxCapsule],
+    substeps: u32,
+) -> Vec<BladeHit> {
+    if !base_prev.is_finite()
+        || !tip_prev.is_finite()
+        || !base_curr.is_finite()
+        || !tip_curr.is_finite()
+        || capsules.is_empty()
+    {
+        return Vec::new();
+    }
+    let base_delta = base_curr - base_prev;
+    let tip_delta = tip_curr - tip_prev;
+    let max_move = base_delta.length().max(tip_delta.length());
+    if !max_move.is_finite() {
+        return Vec::new();
+    }
+    let requested = substeps.max(1) as usize;
+    let mut hits: Vec<BladeHit> = Vec::new();
+    for cap in capsules {
+        if !cap.a.is_finite() || !cap.b.is_finite() || !cap.radius.is_finite() || cap.radius < 0.0 {
+            continue;
+        }
+        let radius = cap.radius;
+        // Cap sub-step displacement relative to the capsule radius so the swept
+        // blade can never jump entirely across the hurtbox between samples.
+        let auto_steps = if max_move > 0.0 && radius > 1e-4 {
+            ((max_move / (0.45 * radius.max(0.005))).ceil() as usize).clamp(1, 512)
+        } else {
+            1
+        };
+        let steps = requested.max(auto_steps).min(4096);
+        let signed_distance = |t: f32| -> f32 {
+            let base = base_prev + base_delta * t;
+            let tip = tip_prev + tip_delta * t;
+            let (_p1, _p2, dist) = closest_segment_segment(base, tip, cap.a, cap.b);
+            if dist.is_finite() {
+                dist - radius
+            } else {
+                f32::INFINITY
+            }
+        };
+        let make_hit = |t: f32| -> BladeHit {
+            let base = base_prev + base_delta * t;
+            let tip = tip_prev + tip_delta * t;
+            let (p1, p2, dist) = closest_segment_segment(base, tip, cap.a, cap.b);
+            let normal = if dist.is_finite() && dist > 1e-7 {
+                let d = p1 - p2;
+                let l = d.length();
+                if l > 1e-7 {
+                    d / l
+                } else {
+                    fallback_normal(cap)
+                }
+            } else {
+                fallback_normal(cap)
+            };
+            let hit_point = p2 + normal * radius;
+            BladeHit {
+                hit_point: if hit_point.is_finite() { hit_point } else { p2 },
+                hit_normal: normal,
+                capsule_id: cap.id,
+                zone_tag: cap.zone_tag,
+                t_sweep: t,
+            }
+        };
+        let d0 = signed_distance(0.0);
+        if !d0.is_finite() {
+            continue;
+        }
+        if d0 <= 0.0 {
+            hits.push(make_hit(0.0));
+            continue;
+        }
+        let mut prev_t = 0.0f32;
+        let mut hit_t: Option<f32> = None;
+        for k in 1..=steps {
+            let cur_t = k as f32 / steps as f32;
+            let d_cur = signed_distance(cur_t);
+            if !d_cur.is_finite() {
+                break;
+            }
+            if d_cur <= 0.0 {
+                let mut lo = prev_t;
+                let mut hi = cur_t;
+                for _ in 0..32 {
+                    let mid = (lo + hi) * 0.5;
+                    if signed_distance(mid) <= 0.0 {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                    if hi - lo < 1e-7 {
+                        break;
+                    }
+                }
+                hit_t = Some(hi);
+                break;
+            }
+            prev_t = cur_t;
+        }
+        if let Some(t) = hit_t {
+            hits.push(make_hit(t));
+        }
+    }
+    hits.sort_by(|a, b| {
+        a.t_sweep
+            .partial_cmp(&b.t_sweep)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.capsule_id.cmp(&b.capsule_id))
+    });
+    hits
+}

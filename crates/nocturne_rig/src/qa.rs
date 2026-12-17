@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use nocturne_core::{MeshData, Quat, Transform, Vec3};
 
-use crate::gvb::SkinWeights;
+use crate::gvb::{seam_clusters, SkinWeights};
 use crate::skeleton::{DualQuat, JointRole, Skeleton};
 
 /// Result of [`verify_mesh_topology`].
@@ -152,6 +152,8 @@ pub struct DeformationQaConfig {
     pub inverted_normal_angle_deg: f32,
     pub max_inverted_triangles: usize,
     pub max_non_finite_vertices: usize,
+    /// Maximum allowed rest-coincident UV-seam vertex separation (mm) in any pose.
+    pub max_uv_seam_crack_mm: f32,
 }
 
 impl Default for DeformationQaConfig {
@@ -163,6 +165,7 @@ impl Default for DeformationQaConfig {
             inverted_normal_angle_deg: 110.0,
             max_inverted_triangles: 0,
             max_non_finite_vertices: 0,
+            max_uv_seam_crack_mm: 0.05,
         }
     }
 }
@@ -173,8 +176,11 @@ pub struct PoseQaReport {
     pub name: String,
     pub inverted_triangles: usize,
     pub max_organic_area_stretch: f32,
+    pub max_edge_stretch: f32,
     pub max_rigid_plate_strain: f32,
     pub non_finite_vertices: usize,
+    /// Maximum separation (mm) between rest-coincident UV-seam vertices in this pose.
+    pub max_uv_seam_crack_mm: f32,
     pub passed: bool,
 }
 
@@ -184,9 +190,13 @@ pub struct DeformationQaReport {
     /// Worst single-pose inverted triangle count (must be 0).
     pub inverted_triangles: usize,
     pub max_organic_area_stretch: f32,
+    /// Worst deformed/rest edge length ratio across all tri edges and poses.
+    pub max_edge_stretch: f32,
     pub max_rigid_plate_strain: f32,
     pub max_weight_sum_error: f32,
     pub non_finite_vertices: usize,
+    /// Worst UV-seam crack opening (mm) across all poses and rest-coincident vertex pairs.
+    pub max_uv_seam_crack_mm: f32,
     pub passed: bool,
     pub diagnostics: Vec<String>,
     pub poses: Vec<PoseQaReport>,
@@ -321,11 +331,33 @@ pub fn verify_rig_deformation(
 
     let cos_limit = config.inverted_normal_angle_deg.to_radians().cos();
     let rest_positions: Vec<Vec3> = mesh.positions.iter().map(|p| Vec3::from_array(*p)).collect();
+    // Every pair of vertices that coincide (< 1e-4 m) in the rest pose must stay
+    // coincident through deformation; separation is a UV-seam skin tear.
+    let clusters = seam_clusters(mesh);
+    let mut coincident_pairs: Vec<(usize, usize)> = Vec::new();
+    for members in &clusters.members {
+        if members.len() < 2 {
+            continue;
+        }
+        for a in 0..members.len() {
+            for b in a + 1..members.len() {
+                let ia = members[a];
+                let ib = members[b];
+                let pa = rest_positions[ia];
+                let pb = rest_positions[ib];
+                if pa.is_finite() && pb.is_finite() && pa.distance(pb) < 1e-4 {
+                    coincident_pairs.push((ia, ib));
+                }
+            }
+        }
+    }
     let mut pose_reports: Vec<PoseQaReport> = Vec::with_capacity(poses.len());
     let mut worst_inverted = 0usize;
     let mut worst_organic = 0.0f32;
+    let mut worst_edge_stretch = 0.0f32;
     let mut worst_rigid = 0.0f32;
     let mut worst_nonfinite = 0usize;
+    let mut worst_seam_crack_mm = 0.0f32;
     let mut all_poses_passed = true;
 
     for (pose_name, deltas) in &poses {
@@ -356,7 +388,19 @@ pub fn verify_rig_deformation(
 
         let mut inverted_triangles = 0usize;
         let mut max_organic = 0.0f32;
+        let mut max_edge_stretch = 0.0f32;
         let mut max_rigid = 0.0f32;
+        let mut max_uv_seam_crack_mm = 0.0f32;
+        for &(a, b) in &coincident_pairs {
+            let d = deformed[a].distance(deformed[b]) * 1000.0;
+            if !d.is_finite() {
+                max_uv_seam_crack_mm = f32::INFINITY;
+                break;
+            }
+            if d > max_uv_seam_crack_mm {
+                max_uv_seam_crack_mm = d;
+            }
+        }
         for (ti, tri) in tris.iter().enumerate() {
             let [a, b, c] = tri.ids;
             let pa = deformed[a];
@@ -365,6 +409,16 @@ pub fn verify_rig_deformation(
             let cross = (pb - pa).cross(pc - pa);
             let len = cross.length();
             let area = 0.5 * len;
+            let def_edges = [pa.distance(pb), pb.distance(pc), pc.distance(pa)];
+            for e in 0..3 {
+                let rest_len = tri.edges[e];
+                if rest_len > 1e-9 && def_edges[e].is_finite() {
+                    let stretch = def_edges[e] / rest_len;
+                    if stretch > max_edge_stretch {
+                        max_edge_stretch = stretch;
+                    }
+                }
+            }
             let mut inverted = false;
             if !area.is_finite() || len <= 1e-10 {
                 inverted = true;
@@ -385,7 +439,9 @@ pub fn verify_rig_deformation(
             }
             if inverted {
                 inverted_triangles += 1;
-                if inverted_triangles <= 16 {
+                // Report every failing triangle so QA-feedback weight
+                // stabilization can repair them all in one pass.
+                if inverted_triangles <= 100_000 {
                     diagnostics.push(format!(
                         "pose '{}': triangle {ti} inverted (normal flipped > {:.0} deg)",
                         pose_name, config.inverted_normal_angle_deg
@@ -428,27 +484,45 @@ pub fn verify_rig_deformation(
                 pose_name
             ));
         }
+        if max_uv_seam_crack_mm > config.max_uv_seam_crack_mm {
+            diagnostics.push(format!(
+                "pose '{}': UV-seam crack {:.4} mm > {:.4} mm",
+                pose_name, max_uv_seam_crack_mm, config.max_uv_seam_crack_mm
+            ));
+        }
         let passed = inverted_triangles <= config.max_inverted_triangles
             && max_organic <= config.max_organic_area_stretch
             && max_rigid <= config.max_rigid_plate_strain
-            && non_finite_vertices <= config.max_non_finite_vertices;
+            && non_finite_vertices <= config.max_non_finite_vertices
+            && max_uv_seam_crack_mm <= config.max_uv_seam_crack_mm;
         if !passed {
             all_poses_passed = false;
             diagnostics.push(format!(
-                "pose '{}' FAILED: inverted={} organic_stretch={:.3}x rigid_strain={:.5} non_finite={}",
-                pose_name, inverted_triangles, max_organic, max_rigid, non_finite_vertices
+                "pose '{}' FAILED: inverted={} organic_stretch={:.3}x rigid_strain={:.5} non_finite={} seam_crack={:.4}mm",
+                pose_name,
+                inverted_triangles,
+                max_organic,
+                max_rigid,
+                non_finite_vertices,
+                max_uv_seam_crack_mm
             ));
         }
         worst_inverted = worst_inverted.max(inverted_triangles);
         worst_organic = worst_organic.max(max_organic);
+        worst_edge_stretch = worst_edge_stretch.max(max_edge_stretch);
         worst_rigid = worst_rigid.max(max_rigid);
         worst_nonfinite = worst_nonfinite.max(non_finite_vertices);
+        if max_uv_seam_crack_mm > worst_seam_crack_mm || max_uv_seam_crack_mm.is_nan() {
+            worst_seam_crack_mm = max_uv_seam_crack_mm;
+        }
         pose_reports.push(PoseQaReport {
             name: pose_name.clone(),
             inverted_triangles,
             max_organic_area_stretch: max_organic,
+            max_edge_stretch,
             max_rigid_plate_strain: max_rigid,
             non_finite_vertices,
+            max_uv_seam_crack_mm,
             passed,
         });
     }
@@ -460,13 +534,16 @@ pub fn verify_rig_deformation(
         && worst_inverted <= config.max_inverted_triangles
         && worst_organic <= config.max_organic_area_stretch
         && worst_rigid <= config.max_rigid_plate_strain
-        && worst_nonfinite <= config.max_non_finite_vertices;
+        && worst_nonfinite <= config.max_non_finite_vertices
+        && worst_seam_crack_mm <= config.max_uv_seam_crack_mm;
     DeformationQaReport {
         inverted_triangles: worst_inverted,
         max_organic_area_stretch: worst_organic,
+        max_edge_stretch: worst_edge_stretch,
         max_rigid_plate_strain: worst_rigid,
         max_weight_sum_error,
         non_finite_vertices: worst_nonfinite,
+        max_uv_seam_crack_mm: worst_seam_crack_mm,
         passed,
         diagnostics,
         poses: pose_reports,

@@ -20,8 +20,9 @@ use nocturne_asset::{load_glb_file, ImportedMaterial};
 use nocturne_core::{MeshData, Vec3};
 use nocturne_rig::{
     bind_geodesic_voxel, export_rigged_glb, fit_humanoid_warrior_to_mesh,
-    fit_winged_quadruped_wyvern_to_mesh, verify_rig_deformation, BindConfig, DeformationQaConfig,
-    GlbPbrMaterial, JointRole, RiggedGlbPart, Skeleton, SkinWeights,
+    fit_winged_quadruped_wyvern_to_mesh, unify_uv_seam_weights, verify_rig_deformation,
+    BindConfig, DeformationQaConfig, GlbPbrMaterial, JointRole, RiggedGlbPart, Skeleton,
+    SkinWeights,
 };
 
 const WARRIOR_SRC: &str = "/data/nocturne-scratch/w7-models/normalized/ashen_vanguard_negz.glb";
@@ -533,6 +534,10 @@ fn smooth_wyvern_weights_geodesic(
             apply_wyvern_smooth_leak_ramp(p, &mut next[off..off + joints], masks);
         }
         std::mem::swap(dense, &mut next);
+        // Keep UV-seam duplicate vertices bit-identical after every pass.
+        let mut unified = extract_top4(dense, n, joints);
+        unify_uv_seam_weights(mesh, &mut unified);
+        *dense = dense_from_weights(&unified, n, joints);
     }
 }
 
@@ -624,6 +629,8 @@ fn stabilize_weights_for_qa(
         }
     }
     let mut current = extract_top4(&dense, n, joints);
+    unify_uv_seam_weights(mesh, &mut current);
+    dense = dense_from_weights(&current, n, joints);
     let mut repaired = vec![false; n];
     let config = DeformationQaConfig::default();
     let mut raw_inverted = 0usize;
@@ -692,8 +699,11 @@ fn stabilize_weights_for_qa(
             }
         }
         current = extract_top4(&dense, n, joints);
+        unify_uv_seam_weights(mesh, &mut current);
+        dense = dense_from_weights(&current, n, joints);
         iterations += 1;
     }
+    unify_uv_seam_weights(mesh, &mut current);
     let repaired_vertices = repaired.iter().filter(|&&r| r).count();
     (
         current,
@@ -823,12 +833,13 @@ fn process_hero(
     let qa = verify_rig_deformation(&mesh, &skeleton, &weights, &DeformationQaConfig::default());
     let qa_ms = qa_t0.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "12-pose deformation QA ({:.1} ms): passed={} inverted={} max_area_stretch={:.4} max_rigid_strain={:.6} max_weight_sum_error={:.2e} non_finite={}",
+        "12-pose deformation QA ({:.1} ms): passed={} inverted={} max_area_stretch={:.4} max_rigid_strain={:.6} max_seam_crack={:.4}mm max_weight_sum_error={:.2e} non_finite={}",
         qa_ms,
         qa.passed,
         qa.inverted_triangles,
         qa.max_organic_area_stretch,
         qa.max_rigid_plate_strain,
+        qa.max_uv_seam_crack_mm,
         qa.max_weight_sum_error,
         qa.non_finite_vertices
     );
@@ -989,22 +1000,24 @@ fn write_report(results: &[HeroResult]) -> String {
         j.push_str("},\n");
         let _ = writeln!(
             j,
-            "      \"qa\": {{\"passed\": {}, \"inverted_triangles\": {}, \"max_area_stretch\": {:.6}, \"max_rigid_plate_strain\": {:.6}, \"max_weight_sum_error\": {:.8e}, \"non_finite_vertices\": {}, \"poses\": [",
+            "      \"qa\": {{\"passed\": {}, \"inverted_triangles\": {}, \"max_area_stretch\": {:.6}, \"max_rigid_plate_strain\": {:.6}, \"max_uv_seam_crack_mm\": {:.6}, \"max_weight_sum_error\": {:.8e}, \"non_finite_vertices\": {}, \"poses\": [",
             truth(r.qa.passed),
             r.qa.inverted_triangles,
             r.qa.max_organic_area_stretch,
             r.qa.max_rigid_plate_strain,
+            r.qa.max_uv_seam_crack_mm,
             r.qa.max_weight_sum_error,
             r.qa.non_finite_vertices
         );
         for (pi, p) in r.qa.poses.iter().enumerate() {
             let _ = write!(
                 j,
-                "        {{\"name\": \"{}\", \"inverted_triangles\": {}, \"max_area_stretch\": {:.6}, \"max_rigid_plate_strain\": {:.6}, \"max_weight_sum_error\": {:.8e}, \"passed\": {}}}",
+                "        {{\"name\": \"{}\", \"inverted_triangles\": {}, \"max_area_stretch\": {:.6}, \"max_rigid_plate_strain\": {:.6}, \"max_uv_seam_crack_mm\": {:.6}, \"max_weight_sum_error\": {:.8e}, \"passed\": {}}}",
                 json_escape(&p.name),
                 p.inverted_triangles,
                 p.max_organic_area_stretch,
                 p.max_rigid_plate_strain,
+                p.max_uv_seam_crack_mm,
                 r.qa.max_weight_sum_error,
                 truth(p.passed)
             );

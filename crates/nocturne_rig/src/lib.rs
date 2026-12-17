@@ -24,7 +24,11 @@ pub mod skeleton;
 
 pub use fit::{fit_humanoid_warrior_to_mesh, fit_winged_quadruped_wyvern_to_mesh, HeroFitConfig};
 pub use glb_export::{export_rigged_glb, GlbPbrMaterial, RiggedGlbPart};
-pub use gvb::{bind_geodesic_voxel, transfer_weights_from_body, BindConfig, RigidIslandRule, SkinWeights};
+pub use gvb::{
+    bind_geodesic_voxel, enforce_jaw_separation, transfer_weights_from_body,
+    unify_uv_seam_weights, uv_seam_groups, BindConfig, RigidIslandRule, SkinWeights,
+    SEAM_WELD_EPS,
+};
 pub use qa::{
     verify_mesh_topology, verify_rig_deformation, DeformationQaConfig, DeformationQaReport,
     MeshQaReport, PoseQaReport,

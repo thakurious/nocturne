@@ -1457,3 +1457,87 @@ fn gvb_perf_budget_20k_tris() {
     // Every vertex should have a real closest-bone influence, not an empty fallback.
     assert!(weights.weights.iter().all(|w| w[0] > 0.0));
 }
+
+/// Duplicate the tube's longitudinal UV-seam ring so the two sides of the seam
+/// only touch through coincident 3D positions (distinct vertex indices).
+fn split_tube_uv_seam(tube: &MeshData, radial: usize, rings: usize) -> MeshData {
+    let mut mesh = tube.clone();
+    let n0 = mesh.positions.len();
+    for k in 0..=rings {
+        let src = k * radial;
+        mesh.positions.push(tube.positions[src]);
+        mesh.uvs.push(tube.uvs[src]);
+    }
+    let ring_idx = |k: usize, j: usize| -> u32 { (k * radial + (j % radial)) as u32 };
+    let seam_idx = |k: usize| -> u32 { (n0 + k) as u32 };
+    let mut indices = Vec::new();
+    for k in 0..rings {
+        for j in 0..radial {
+            let a = ring_idx(k, j);
+            let d = ring_idx(k + 1, j);
+            let (b, c) = if j + 1 == radial {
+                (seam_idx(k), seam_idx(k + 1))
+            } else {
+                (ring_idx(k, j + 1), ring_idx(k + 1, j + 1))
+            };
+            indices.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    let start_center = ((rings + 1) * radial) as u32;
+    let end_center = start_center + 1;
+    for j in 0..radial {
+        let r0 = ring_idx(0, j);
+        let r1 = if j + 1 == radial { seam_idx(0) } else { ring_idx(0, j + 1) };
+        indices.extend_from_slice(&[start_center, r1, r0]);
+        let e0 = ring_idx(rings, j);
+        let e1 = if j + 1 == radial { seam_idx(rings) } else { ring_idx(rings, j + 1) };
+        indices.extend_from_slice(&[end_center, e0, e1]);
+    }
+    mesh.indices = indices;
+    finalize_mesh(&mut mesh);
+    mesh
+}
+
+// =====================================================================================
+// Test 8: UV-seam duplicate vertices bind identically and never crack
+// =====================================================================================
+#[test]
+fn uv_seam_split_mesh_has_zero_deformation_cracks() {
+    let skeleton = Skeleton::humanoid_warrior();
+    let radial = 16usize;
+    let rings = 12usize;
+    let tube = make_tube(
+        &[
+            Vec3::new(0.0, 0.95, 0.0),
+            Vec3::new(0.0, 1.30, 0.0),
+            Vec3::new(0.0, 1.48, 0.0),
+        ],
+        &[0.12, 0.14, 0.11],
+        radial,
+        rings,
+    );
+    let mesh = split_tube_uv_seam(&tube, radial, rings);
+    assert_eq!(mesh.positions.len(), tube.positions.len() + rings + 1);
+    let weights = bind_geodesic_voxel(&mesh, &skeleton, &BindConfig::default());
+    check_weights_valid(&weights, mesh.positions.len(), skeleton.joints.len());
+
+    // Every seam duplicate must be bit-identical to its original counterpart.
+    let dup_base = mesh.positions.len() - (rings + 1);
+    for k in 0..=rings {
+        let orig = k * radial;
+        let dup = dup_base + k;
+        assert_eq!(weights.joints[orig], weights.joints[dup], "joints differ at seam ring {k}");
+        assert_eq!(weights.weights[orig], weights.weights[dup], "weights differ at seam ring {k}");
+    }
+
+    let report = verify_rig_deformation(&mesh, &skeleton, &weights, &DeformationQaConfig::default());
+    assert!(
+        report.max_uv_seam_crack_mm < 1e-3,
+        "UV-seam cracked open by {:.6} mm",
+        report.max_uv_seam_crack_mm
+    );
+    assert!(
+        report.poses.iter().all(|p| p.max_uv_seam_crack_mm < 1e-3),
+        "some pose opened the UV seam"
+    );
+}

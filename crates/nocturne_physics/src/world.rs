@@ -1,7 +1,10 @@
 //! PhysicsWorld: public engine-facing physics API backed by a private `rapier3d` simulation.
 
 use crate::body::*;
-use crate::joint::{JointDesc, JointHandle, JointMotor, JointRecord, JointSlot};
+use crate::joint::{
+    angular_motor_target_angles, AngularLimits, AngularPdMotor, JointDesc, JointHandle, JointMotor,
+    JointRecord, JointSlot,
+};
 use crate::shape::{CompoundHandle, HullHandle, Shape, ShapeData, TriMeshHandle};
 use crate::terrain::Terrain;
 use glam::{Quat, Vec3};
@@ -983,6 +986,18 @@ impl PhysicsWorld {
         self.dirty_any.set(true);
     }
 
+    /// Apply an impulse at a specific world-space point on a dynamic body.
+    /// Returns `true` when the impulse was applied, `false` for stale/fixed
+    /// handles or non-finite inputs.
+    pub fn apply_impulse_at_point(&mut self, handle: BodyHandle, impulse: Vec3, world_point: Vec3) -> bool {
+        let Some(b) = self.body(handle) else { return false };
+        if b.fixed || !crate::math::is_finite3(impulse) || !crate::math::is_finite3(world_point) {
+            return false;
+        }
+        self.apply_impulse(handle, impulse, Some(world_point));
+        true
+    }
+
     /// Explosion-style impulse. Impulse magnitude = `strength * falloff` (kg m/s, so light bodies fly further),
     /// applied at the body's point closest to `center` so off-centre hits tumble. falloff = 1 - d/radius.
     pub fn apply_radial_impulse(&mut self, center: Vec3, radius: f32, strength: f32) -> Vec<(BodyHandle, f32)> {
@@ -1061,8 +1076,10 @@ impl PhysicsWorld {
     // ------------------------------------------------------------------ joints
 
     pub fn add_joint(&mut self, desc: JointDesc) -> Option<JointHandle> {
+        let is_spherical_motor = matches!(desc, JointDesc::SphericalMotor { .. });
         let (ha, hb, aa, ab) = match desc {
             JointDesc::Spherical { body_a, body_b, anchor_a, anchor_b } => (body_a, body_b, anchor_a, anchor_b),
+            JointDesc::SphericalMotor { body_a, body_b, anchor_a, anchor_b, .. } => (body_a, body_b, anchor_a, anchor_b),
             JointDesc::Revolute { body_a, body_b, anchor_a, anchor_b, .. } => (body_a, body_b, anchor_a, anchor_b),
             JointDesc::Prismatic { body_a, body_b, anchor_a, anchor_b, .. } => (body_a, body_b, anchor_a, anchor_b),
             JointDesc::Spring { body_a, body_b, anchor_a, anchor_b, .. } => (body_a, body_b, anchor_a, anchor_b),
@@ -1084,6 +1101,9 @@ impl PhysicsWorld {
                 .local_anchor2(rv(anchor_b))
                 .build()
                 .into(),
+            JointDesc::SphericalMotor { anchor_a, anchor_b, motor, limits, .. } => {
+                build_spherical_motor_builder(anchor_a, anchor_b, motor, limits)?.build().into()
+            }
             JointDesc::Revolute { anchor_a, anchor_b, axis, limits, motor, .. } => {
                 if !crate::math::is_finite3(axis) || axis.length_squared() <= 1e-12 {
                     return None;
@@ -1166,8 +1186,64 @@ impl PhysicsWorld {
             body_b: hb,
             anchor_a: aa,
             anchor_b: ab,
+            spherical_motor: is_spherical_motor,
         });
         Some(JointHandle(idx, self.joints[idx as usize].gen))
+    }
+
+    /// Update the target relative rotation and PD gains of a
+    /// [`JointDesc::SphericalMotor`] joint at runtime.
+    ///
+    /// `target_local_rot` is the desired rotation of body B in body A's local
+    /// frame. Returns `false` for stale handles, non-spherical-motor joints,
+    /// non-finite inputs or negative gains/torque.
+    pub fn set_joint_target_rotation(
+        &mut self,
+        handle: JointHandle,
+        target_local_rot: Quat,
+        stiffness: f32,
+        damping: f32,
+        max_torque: f32,
+    ) -> bool {
+        if !target_local_rot.is_finite()
+            || !stiffness.is_finite()
+            || !damping.is_finite()
+            || !max_torque.is_finite()
+            || stiffness < 0.0
+            || damping < 0.0
+            || max_torque < 0.0
+        {
+            return false;
+        }
+        let Some(slot) = self.joints.get(handle.0 as usize) else { return false };
+        if slot.gen != handle.1 {
+            return false;
+        }
+        let Some(rec) = slot.joint.as_ref() else { return false };
+        if !rec.spherical_motor {
+            return false;
+        }
+        let rp_handle = rec.rp_handle;
+        let body_a = rec.body_a;
+        let body_b = rec.body_b;
+        let target = safe_rot(target_local_rot);
+        let targets = angular_motor_target_angles(target);
+        {
+            let rw = self.rw.get_mut();
+            let Some(joint) = rw.impulse_joints.get_mut(rp_handle, true) else { return false };
+            let axes = [rp::JointAxis::AngX, rp::JointAxis::AngY, rp::JointAxis::AngZ];
+            for (i, axis) in axes.into_iter().enumerate() {
+                joint
+                    .data
+                    .set_motor_model(axis, rp::MotorModel::ForceBased)
+                    .set_motor(axis, targets[i], 0.0, stiffness, damping)
+                    .set_motor_max_force(axis, max_torque);
+            }
+        }
+        // Keep the mirrored sleep state and Rapier activation coherent.
+        self.wake_body_raw(body_a.0);
+        self.wake_body_raw(body_b.0);
+        true
     }
 
     pub fn remove_joint(&mut self, h: JointHandle) -> bool {
@@ -1545,6 +1621,59 @@ impl PhysicsWorld {
 
 fn is_touching(active_pts: usize, impulse: f32) -> bool {
     active_pts > 0 || impulse > 0.0
+}
+
+fn build_spherical_motor_builder(
+    anchor_a: Vec3,
+    anchor_b: Vec3,
+    motor: AngularPdMotor,
+    limits: Option<AngularLimits>,
+) -> Option<rp::GenericJointBuilder> {
+    if !motor.stiffness.is_finite()
+        || !motor.damping.is_finite()
+        || !motor.max_torque.is_finite()
+        || motor.stiffness < 0.0
+        || motor.damping < 0.0
+        || motor.max_torque < 0.0
+        || !motor.target_rot.is_finite()
+    {
+        return None;
+    }
+    let target_rot = if motor.target_rot.length_squared() > 1e-10 {
+        motor.target_rot.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    let targets = angular_motor_target_angles(target_rot);
+    let mut b = rp::GenericJointBuilder::new(rp::JointAxesMask::LOCKED_SPHERICAL_AXES)
+        .contacts_enabled(false)
+        .local_anchor1(rv(anchor_a))
+        .local_anchor2(rv(anchor_b));
+    let axes = [rp::JointAxis::AngX, rp::JointAxis::AngY, rp::JointAxis::AngZ];
+    for (i, axis) in axes.into_iter().enumerate() {
+        b = b
+            .motor_model(axis, rp::MotorModel::ForceBased)
+            .set_motor(axis, targets[i], 0.0, motor.stiffness, motor.damping)
+            .motor_max_force(axis, motor.max_torque);
+    }
+    if let Some(lim) = limits {
+        if let Some(swing) = lim.swing_rad {
+            if !swing.is_finite() || swing < 0.0 {
+                return None;
+            }
+            let s = swing.abs();
+            b = b
+                .limits(rp::JointAxis::AngX, [-s, s])
+                .limits(rp::JointAxis::AngZ, [-s, s]);
+        }
+        if let Some((lo, hi)) = lim.twist_rad {
+            if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                return None;
+            }
+            b = b.limits(rp::JointAxis::AngY, [lo, hi]);
+        }
+    }
+    Some(b)
 }
 
 fn apply_motor(

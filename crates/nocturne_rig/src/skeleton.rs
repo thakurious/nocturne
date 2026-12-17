@@ -260,6 +260,16 @@ impl Skeleton {
     /// is the geometry that moves rigidly with each joint's pivoting transform.
     pub fn bone_segments(&self) -> Vec<Vec<(Vec3, Vec3)>> {
         let positions = self.bind_positions();
+        let globals = self.bind_globals();
+        let mut jaw_tips = vec![None; self.joints.len()];
+        for s in &self.sockets {
+            if s.name == "jaw_tip" && s.parent_joint < jaw_tips.len() {
+                let world = (globals[s.parent_joint] * s.local.matrix()).w_axis.truncate();
+                if world.is_finite() {
+                    jaw_tips[s.parent_joint] = Some(world);
+                }
+            }
+        }
         let mut children = vec![Vec::new(); self.joints.len()];
         for (i, j) in self.joints.iter().enumerate() {
             if let Some(p) = j.parent {
@@ -282,6 +292,15 @@ impl Skeleton {
             } else {
                 for &c in &children[i] {
                     segs.push((here, positions[c]));
+                }
+            }
+            // A jaw_tip socket extends the jaw's skinning bone along the full
+            // mandible so geodesic binding reaches the chin instead of only the hinge.
+            if j.role == JointRole::Jaw {
+                if let Some(tip) = jaw_tips[i] {
+                    if tip.distance(here) > 1e-4 {
+                        segs = vec![(here, tip)];
+                    }
                 }
             }
             out.push(segs);
@@ -524,7 +543,7 @@ impl Skeleton {
         let neck1 = b.add("neck_1", Some(neck0), Neck, Vec3::new(0.0, 1.30, -0.55), neck_limit);
         let neck2 = b.add("neck_2", Some(neck1), Neck, Vec3::new(0.0, 1.44, -0.74), neck_limit);
         let head = b.add("head", Some(neck2), Head, Vec3::new(0.0, 1.56, -0.94), neck_limit);
-        b.add("jaw", Some(head), Jaw, Vec3::new(0.0, 1.47, -1.07), neck_limit);
+        let jaw = b.add("jaw", Some(head), Jaw, Vec3::new(0.0, 1.47, -1.07), neck_limit);
 
         struct LegDef {
             label: &'static str,
@@ -714,6 +733,7 @@ impl Skeleton {
             ("tail_tip", tail_prev, Vec3::new(0.0, 0.76, 1.86)),
             ("wing_tip_l", wing_tip_l, Vec3::new(-1.15, 1.12, 0.02)),
             ("wing_tip_r", wing_tip_r, Vec3::new(1.15, 1.12, 0.02)),
+            ("jaw_tip", jaw, Vec3::new(0.0, 1.30, -1.25)),
         ];
         b.finish(&sockets)
     }

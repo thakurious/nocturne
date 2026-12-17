@@ -17,13 +17,18 @@ Planned in `docs/wave7/WAVE7_MASTER_PLAN.md` and `docs/wave7/W7-1B-universal-rig
 - `src/gvb.rs`: `BindConfig`, `RigidIslandRule`, `SkinWeights`,
   `bind_geodesic_voxel` (solid interior voxelization via exterior flood-fill, connected
   mesh island locking, 26-neighbor multi-source geodesic Dijkstra strictly through occupied
-  voxels, inverse-distance top-4 weights, graph-Laplacian smoothing) and
+  voxels, inverse-distance top-4 weights, graph-Laplacian smoothing),
+  `enforce_jaw_separation` (welded surface-geodesic separation of the mandible from the
+  upper snout/head when a skeleton provides a `jaw_tip` socket), `uv_seam_groups` /
+  `unify_uv_seam_weights` (deterministic 1 cm/10^-4 m position-weld clustering and unified
+  top-4 seam weights so coincident UV-seam vertices never tear apart) and
   `transfer_weights_from_body` for layered clothing.
 - `src/qa.rs`: `MeshQaReport` / `verify_mesh_topology` (consistency, NaN/Inf, degenerates,
   non-manifold and boundary edges, unit normals, triangle budget) and
   `DeformationQaConfig` / `DeformationQaReport` / `verify_rig_deformation` (12 extreme
   combat poses through CPU DQS measuring inverted triangles, organic area stretch,
-  rigid-plate strain, weight-sum error and non-finite vertices).
+  maximum stretched edge ratio, rigid-plate strain, weight-sum error, non-finite vertices
+  and maximum UV-seam crack opening in millimetres).
 - `src/glb_export.rs`: `RiggedGlbPart`, `GlbPbrMaterial`, `export_rigged_glb` writing
   `POSITION`, `NORMAL`, `TANGENT`, `TEXCOORD_0`, `JOINTS_0` (`u16x4`), `WEIGHTS_0`
   (`f32x4`), indices, `skins` with `inverseBindMatrices`, joint hierarchy nodes, socket
@@ -43,6 +48,9 @@ Planned in `docs/wave7/WAVE7_MASTER_PLAN.md` and `docs/wave7/W7-1B-universal-rig
 | `RigidIslandRule` | `gvb` | Selects connected islands locked 100% to one anchor joint |
 | `SkinWeights` | `gvb` | Per-vertex joints, weights and rigid mask |
 | `bind_geodesic_voxel` | `gvb` | Geodesic Voxel Binding with rigid-plate locking |
+| `enforce_jaw_separation` | `gvb` | Surface-geodesic lower-jaw / upper-head weight separation using the `jaw_tip` socket |
+| `uv_seam_groups` | `gvb` | Deterministic coincident-position weld clusters for UV-seam duplicates |
+| `unify_uv_seam_weights` | `gvb` | Average and unify top-4 weights across every UV-seam cluster |
 | `transfer_weights_from_body` | `gvb` | Barycentric + smoothed garment weight transfer |
 | `MeshQaReport` | `qa` | Mesh topology QA metrics and diagnostics |
 | `verify_mesh_topology` | `qa` | Hard topology QA gate |

@@ -3,8 +3,9 @@
 Reusable gameplay feel primitives for any 3D game built on the Nocturne engine: closed-form damped springs,
 angle/rotation/pose interpolation, a fly camera for inspection overrides, static geometry ray probing, generic
 3D camera rigs (third-person spring arm, orbit camera, deterministic trauma shake), grounded physical presence
-(weapon obstruction, tactical lean, body inertia, foot IK) and per-part compound hitboxes with obliquity- and
-durability-aware armor penetration.
+(weapon obstruction, tactical lean, body inertia, foot IK), per-part compound hitboxes with obliquity- and
+durability-aware armor penetration, a data-driven action-RPG combat timeline/input-buffer/state machine and a
+free-orbit / lock-on boss camera rig.
 
 Depends on `glam`, `nocturne_core`, `nocturne_physics` and `nocturne_render` — no game crates, procgen
 (at runtime), `wgpu` or `winit`.
@@ -18,6 +19,8 @@ Depends on `glam`, `nocturne_core`, `nocturne_physics` and `nocturne_render` —
 - `crates/nocturne_gameplay/src/camera_rig.rs`: `SpringArmCamera`, `OrbitCamera`, `CameraShake`, `SPRING_ARM_CLEARANCE` — chase, inspection and shake rigs.
 - `crates/nocturne_gameplay/src/presence.rs`: `WeaponObstructionConfig`, `WeaponObstructionSolver`, `WeaponObstructionState`, `LeanConfig`, `LeanController`, `BodyPresenceConfig`, `BodyPresenceRig`, `PresencePose`, `FootIkConfig`, `FootIkSolver`, `FootIkPose` — grounded physical presence against a Rapier-backed `PhysicsWorld`.
 - `crates/nocturne_gameplay/src/armor.rs`: `ArmorMaterial`, `ArmorLayer`, `HitZoneShape`, `HitZone`, `HitboxRig`, `ProjectileSpec`, `DamageKind`, `ImpactOutcome`, `LayerResult`, `ImpactReport` — data-driven compound hitboxes, obliquity effective thickness, glancing ricochet, layered pass-through, durability degradation and hit telemetry.
+- `crates/nocturne_gameplay/src/combat.rs`: `CombatActionId`, `CombatInput`, `ActionPhase`, `CancelKind`, `CancelWindow`, `CombatActionDef`, `InputBuffer`, `BufferedInput`, `ActiveAction`, `CombatantStats`, `IncomingHit`, `HitResolution`, `CombatStepReport`, `CombatantState` — engine-generic action timeline, 200 ms FIFO input buffer that ages through hitstop, cancel windows (dodge/combo-chain/parry/move), stamina/poise/stagger/riposte state and strict-priority hit resolution (i-frames > parry > guard/guard-break > hit/stance-break).
+- `crates/nocturne_gameplay/src/souls_camera.rs`: `SoulsCameraConfig`, `LockOnTarget`, `SoulsCameraRig` — third-person free-orbit / lock-on boss camera with weighted player-shoulder/boss-chest look-at, dynamic pullback scaling for giant creatures, critically-damped follow and look-at smoothing, `StaticProbe` wall clearance, directional impact micro-punch, deterministic trauma shake and FOV breathe.
 
 ## Public types and functions
 
@@ -71,11 +74,45 @@ Depends on `glam`, `nocturne_core`, `nocturne_physics` and `nocturne_render` —
 | `LayerResult` | `pub struct LayerResult` | Per-layer effective thickness, RHA resistance, penetration flag, residual integrity and velocity. |
 | `ImpactReport` | `pub struct ImpactReport` | Full hit telemetry: zone, point/normal, obliquity, effective thickness, outcome, health/armor damage, exit point/dir, residual velocity, spark intensity and layer results. |
 
+## Milestone 1C types and functions
+
+| Name | Signature | When to use |
+|---|---|---|
+| `CombatActionId` | `pub struct CombatActionId(pub u32)` | Stable action identifier; conventional ids `LIGHT_ATTACK`, `HEAVY_ATTACK`, `DODGE`, `PARRY` and `skill(index)`. |
+| `CombatInput` | `pub enum CombatInput` | `LightAttack`, `HeavyAttack`, `Dodge { dir_local }`, `GuardHold`, `Parry`, `Skill(u32)` buffered press events. |
+| `ActionPhase` | `pub enum ActionPhase` | `Windup`, `Active`, `Recovery`, `Finished` timeline phase. |
+| `CancelKind` | `pub enum CancelKind` | `Dodge`, `ComboChain(CombatActionId)`, `Parry`, `Move` cancel types. |
+| `CancelWindow` | `pub struct CancelWindow` | Kind plus inclusive `start_s..end_s` legal cancel window. |
+| `CombatActionDef` | `pub struct CombatActionDef` | Pure data for player or boss actions: timings, active/iframe/parry windows, stamina/damage/poise/hitstop/trauma, reach, warp window, cancel windows and `tracking_lock_s` heading lock. |
+| `BufferedInput` | `pub struct BufferedInput` | Timestamped input entry stored by `InputBuffer`. |
+| `InputBuffer` | `pub struct InputBuffer` | Fixed-horizon (default 0.20 s) FIFO queue; `push`, `advance`, `prune`, `consume_matching`, `peek_matching`. |
+| `ActiveAction` | `pub struct ActiveAction` | Running action id, `time_s` and `already_hit_targets` (prevents double hits). |
+| `CombatantStats` | `pub struct CombatantStats` | Blueprint for HP, stamina, poise, guard cone/chip, stagger, riposte and evade-cue tuning. |
+| `IncomingHit` | `pub struct IncomingHit` | Incoming blow payload: attacker id, damage, poise/stamina damage, hitstop, trauma and world `attack_dir`. |
+| `HitResolution` | `pub enum HitResolution` | Priority-ordered result: `Evaded`, `Parried`, `Blocked`, `GuardBroken`, `Hit`, `StanceBroken`. |
+| `CombatStepReport` | `pub struct CombatStepReport` | Per-tick phase, active windows, warp progress, allowed turn rate, regen pauses, fired input and cancel kind. |
+| `CombatantState` | `pub struct CombatantState` | Live HP/stamina/poise/stagger/riposte/guard/hitstop/action state with `step`, `resolve_incoming_hit`, `register_hit_target`, `turn_toward` and `set_guard`. |
+| `INPUT_BUFFER_HORIZON_S` | `pub const INPUT_BUFFER_HORIZON_S: f32` | Default 200 ms input-buffer horizon. |
+| `LIGHT_HITSTOP_S` | `pub const LIGHT_HITSTOP_S: f32` | Calibrated 55 ms light-hit hitstop. |
+| `HEAVY_HITSTOP_S` | `pub const HEAVY_HITSTOP_S: f32` | Calibrated 95 ms heavy-hit hitstop. |
+| `PARRY_HITSTOP_S` | `pub const PARRY_HITSTOP_S: f32` | Calibrated 130 ms parry hitstop. |
+| `STANCE_BREAK_HITSTOP_S` | `pub const STANCE_BREAK_HITSTOP_S: f32` | Calibrated 130 ms stance-break hitstop. |
+| `PARRY_POISE_DAMAGE` | `pub const PARRY_POISE_DAMAGE: f32` | Poise damage a parry deals to the attacker. |
+| `PARRY_INTERRUPT_STAGGER_S` | `pub const PARRY_INTERRUPT_STAGGER_S: f32` | Short stagger for a parried attacker whose poise survives. |
+| `DEFENDER_HITSTOP_SCALE` | `pub const DEFENDER_HITSTOP_SCALE: f32` | Asymmetric defender share of incoming hitstop. |
+| `BLOCK_HITSTOP_SCALE` | `pub const BLOCK_HITSTOP_SCALE: f32` | Guarded-hit hitstop scale. |
+| `SoulsCameraConfig` | `pub struct SoulsCameraConfig` | FOV, distances, weighted look-at, dynamic pullback, smoothing halflives, wall clearance, punch, shake seed and FOV-breathe tuning. |
+| `LockOnTarget` | `pub struct LockOnTarget` | Target `position`, standing `height_m` and horizontal `radius_m` (with `humanoid` and `giant_boss` presets). |
+| `SoulsCameraRig` | `pub struct SoulsCameraRig` | Free-orbit/lock-on camera: `update`, `update_free`, `update_lock_on`, `trigger_punch`, `add_trauma`, `trigger_fov_breathe`, `trigger_fov_breathe_weight`, `camera`. |
+| `FOV_BREATHE_MIN_DEG` | `pub const FOV_BREATHE_MIN_DEG: f32` | Minimum 3-degree FOV breathe on heavy events. |
+| `FOV_BREATHE_MAX_DEG` | `pub const FOV_BREATHE_MAX_DEG: f32` | Maximum 6-degree FOV breathe on heavy events. |
+
 ## Tests
 
-- `nice -n 10 cargo test --release -p nocturne_gameplay` — 25 existing unit tests plus 6 Wave 6 integration tests
-  (`tests/armor_presence.rs`: obliquity/ricochet, AP vs hollow-point vs melee, ceramic degradation until penetration,
-  weapon obstruction + lean clamp, dual-foot stair IK and the 1000-impact hitbox benchmark budget).
+- `nice -n 10 cargo test --release -p nocturne_gameplay` — unit tests in each module plus integration tests in
+  `crates/nocturne_gameplay/tests/armor_presence.rs` (Wave 6 armor/presence acceptance) and
+  `crates/nocturne_gameplay/tests/combat_souls.rs` (Milestone 1C combat priority/cancel soak and Souls camera framing
+  for a 1.85 m warrior vs a 4 m tall / 8.4 m wingspan giant boss, wall clearance, punch and FOV breathe).
 - `flock /data/nocturne/target/gpu.lock nice -n 10 cargo run --release -p nocturne_gameplay --example armor_showcase`
   — renders the W6-7 proving-range showcase (three 1280x800 PNGs and a 120-frame 960x600 H.264 video) into
   `/data/nocturne-scratch/w6-7/`.
@@ -96,3 +133,11 @@ Depends on `glam`, `nocturne_core`, `nocturne_physics` and `nocturne_render` —
 - `HitboxRig` supports multi-zone pass-through and ricochets deterministically from `(origin, dir, spec, seed)`; the
   primary report fields describe the first zone contacted while `health_damage`/`armor_damage`/`zones_hit` aggregate
   the whole path. Armor degradation is persistent per layer; there is no separate fracture/shard spawner.
+- `CombatantState` owns the action timeline and defensive windows; callers must call `step` at least once after
+  any state change before resolving a hit so the cached i-frame/parry flags are current. Inputs map to conventional
+  action ids when idle; `CancelKind::ComboChain` windows allow the earliest buffered attack (or matching `Skill`) to
+  chain into the window's target id. Melee reach and motion-warp windows are exposed as data for the animation/root
+  layer (`warp_start_s`/`warp_end_s`, `attack_reach_m`) rather than driving transforms directly.
+- `SoulsCameraRig` probes a single ray from the player pivot along the arm direction (not a camera sphere) and hard-caps
+  the resolved distance in front of walls; impact micro-punch is applied after clearance and stays small (< 0.1 m).
+  Lock-on ignores `look_delta` so framing always tracks the target; free orbit applies a spring-smoothed arm length.

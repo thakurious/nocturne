@@ -49,6 +49,28 @@ dual-quaternion skinning math come from `nocturne_rig`.
   + inertialization + root motion integration + foot locking + clavicle/twist
   post-pass + FABRIK neck/tail lock-on + two-handed hilt IK + spring chains),
   and single-FK `skin_palette` DQS bone-palette generation.
+- `src/graph.rs` — composable layered `AnimGraph`: single-clip / 2D blend-space /
+  external Motion Matching base locomotion, masked `AnimLayer` fades, exact
+  `AdditiveLayer` deltas, quintic `Inertializer` transitions, and always-run
+  post-graph hooks/flags for pose warping, motion warping, full-body IK and
+  two-handed weapon IK.
+- `src/motion_matching.rs` — critically damped `TrajectoryPredictor`
+  (`+0.2/0.4/0.6 s`), normalized `MotionFeature` + `FeatureWeights`, flat
+  searchable `MotionDatabase` (auto foot tagging, trajectories, foot velocities,
+  contacts, tag filters, continuation hysteresis) and runtime `MotionMatcher`.
+- `src/quadruped_gait.rs` — engine-generic procedural quadruped/multi-legged
+  `QuadrupedGaitSolver` and contact-locked FBIK: `GaitKind` (`Idle`, `Stalk`,
+  `Walk`, `Trot`, `Gallop`, `PivotInPlace`) with configurable `GaitParams`
+  (phase offsets, duty factor, step height, speed-scaled stride frequency,
+  pivot yaw scaling), `LimbSpec` leg bindings, world-space stance paw locking
+  (sub-2 mm slip), velocity + angular-velocity landing prediction with bell
+  clearance arcs, force-driven swing triggers (max stride radius / yaw pivot),
+  pelvis height + slope plane pitch/roll coupling, spine/neck S-curve turn
+  bend, phase-lagged tail counterbalance and optional winged-creature wing lag.
+- `src/warping.rs` — `StrideWarper` (speed-matched stride IK), `OrientationWarper`
+  (lock-on strafe upper/lower counter-rotation within spine limits),
+  `SlopeWarper` (terrain tilt + leg compression) and `MotionWarper` (target-
+  aligned root-motion warping with strict yaw lock after `lock_rot_s`).
 
 ## Runtime pipeline
 
@@ -90,7 +112,11 @@ The acceptance suite lives in `crates/nocturne_anim/tests/anim_combat_tests.rs`
 and covers inertialization smoothness, sub-millimetre two-handed hilt lock,
 zero-skate foot locking on both skeletons, joint-limit and deformation QA for
 all compiled skills, swept blade tracker/ribbon validity, and the two-hero
-runtime performance budget. Unit tests live in `crates/nocturne_anim/src/unit_tests.rs`.
+runtime performance budget. Unit tests live in `crates/nocturne_anim/src/unit_tests.rs`,
+and the 5-second wyvern gait gym test lives in `src/quadruped_gait.rs`
+(`wyvern_five_second_manoeuvre_locks_every_stance_paw_under_2mm`) plus the
+motion-matching trajectory predictor step-response test. 22 lib unit tests +
+6 acceptance tests pass.
 
 ```text
 nice -n 10 cargo test --release -p nocturne_anim --lib --test anim_combat_tests

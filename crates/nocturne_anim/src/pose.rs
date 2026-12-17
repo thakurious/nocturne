@@ -147,6 +147,12 @@ pub const POSE_FLAG_TWO_HANDED_SOLVED: u32 = 1 << 0;
 pub const POSE_FLAG_FOOT_LOCKED: u32 = 1 << 1;
 pub const POSE_FLAG_INERTIALIZED: u32 = 1 << 2;
 pub const POSE_FLAG_HITSTOP: u32 = 1 << 3;
+/// Pose-warping post-graph hook ran on this frame.
+pub const POSE_FLAG_POSE_WARPED: u32 = 1 << 4;
+/// Motion-warping post-graph hook ran on this frame.
+pub const POSE_FLAG_MOTION_WARPED: u32 = 1 << 5;
+/// Full-body IK post-graph hook ran on this frame.
+pub const POSE_FLAG_FULL_BODY_IK: u32 = 1 << 6;
 
 impl Pose {
     /// Bind/T-pose for a skeleton.
@@ -221,6 +227,12 @@ impl Pose {
             root_delta: Transform { pos: root_pos, rot: root_rot.normalize(), scale: base.root_delta.scale },
             flags: base.flags | additive_delta.flags,
         }
+    }
+
+    /// Alias for [`Pose::additive_from_reference`]: exact additive delta that
+    /// takes `reference` to `pose`.
+    pub fn difference_from_ref(reference: &Pose, pose: &Pose) -> Pose {
+        Self::additive_from_reference(reference, pose)
     }
 
     /// Extract the exact additive local delta that takes `reference` to `pose`.
