@@ -397,9 +397,10 @@ pub struct MaterialGpu {
     pub emissive: [f32; 4],
     /// x roughness factor, y metallic factor, z uv_scale
     pub params: [f32; 4],
-    /// x texture layer, y kind (0 standard, 1 terrain), z triplanar, w detail layer
+    /// x texture layer, y kind (0 standard, 1 terrain, 2 interior glass), z triplanar, w detail layer
     pub ids: [u32; 4],
-    /// Terrain layer material ids.
+    /// Terrain layer material ids (kind == 1) or packed f32 bits for InteriorGlass (kind == 2):
+    /// x = room_depth, y = lit_ratio, z = mullion_width, w = 0.
     pub terrain: [u32; 4],
     /// x detail_scale, y detail_strength, z parallax height scale
     pub detail: [f32; 4],
@@ -1217,6 +1218,15 @@ impl MaterialTable {
                 let c = |m: MaterialId| if m.0 < self.count { m.0 } else { 0 };
                 (1, [c(layers[0]), c(layers[1]), c(layers[2]), 0])
             }
+            MaterialKind::InteriorGlass { room_depth, lit_ratio, mullion_width } => (
+                2,
+                [
+                    room_depth.clamp(0.15, 4.0).to_bits(),
+                    lit_ratio.clamp(0.0, 1.0).to_bits(),
+                    mullion_width.clamp(0.0, 0.35).to_bits(),
+                    0,
+                ],
+            ),
         };
         let g = MaterialGpu {
             base_color: desc.base_color,

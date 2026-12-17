@@ -481,6 +481,111 @@ impl FaceFrame {
         );
     }
 
+    /// Protruding horizontal slab/bar on a face (omits hidden back and end caps buried in piers: 6 tris).
+    #[allow(clippy::too_many_arguments)]
+    fn face_horiz_bar(
+        &self,
+        rm: &mut SlotMeshes,
+        slot: MatSlot,
+        u0: f32,
+        u1: f32,
+        y0: f32,
+        y1: f32,
+        d0: f32,
+        d1: f32,
+    ) {
+        if u1 - u0 <= 1e-4 || y1 - y0 <= 1e-4 || d1 - d0 <= 1e-4 {
+            return;
+        }
+        let p = |u: f32, y: f32, d: f32| self.point(u, y, d);
+        let n = self.normal3();
+        rm.add_quad(slot, [p(u0, y0, d1), p(u1, y0, d1), p(u1, y1, d1), p(u0, y1, d1)], n);
+        rm.add_quad(slot, [p(u0, y1, d0), p(u0, y1, d1), p(u1, y1, d1), p(u1, y1, d0)], Vec3::Y);
+        rm.add_quad(slot, [p(u0, y0, d0), p(u1, y0, d0), p(u1, y0, d1), p(u0, y0, d1)], Vec3::NEG_Y);
+    }
+
+    /// Protruding vertical fin/column on a face (omits hidden back/top/bottom caps: 6 tris).
+    #[allow(clippy::too_many_arguments)]
+    fn face_vert_fin(
+        &self,
+        rm: &mut SlotMeshes,
+        slot: MatSlot,
+        u0: f32,
+        u1: f32,
+        y0: f32,
+        y1: f32,
+        d0: f32,
+        d1: f32,
+    ) {
+        if u1 - u0 <= 1e-4 || y1 - y0 <= 1e-4 || d1 - d0 <= 1e-4 {
+            return;
+        }
+        let p = |u: f32, y: f32, d: f32| self.point(u, y, d);
+        let n = self.normal3();
+        let s = self.side3();
+        rm.add_quad(slot, [p(u0, y0, d1), p(u1, y0, d1), p(u1, y1, d1), p(u0, y1, d1)], n);
+        rm.add_quad(slot, [p(u1, y0, d0), p(u1, y1, d0), p(u1, y1, d1), p(u1, y0, d1)], s);
+        rm.add_quad(slot, [p(u0, y0, d0), p(u0, y0, d1), p(u0, y1, d1), p(u0, y1, d0)], -s);
+    }
+
+    /// 3D diagonal structural beam on a face plane from `(u0, y0)` to `(u1, y1)` with width `w`
+    /// and depth span `[d0, d1]` (front + 2 visible side thickness faces: 6 tris).
+    #[allow(clippy::too_many_arguments)]
+    fn face_diag_strut(
+        &self,
+        rm: &mut SlotMeshes,
+        slot: MatSlot,
+        u0: f32,
+        y0: f32,
+        u1: f32,
+        y1: f32,
+        half_w: f32,
+        d0: f32,
+        d1: f32,
+    ) {
+        let du = u1 - u0;
+        let dy = y1 - y0;
+        let len = (du * du + dy * dy).sqrt();
+        if len < 1e-4 || d1 - d0 <= 1e-4 {
+            return;
+        }
+        let nu = -dy / len * half_w;
+        let ny = du / len * half_w;
+        let p = |u: f32, y: f32, d: f32| self.point(u, y, d);
+        let n = self.normal3();
+        let perp = (self.side3() * nu + Vec3::Y * ny).normalize_or_zero();
+        rm.add_quad(
+            slot,
+            [
+                p(u0 - nu, y0 - ny, d1),
+                p(u1 - nu, y1 - ny, d1),
+                p(u1 + nu, y1 + ny, d1),
+                p(u0 + nu, y0 + ny, d1),
+            ],
+            n,
+        );
+        rm.add_quad(
+            slot,
+            [
+                p(u0 + nu, y0 + ny, d0),
+                p(u0 + nu, y0 + ny, d1),
+                p(u1 + nu, y1 + ny, d1),
+                p(u1 + nu, y1 + ny, d0),
+            ],
+            perp,
+        );
+        rm.add_quad(
+            slot,
+            [
+                p(u0 - nu, y0 - ny, d0),
+                p(u1 - nu, y1 - ny, d0),
+                p(u1 - nu, y1 - ny, d1),
+                p(u0 - nu, y0 - ny, d1),
+            ],
+            -perp,
+        );
+    }
+
     fn wall_quad(
         &self,
         rm: &mut SlotMeshes,
@@ -881,18 +986,456 @@ fn add_arcade_bay(
     }
 }
 
+#[inline]
+fn facade_hash(seed: u64, a: i32, b: i32) -> f32 {
+    let mut x = seed
+        ^ (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (b as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    ((x >> 40) as f32) * (1.0 / 16_777_216.0)
+}
+
+/// True 3D recessed architectural facade builder for modern/sci-fi skyscrapers and mid-rises:
+/// protruding vertical structural fins & corner mega-columns, protruding horizontal floor spandrel
+/// slab ledges every story, deeply recessed dark reflective glass window bays with selective
+/// 15-20% interior lit rooms, recessed mechanical sky-lobby louver floors, optional X-bracing
+/// exoskeleton, recessed 0.75 m apartment balconies, wall-mounted AC units, fire-escape landings,
+/// projecting double-sided neon blade signs, and external glass elevator shafts.
+#[allow(clippy::too_many_arguments)]
+fn build_recessed_curtain_facade(
+    rm: &mut SlotMeshes,
+    facade: &FacadeRule,
+    frame: &FaceFrame,
+    y_start: f32,
+    height: f32,
+    tier_stories: u32,
+    seed: u64,
+    is_ground: bool,
+    edge_idx: usize,
+    taper: f32,
+) {
+    let width = frame.width;
+    let wall = facade.wall_mat;
+    let trim = facade.trim_mat;
+    let glass = facade.window_mat;
+    let lit_glass = facade.lit_window_mat.unwrap_or(glass);
+    let accent = facade.accent_mat;
+
+    let recess = facade.window_recess_m.clamp(0.30, 0.60);
+    let fin_d = facade.fin_depth_m.clamp(0.32, 0.72);
+    let spandrel_d = facade.spandrel_depth_m.clamp(0.24, 0.50);
+    let balc_d = facade.recessed_balcony_depth_m.clamp(0.0, 0.90);
+
+    // Narrow chamfered / stepped corner facets become sleek solid structural corner mega-pylons
+    // with crisp horizontal architectural shadow reveals (avoids cramped slivers & saves tris).
+    if width < 3.4 {
+        frame.face_vert_fin(rm, wall, -width * 0.5, width * 0.5, y_start, y_start + height, -0.25, fin_d * 0.55);
+        let n_bands = ((height / (facade.story_height_m * 1.5).max(5.0)).round() as usize).clamp(1, 3);
+        let bh = height / n_bands as f32;
+        for s in 1..=n_bands {
+            let yy = y_start + s as f32 * bh;
+            frame.face_horiz_bar(
+                rm,
+                trim,
+                -width * 0.5 - 0.03,
+                width * 0.5 + 0.03,
+                yy - 0.16,
+                yy + 0.16,
+                fin_d * 0.35,
+                fin_d * 0.72,
+            );
+        }
+        return;
+    }
+
+    // Real multi-story division per tier (3-5 stories/tier keeps 500m cities well under 2.5M tris).
+    let raw_stories = tier_stories.max((height / facade.story_height_m.max(3.2)).round() as u32);
+    let n_stories = if is_ground {
+        raw_stories.clamp(2, 4) as usize
+    } else {
+        raw_stories.clamp(2, 5) as usize
+    };
+    let bay_target = facade.bay_width_m.clamp(3.6, 5.4);
+    let bays = (width / bay_target).round().clamp(2.0, 4.0) as i32;
+    let bay_w = width / bays as f32;
+    let pier_w = facade.pier_width_m.clamp(0.28, (bay_w * 0.32).max(0.28));
+    let ground_h = if is_ground && n_stories >= 2 {
+        (facade.story_height_m * 1.18).clamp(4.0, 5.4).min(height * 0.42)
+    } else {
+        height / n_stories as f32
+    };
+    let upper_h = if is_ground && n_stories >= 2 {
+        (height - ground_h) / (n_stories - 1) as f32
+    } else {
+        height / n_stories as f32
+    };
+
+    // Story Y spans helper.
+    let story_span = |s: usize| -> (f32, f32) {
+        if is_ground && n_stories >= 2 {
+            if s == 0 {
+                (y_start, y_start + ground_h)
+            } else {
+                let y0 = y_start + ground_h + (s - 1) as f32 * upper_h;
+                (y0, y0 + upper_h)
+            }
+        } else {
+            let y0 = y_start + s as f32 * upper_h;
+            (y0, y0 + upper_h)
+        }
+    };
+
+    // Determine if this tier contains a deeply recessed mechanical sky-lobby / louver floor.
+    let sky_lobby_story: Option<usize> = if facade.sky_lobby_every_n_floors > 0 && n_stories >= 4 {
+        let target = if is_ground { n_stories - 1 } else { n_stories / 2 };
+        if target > 0 { Some(target) } else { None }
+    } else {
+        None
+    };
+
+    // ---- 1) Base plinth & horizontal floor spandrel ledges at EVERY story ----
+    let base_out = (spandrel_d + 0.14).max(0.36);
+    frame.face_horiz_bar(rm, trim, -width * 0.5 - 0.06, width * 0.5 + 0.06, y_start, y_start + 0.42, -recess, base_out);
+
+    for s in 0..n_stories {
+        let (sy0, sy1) = story_span(s);
+        let sh = sy1 - sy0;
+        let is_ground_shop = is_ground && s == 0;
+        let is_sky_lobby = sky_lobby_story == Some(s);
+        let has_balcony = balc_d > 0.15 && !is_ground_shop && !is_sky_lobby;
+
+        // Horizontal protruding 3D floor spandrel slab band at the top of each story (6 tris!).
+        let spandrel_h = if is_ground_shop {
+            (sh * 0.16).clamp(0.48, 0.78)
+        } else if is_sky_lobby {
+            (sh * 0.14).clamp(0.40, 0.62)
+        } else {
+            (sh * 0.21).clamp(0.50, 0.84)
+        };
+        let slab_back = if has_balcony { -balc_d } else if is_sky_lobby { -recess - 0.35 } else { -recess };
+        let slab_front = if has_balcony { spandrel_d.max(0.36) } else { spandrel_d };
+        frame.face_horiz_bar(
+            rm,
+            wall,
+            -width * 0.5,
+            width * 0.5,
+            sy1 - spandrel_h,
+            sy1,
+            slab_back,
+            slab_front,
+        );
+
+        let win_y0 = sy0 + if is_ground_shop { 0.42 } else if has_balcony { 0.04 } else { 0.08 };
+        let win_y1 = sy1 - spandrel_h;
+
+        if is_sky_lobby {
+            // Deeply recessed mechanical sky-lobby / louver notch across the full face.
+            let notch_d = -(recess + 0.38);
+            frame.wall_quad(rm, trim, -width * 0.5, width * 0.5, sy0, win_y1, notch_d);
+            // 2 protruding horizontal dark steel ventilation louver blades across full face.
+            for l in 0..2 {
+                let ly = sy0 + (win_y1 - sy0) * (l as f32 + 0.5) / 2.0;
+                frame.face_horiz_bar(
+                    rm,
+                    trim,
+                    -width * 0.5 + pier_w * 0.4,
+                    width * 0.5 - pier_w * 0.4,
+                    ly - 0.14,
+                    ly + 0.14,
+                    notch_d + 0.12,
+                    -recess + 0.12,
+                );
+            }
+            // Bold structural V-truss columns inside the recessed sky-lobby notch.
+            let mid = 0.0f32;
+            frame.face_diag_strut(rm, trim, -width * 0.42, sy0, mid, win_y1, 0.12, -recess - 0.10, -recess + 0.10);
+            frame.face_diag_strut(rm, trim, width * 0.42, sy0, mid, win_y1, 0.12, -recess - 0.10, -recess + 0.10);
+            if facade.neon_trim_color.is_some() || facade.sky_lobby_every_n_floors > 0 {
+                frame.wall_quad(
+                    rm,
+                    accent,
+                    -width * 0.5 + pier_w,
+                    width * 0.5 - pier_w,
+                    win_y1 - 0.15,
+                    win_y1 - 0.03,
+                    -recess + 0.02,
+                );
+            }
+            continue;
+        }
+
+        // Continuous balcony handrail across the full face (10 tris/story instead of 144!).
+        if has_balcony {
+            let rail_d = 0.28f32;
+            frame.face_horiz_bar(rm, trim, -width * 0.5, width * 0.5, sy0 + 0.90, sy0 + 0.99, rail_d - 0.05, rail_d + 0.04);
+            frame.wall_quad(rm, trim, -width * 0.5, width * 0.5, sy0 + 0.44, sy0 + 0.52, rail_d + 0.02);
+        } else if !is_ground_shop && (win_y1 - win_y0) > 2.0 && facade.aperture != ApertureKind::IndustrialVent {
+            // Single continuous recessed horizontal transom bar across the whole face (6 tris!).
+            let ty = win_y0 + (win_y1 - win_y0) * 0.68;
+            frame.face_horiz_bar(rm, trim, -width * 0.5, width * 0.5, ty - 0.045, ty + 0.045, -recess, -recess + 0.14);
+        }
+
+        // Ground-floor cantilevered corrugated dark steel rain awning spanning full face (6 tris!).
+        if is_ground_shop {
+            let p = |u: f32, y: f32, d: f32| frame.point(u, y, d);
+            let aw = 1.15f32;
+            let y_roof = sy1 - spandrel_h + 0.04;
+            let y_edge = y_roof - 0.34;
+            let au0 = -width * 0.5 + 0.22;
+            let au1 = width * 0.5 - 0.22;
+            rm.add_quad(
+                trim,
+                [p(au0, y_roof, 0.06), p(au1, y_roof, 0.06), p(au1, y_edge, aw), p(au0, y_edge, aw)],
+                Vec3::new(0.0, 1.0, 0.30).normalize(),
+            );
+            rm.add_quad(
+                trim,
+                [p(au0, y_edge - 0.07, aw), p(au1, y_edge - 0.07, aw), p(au1, y_roof - 0.07, 0.06), p(au0, y_roof - 0.07, 0.06)],
+                Vec3::new(0.0, -1.0, 0.30).normalize(),
+            );
+            frame.face_horiz_bar(rm, trim, au0, au1, y_edge - 0.14, y_edge + 0.02, aw - 0.06, aw + 0.04);
+            if facade.neon_trim_color.is_some() {
+                frame.wall_quad(rm, accent, au0 + 0.25, au1 - 0.25, y_edge - 0.11, y_edge - 0.03, aw + 0.055);
+            }
+        }
+
+        // Per-bay recessed window glazing, storefronts, vents & AC compressor units.
+        for b in 0..bays {
+            let u0 = -width * 0.5 + b as f32 * bay_w;
+            let u1 = u0 + bay_w;
+            let inner0 = u0 + pier_w * 0.42;
+            let inner1 = u1 - pier_w * 0.42;
+
+            if is_ground_shop {
+                let shop_d = -(recess + 0.20).max(0.52);
+                let h = facade_hash(seed, b, edge_idx as i32);
+                let pane_mat = if h < 0.72 { lit_glass } else { glass };
+                frame.wall_quad(rm, pane_mat, inner0, inner1, win_y0, win_y1, shop_d);
+            } else if has_balcony {
+                let h = facade_hash(seed, s as i32 * 13 + b, edge_idx as i32);
+                let pane_mat = if h < 0.20 { lit_glass } else { glass };
+                frame.wall_quad(rm, pane_mat, inner0, inner1, win_y0, win_y1, -balc_d);
+            } else if facade.aperture == ApertureKind::IndustrialVent {
+                let h = facade_hash(seed, s as i32 * 11 + b, edge_idx as i32);
+                if h < 0.30 {
+                    let pane_mat = if h < 0.14 { lit_glass } else { glass };
+                    frame.wall_quad(rm, pane_mat, inner0, inner1, win_y0 + 0.10, win_y1 - 0.10, -recess);
+                } else {
+                    frame.wall_quad(rm, wall, inner0, inner1, win_y0, win_y1, -recess * 0.6);
+                    let vy0 = win_y0 + (win_y1 - win_y0) * 0.26;
+                    let vy1 = win_y1 - (win_y1 - win_y0) * 0.22;
+                    frame.face_horiz_bar(rm, trim, inner0 + 0.18, inner1 - 0.18, vy0, vy1, -recess * 0.5, 0.24);
+                }
+            } else {
+                // Recessed dark reflective glass window bay (only ~17% selective subtle interior glow!).
+                let h = facade_hash(seed, s as i32 * 17 + b, edge_idx as i32);
+                let pane_mat = if h < 0.17 { lit_glass } else { glass };
+                frame.wall_quad(rm, pane_mat, inner0, inner1, win_y0, win_y1, -recess);
+            }
+
+            // 3D wall-mounted AC compressor units on mid-rise residential / streetfront facades.
+            if facade.ac_unit_density > 0.05 && !is_ground_shop && !has_balcony {
+                let ha = facade_hash(seed ^ 0xAC1D, s as i32 * 23 + b, edge_idx as i32);
+                if ha < facade.ac_unit_density * 0.48 {
+                    let ax = if b % 2 == 0 { inner0 + 0.42 } else { inner1 - 0.42 };
+                    let ay = sy0 + 0.22;
+                    frame.face_horiz_bar(rm, trim, ax - 0.34, ax + 0.34, ay, ay + 0.48, 0.0, 0.38);
+                }
+            }
+        }
+    }
+
+    // ---- 2) Full-height protruding 3D vertical structural fins, corner mega-columns & balcony dividers ----
+    let fin_back = if balc_d > 0.15 { -balc_d } else { -recess - 0.05 };
+    for b in 0..=bays {
+        let u = -width * 0.5 + b as f32 * bay_w;
+        let is_corner = b == 0 || b == bays;
+        let fw = if is_corner { pier_w * 1.45 } else { pier_w * 0.82 };
+        let fd = if is_corner { fin_d + taper.max(0.0) * 0.35 } else { fin_d * 0.84 };
+        let mat = if is_corner || balc_d > 0.15 { wall } else { trim };
+        frame.face_vert_fin(rm, mat, u - fw * 0.5, u + fw * 0.5, y_start, y_start + height, fin_back, fd);
+        if is_corner && taper > 0.02 && is_ground {
+            frame.face_vert_fin(
+                rm,
+                wall,
+                u - fw * 0.65,
+                u + fw * 0.65,
+                y_start,
+                y_start + ground_h * 1.15,
+                0.0,
+                fd + 0.28,
+            );
+        }
+    }
+
+    // ---- 3) Full-height recessed 3D vertical sub-mullions inside each bay (6 tris each across ALL floors!) ----
+    let sub_cols = facade.mullion_cols.clamp(1, 2);
+    if sub_cols >= 2 && balc_d <= 0.15 {
+        for b in 0..bays {
+            let u0 = -width * 0.5 + b as f32 * bay_w;
+            let u1 = u0 + bay_w;
+            let um = 0.5 * (u0 + u1);
+            frame.face_vert_fin(
+                rm,
+                trim,
+                um - 0.048,
+                um + 0.048,
+                y_start + 0.42,
+                y_start + height - 0.20,
+                -recess,
+                -recess + 0.16,
+            );
+        }
+    }
+
+    // ---- 4) External diagonal steel X-bracing exoskeleton (Brutalist Megablocks, bold 2-bay mega-X!) ----
+    if facade.x_bracing && n_stories >= 2 {
+        let xd0 = fin_d * 0.58;
+        let xd1 = fin_d * 0.98;
+        let mut s = if is_ground { 1 } else { 0 };
+        while s < n_stories {
+            let s_end = (s + 2).min(n_stories) - 1;
+            let (ya, _) = story_span(s);
+            let (_, yb) = story_span(s_end);
+            let x_spans = if bays >= 4 { 2 } else { 1 };
+            let span_w = width / x_spans as f32;
+            for k in 0..x_spans {
+                let u0 = -width * 0.5 + k as f32 * span_w + pier_w * 0.45;
+                let u1 = -width * 0.5 + (k + 1) as f32 * span_w - pier_w * 0.45;
+                frame.face_diag_strut(rm, trim, u0, ya, u1, yb, 0.16, xd0, xd1);
+                frame.face_diag_strut(rm, trim, u1, ya, u0, yb, 0.16, xd0, xd1);
+            }
+            s += 2;
+        }
+    }
+
+    // ---- 5) Multi-layered projecting perpendicular neon blade signs (Streetfront Mid-Rise) ----
+    if matches!(facade.aperture, ApertureKind::NeonSignBay) && (is_ground || edge_idx % 2 == 0) {
+        let sign_bays = if bays >= 3 { 2 } else { 1 };
+        for sb in 0..sign_bays {
+            let b_idx = if sb == 0 { 0 } else { bays - 1 };
+            let bu = -width * 0.5 + (b_idx as f32 + 0.5) * bay_w;
+            let sy_lo = y_start + if is_ground { ground_h * 0.85 } else { 1.2 };
+            let sy_hi = (sy_lo + (if sb == 0 { 4.8 } else { 3.6 })).min(y_start + height - 0.8);
+            if sy_hi - sy_lo < 1.8 {
+                continue;
+            }
+            let proj = if sb == 0 { 1.32 } else { 1.05 };
+            frame.face_vert_fin(rm, trim, bu - 0.08, bu + 0.08, sy_lo, sy_hi, 0.24, 0.24 + proj);
+            let p = |u: f32, y: f32, d: f32| frame.point(u, y, d);
+            let s3 = frame.side3();
+            rm.add_quad(
+                accent,
+                [
+                    p(bu + 0.095, sy_lo + 0.14, 0.32),
+                    p(bu + 0.095, sy_lo + 0.14, 0.16 + proj),
+                    p(bu + 0.095, sy_hi - 0.14, 0.16 + proj),
+                    p(bu + 0.095, sy_hi - 0.14, 0.32),
+                ],
+                s3,
+            );
+            rm.add_quad(
+                accent,
+                [
+                    p(bu - 0.095, sy_lo + 0.14, 0.16 + proj),
+                    p(bu - 0.095, sy_lo + 0.14, 0.32),
+                    p(bu - 0.095, sy_hi - 0.14, 0.32),
+                    p(bu - 0.095, sy_hi - 0.14, 0.16 + proj),
+                ],
+                -s3,
+            );
+        }
+    }
+
+    // ---- 6) External steel fire-escape stair landings (Night-City Streetfront Mid-Rise) ----
+    if facade.fire_escape && edge_idx == 0 && n_stories >= 2 {
+        let fe_u0 = -width * 0.5 + pier_w * 0.6;
+        let fe_u1 = (fe_u0 + bay_w * 0.92).min(width * 0.5 - pier_w * 0.6);
+        let fe_d = 0.92f32;
+        for s in 1..n_stories {
+            let (sy0, sy1) = story_span(s);
+            frame.face_horiz_bar(rm, trim, fe_u0, fe_u1, sy0 - 0.08, sy0 + 0.05, 0.0, fe_d);
+            frame.wall_quad(rm, trim, fe_u0, fe_u1, sy0 + 0.86, sy0 + 0.95, fe_d);
+            if s + 1 < n_stories {
+                let (ua, ub) = if s % 2 == 0 { (fe_u0 + 0.15, fe_u1 - 0.15) } else { (fe_u1 - 0.15, fe_u0 + 0.15) };
+                frame.face_diag_strut(rm, trim, ua, sy0 + 0.05, ub, sy1 - 0.05, 0.08, fe_d - 0.24, fe_d - 0.06);
+            }
+        }
+    }
+
+    // ---- 7) Glass-fronted external elevator shaft with illuminated cab (Industrial Cyber-Tech Hub) ----
+    if facade.external_elevator && edge_idx == 0 && width >= 6.5 {
+        let ew = 1.25f32;
+        let ed = 1.48f32;
+        let p = |u: f32, y: f32, d: f32| frame.point(u, y, d);
+        let n = frame.normal3();
+        let s3 = frame.side3();
+        for &su in &[-ew, ew] {
+            frame.face_vert_fin(rm, trim, su - 0.12, su + 0.12, y_start, y_start + height, 0.0, ed + 0.08);
+        }
+        for s in 0..=n_stories {
+            let yy = if s == n_stories { y_start + height - 0.12 } else { story_span(s).0 };
+            frame.face_horiz_bar(rm, trim, -ew - 0.12, ew + 0.12, yy - 0.10, yy + 0.10, 0.0, ed + 0.10);
+        }
+        rm.add_quad(glass, [p(-ew + 0.10, y_start + 0.3, ed), p(ew - 0.10, y_start + 0.3, ed), p(ew - 0.10, y_start + height - 0.3, ed), p(-ew + 0.10, y_start + height - 0.3, ed)], n);
+        rm.add_quad(glass, [p(ew, y_start + 0.3, 0.15), p(ew, y_start + 0.3, ed - 0.08), p(ew, y_start + height - 0.3, ed - 0.08), p(ew, y_start + height - 0.3, 0.15)], s3);
+        rm.add_quad(glass, [p(-ew, y_start + 0.3, ed - 0.08), p(-ew, y_start + 0.3, 0.15), p(-ew, y_start + height - 0.3, 0.15), p(-ew, y_start + height - 0.3, ed - 0.08)], -s3);
+        let cab_frac = 0.25 + 0.50 * facade_hash(seed ^ 0xE1E7, 1, 7);
+        let cab_y0 = y_start + height * cab_frac;
+        let cab_y1 = (cab_y0 + 2.6).min(y_start + height - 0.6);
+        frame.face_horiz_bar(rm, trim, -ew + 0.24, ew - 0.24, cab_y0, cab_y1, 0.22, ed - 0.16);
+        frame.wall_quad(rm, accent, -ew + 0.34, ew - 0.34, cab_y0 + 0.55, cab_y1 - 0.45, ed - 0.12);
+    }
+
+    // ---- 8) Vertical 3D industrial steel pipe conduits ----
+    if facade.pipe_conduit_density > 0.05 && (is_ground || matches!(facade.aperture, ApertureKind::IndustrialVent)) {
+        let n_pipes = ((facade.pipe_conduit_density * 2.0).ceil() as i32).clamp(1, 2);
+        for i in 0..n_pipes {
+            let u = -width * 0.5 + bay_w * (i as f32 + 0.85).min(bays as f32 - 0.15);
+            frame.face_vert_fin(rm, trim, u - 0.08, u + 0.08, y_start + 0.35, y_start + height - 0.30, 0.02, 0.26);
+        }
+    }
+
+    // ---- 9) Deep layered tier cornice & shadow reveal ----
+    let ch = facade.cornice_height_m.max(0.32);
+    let co = facade.cornice_outset_m.max(spandrel_d + 0.10);
+    frame.face_horiz_bar(rm, trim, -width * 0.5 - co * 0.30, width * 0.5 + co * 0.30, y_start + height - ch, y_start + height, -0.10, co);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_facade_side(
     rm: &mut SlotMeshes,
     facade: &FacadeRule,
     frame: &FaceFrame,
     y_start: f32,
     height: f32,
-    _stories: u32,
+    tier_stories: u32,
     seed: u64,
     is_ground: bool,
+    edge_idx: usize,
+    taper: f32,
 ) {
     let width = frame.width;
     if width < 0.2 || height < 0.2 {
+        return;
+    }
+    if facade.fin_depth_m > 0.05 || facade.spandrel_depth_m > 0.05 {
+        build_recessed_curtain_facade(
+            rm,
+            facade,
+            frame,
+            y_start,
+            height,
+            tier_stories,
+            seed,
+            is_ground,
+            edge_idx,
+            taper,
+        );
         return;
     }
     // Geometry is instanced per building: cap visual storey subdivisions with generous bay
@@ -1319,6 +1862,8 @@ pub(crate) fn build_architecture_meshes(arch: &ArchitectureBlueprint) -> BTreeMa
                 tier.stories.max(1),
                 seed,
                 ti == 0,
+                e,
+                tier.taper,
             );
         }
 
@@ -1940,6 +2485,118 @@ fn build_roof(
                     );
                 }
             }
+            // Rooftop holographic steel truss gantry frame on high-antenna industrial/cyber hubs.
+            if *antennas >= 3 {
+                let gz = hz * 0.52;
+                let gx = hx * 0.62;
+                let gh = 4.6f32;
+                for &sx in &[-gx, gx] {
+                    rm.add_box(trim, Vec3::new(sx - 0.12, deck_y, gz - 0.12), Vec3::new(sx + 0.12, deck_y + gh, gz + 0.12));
+                }
+                rm.add_box(trim, Vec3::new(-gx - 0.14, deck_y + gh - 0.18, gz - 0.14), Vec3::new(gx + 0.14, deck_y + gh + 0.14, gz + 0.14));
+                rm.add_box(trim, Vec3::new(-gx - 0.10, deck_y + 1.35, gz - 0.10), Vec3::new(gx + 0.10, deck_y + 1.55, gz + 0.10));
+                rm.add_quad(
+                    accent,
+                    [
+                        Vec3::new(-gx + 0.24, deck_y + 1.65, gz + 0.04),
+                        Vec3::new(gx - 0.24, deck_y + 1.65, gz + 0.04),
+                        Vec3::new(gx - 0.24, deck_y + gh - 0.26, gz + 0.04),
+                        Vec3::new(-gx + 0.24, deck_y + gh - 0.26, gz + 0.04),
+                    ],
+                    Vec3::Z,
+                );
+                rm.add_quad(
+                    accent,
+                    [
+                        Vec3::new(gx - 0.24, deck_y + 1.65, gz - 0.04),
+                        Vec3::new(-gx + 0.24, deck_y + 1.65, gz - 0.04),
+                        Vec3::new(-gx + 0.24, deck_y + gh - 0.26, gz - 0.04),
+                        Vec3::new(gx - 0.24, deck_y + gh - 0.26, gz - 0.04),
+                    ],
+                    Vec3::NEG_Z,
+                );
+            }
+        }
+        RoofRule::AngledCrown {
+            slant_height_m,
+            twin_spires,
+            helipad,
+        } => {
+            // Iconic slanted corporate skyscraper blade crown with titanium vertical fins & twin spires.
+            roof_parapet(rm, wall, trim, y, hx, hz, 0.85, 0.26);
+            let deck_y = y + 0.12;
+            let sh = slant_height_m.clamp(3.0, 18.0);
+            let cx = hx * 0.90;
+            let cz = hz * 0.90;
+            let y0 = y + 0.85;
+            let y1 = y0 + sh;
+            rm.add_quad(
+                wall,
+                [
+                    Vec3::new(-cx, y0, cz),
+                    Vec3::new(cx, y0, cz),
+                    Vec3::new(cx, y1, cz),
+                    Vec3::new(-cx, y1, cz),
+                ],
+                Vec3::Z,
+            );
+            let slope_n = Vec3::new(0.0, 2.0 * cz, -sh).normalize();
+            rm.add_quad(
+                trim,
+                [
+                    Vec3::new(-cx, y0, -cz),
+                    Vec3::new(cx, y0, -cz),
+                    Vec3::new(cx, y1, cz),
+                    Vec3::new(-cx, y1, cz),
+                ],
+                slope_n,
+            );
+            rm.add_tri(wall, [Vec3::new(cx, y0, -cz), Vec3::new(cx, y0, cz), Vec3::new(cx, y1, cz)], Vec3::X);
+            rm.add_tri(wall, [Vec3::new(-cx, y0, cz), Vec3::new(-cx, y0, -cz), Vec3::new(-cx, y1, cz)], Vec3::NEG_X);
+            for k in 0..5 {
+                let fx = -cx + (2.0 * cx) * k as f32 / 4.0;
+                rm.add_box(
+                    trim,
+                    Vec3::new(fx - 0.16, y0, cz - 0.10),
+                    Vec3::new(fx + 0.16, y1 + 0.45, cz + 0.38),
+                );
+            }
+            rm.add_box(
+                accent,
+                Vec3::new(-cx + 0.2, y1 - 0.22, cz + 0.08),
+                Vec3::new(cx - 0.2, y1 - 0.06, cz + 0.24),
+            );
+            if *twin_spires {
+                for sx in [-1.0f32, 1.0] {
+                    let px = sx * (cx * 0.42);
+                    let pz = cz * 0.62;
+                    let spire_h = sh * 1.45 + 6.5;
+                    rm.add_frustum(trim, Vec3::new(px, y0 + sh * 0.65, pz), 0.24, 0.05, spire_h, 6);
+                    for b in 0..3 {
+                        let by = y0 + sh * 0.65 + spire_h * (0.40 + 0.20 * b as f32);
+                        let bl = 0.72 - b as f32 * 0.16;
+                        rm.add_box(trim, Vec3::new(px - bl, by, pz - 0.04), Vec3::new(px + bl, by + 0.07, pz + 0.04));
+                    }
+                    rm.add_bevel_box(
+                        accent,
+                        Vec3::new(px, y0 + sh * 0.65 + spire_h + 0.18, pz),
+                        Vec3::new(0.11, 0.16, 0.11),
+                        0.03,
+                        &Mat4::IDENTITY,
+                    );
+                }
+            }
+            if *helipad {
+                let rr = (hx.min(hz) * 0.32).clamp(1.6, 5.2);
+                let hz_p = -cz * 0.35;
+                rm.add_cyl(wall, Vec3::new(0.0, deck_y + 0.02, hz_p), rr, 0.14, 16);
+                rm.add_cyl(trim, Vec3::new(0.0, deck_y + 0.16, hz_p), rr * 0.84, 0.04, 16);
+                let hw = rr * 0.11;
+                let hh = rr * 0.40;
+                rm.add_box(accent, Vec3::new(-rr * 0.28 - hw, deck_y + 0.20, hz_p - hh), Vec3::new(-rr * 0.28 + hw, deck_y + 0.23, hz_p + hh));
+                rm.add_box(accent, Vec3::new(rr * 0.28 - hw, deck_y + 0.20, hz_p - hh), Vec3::new(rr * 0.28 + hw, deck_y + 0.23, hz_p + hh));
+                rm.add_box(accent, Vec3::new(-rr * 0.28, deck_y + 0.20, hz_p - hw), Vec3::new(rr * 0.28, deck_y + 0.23, hz_p + hw));
+            }
         }
         RoofRule::CrenellatedBattlement => {
             roof_parapet(rm, wall, trim, y, hx, hz, 1.25, 0.34);
@@ -2272,6 +2929,11 @@ pub(crate) fn build_hero_shell(
                     add_face_solid_box(rm, trim, frame, ou1, ou1 + 0.10, oy0, oy1, -0.02, 0.14);
                     add_face_solid_box(rm, trim, frame, ou0 - 0.16, ou1 + 0.16, oy0 - 0.12, oy0, -0.02, 0.24);
                     add_face_solid_box(rm, trim, frame, ou0 - 0.12, ou1 + 0.12, oy1, oy1 + 0.10, -0.02, 0.18);
+                    // Interior recessed stone window embrasure (carved inner sill, lintel & splayed jambs).
+                    add_face_solid_box(rm, trim, frame, ou0 - 0.12, ou0, oy0, oy1, -wt - 0.08, -0.24);
+                    add_face_solid_box(rm, trim, frame, ou1, ou1 + 0.12, oy0, oy1, -wt - 0.08, -0.24);
+                    add_face_solid_box(rm, trim, frame, ou0 - 0.18, ou1 + 0.18, oy0 - 0.12, oy0, -wt - 0.14, -0.24);
+                    add_face_solid_box(rm, trim, frame, ou0 - 0.14, ou1 + 0.14, oy1, oy1 + 0.11, -wt - 0.10, -0.24);
                     window_portals.push((
                         frame.point(cu, (oy0 + oy1) * 0.5, -0.20),
                         frame.normal3(),

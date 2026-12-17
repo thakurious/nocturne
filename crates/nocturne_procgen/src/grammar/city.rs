@@ -1149,9 +1149,12 @@ fn district_for(site: &SiteBlueprint, frac: f32) -> Option<usize> {
 // ================================================================================================
 
 fn push_terrain_quad(mesh: &mut MeshData, p: [Vec3; 4]) {
-    let n = (p[1] - p[0]).cross(p[2] - p[0]);
+    let mut n = (p[1] - p[0]).cross(p[2] - p[0]);
     if n.length_squared() < 1e-12 {
         return;
+    }
+    if n.y < 0.0 {
+        n = -n;
     }
     push_quad(mesh, p, n.normalize());
 }
@@ -1231,13 +1234,14 @@ fn build_road_network_meshes(
                 push_terrain_quad(road_rm.role(road_slot), [p[0].0, cur[0].0, cur[0].1, p[0].1]);
                 push_terrain_quad(road_rm.role(road_slot), [p[0].1, cur[0].1, cur[0].2, p[0].2]);
                 if sw > 0.02 {
-                    // Raised chamfered sidewalk with curb face and gutter.
+                    // Raised sidewalks with outward-facing curb faces and outer skirts.
+                    let side3 = Vec3::new(side.x, 0.0, side.y);
                     push_terrain_quad(side_rm.role(side_slot), [p[1].0, cur[1].0, cur[1].1, p[1].1]);
-                    push_terrain_quad(side_rm.role(side_slot), [p[1].1, cur[1].1, cur[1].2, p[1].2]);
-                    push_terrain_quad(side_rm.role(side_slot), [p[1].2, cur[1].2, cur[1].3, p[1].3]);
-                    push_terrain_quad(side_rm.role(side_slot), [p[2].0, cur[2].0, cur[2].1, p[2].1]);
-                    push_terrain_quad(side_rm.role(side_slot), [p[2].1, cur[2].1, cur[2].2, p[2].2]);
-                    push_terrain_quad(side_rm.role(side_slot), [p[2].2, cur[2].2, cur[2].3, p[2].3]);
+                    push_quad(side_rm.role(side_slot), [p[1].1, cur[1].1, cur[1].2, p[1].2], side3);
+                    push_quad(side_rm.role(side_slot), [p[1].0, p[1].3, cur[1].3, cur[1].0], -side3);
+                    push_terrain_quad(side_rm.role(side_slot), [p[2].0, cur[2].0, cur[2].2, p[2].2]);
+                    push_quad(side_rm.role(side_slot), [p[2].0, cur[2].0, cur[2].1, p[2].1], -side3);
+                    push_quad(side_rm.role(side_slot), [p[2].2, p[2].3, cur[2].3, cur[2].2], side3);
                     // Chamfer strip along the curb lip.
                     let ch = 0.07f32;
                     let l0 = c - side * (hw - 0.16);

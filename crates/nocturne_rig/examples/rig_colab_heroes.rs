@@ -357,10 +357,12 @@ fn leak_mask_zero_indices(p: Vec3, masks: &LeakMasks) -> Vec<usize> {
     let z = p.z / masks.scale;
     let mut zero: Vec<usize> = Vec::new();
     if masks.wyvern {
-        if y <= 1.90 && z >= -0.95 && z <= 0.60 {
+        // Match the exact measured core hull; transition band outside is smoothed
+        // continuously instead of creating a hard horizontal step cliff at y=1.70.
+        if y <= 1.86 && z >= -0.91 && z <= 0.56 {
             zero.extend_from_slice(&masks.tail);
         }
-        if y <= 1.70 && z <= 0.60 {
+        if y <= 1.66 && z <= 0.56 {
             zero.extend_from_slice(&masks.wing);
         }
     } else {
@@ -372,6 +374,166 @@ fn leak_mask_zero_indices(p: Vec3, masks: &LeakMasks) -> Vec<usize> {
     zero.sort_unstable();
     zero.dedup();
     zero
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Merge secondary decorative Wyvern bones into their parent structural bones
+/// so the chest/shoulder/wing-root/neck/head/tail-tip deform cleanly without
+/// fragmented weight slots or strip tearing.
+fn merge_wyvern_secondary_bones(skeleton: &Skeleton, dense: &mut [f32], n: usize) {
+    let joints = skeleton.joints.len();
+    let find = |name: &str| -> Option<usize> {
+        skeleton.joints.iter().position(|j| j.name == name)
+    };
+    let merges: &[(&str, &str)] = &[
+        ("wing_rib_1_l", "wing_elbow_l"),
+        ("wing_rib_2_l", "wing_elbow_l"),
+        ("wing_rib_1_r", "wing_elbow_r"),
+        ("wing_rib_2_r", "wing_elbow_r"),
+        ("mane_0", "neck_2"),
+        ("mane_1", "neck_2"),
+        ("mane_2", "neck_2"),
+        ("mane_3", "neck_2"),
+        ("tail_fin_0", "tail_7"),
+        ("tail_fin_1", "tail_7"),
+        ("ear_l", "head"),
+        ("ear_r", "head"),
+        ("horn_0_l", "head"),
+        ("horn_1_l", "head"),
+        ("horn_0_r", "head"),
+        ("horn_1_r", "head"),
+        ("mandible_l", "head"),
+        ("mandible_r", "head"),
+    ];
+    let pairs: Vec<(usize, usize)> = merges
+        .iter()
+        .filter_map(|&(src, dst)| Some((find(src)?, find(dst)?)))
+        .collect();
+    if pairs.is_empty() {
+        return;
+    }
+    for vi in 0..n {
+        let row = &mut dense[vi * joints..(vi + 1) * joints];
+        for &(src, dst) in &pairs {
+            let w = row[src];
+            if w > 0.0 {
+                row[dst] += w;
+                row[src] = 0.0;
+            }
+        }
+        let sum: f32 = row.iter().sum();
+        if sum > 1e-8 && sum.is_finite() {
+            for w in row.iter_mut() {
+                *w /= sum;
+            }
+        }
+    }
+}
+
+/// Apply a smooth attenuation ramp across the Wyvern torso/shoulder/wing-root
+/// and tail-base transition zones so wing and tail influences ramp smoothly to
+/// zero at the core hull instead of forming a sharp horizontal cliff.
+fn apply_wyvern_smooth_leak_ramp(p: Vec3, row: &mut [f32], masks: &LeakMasks) {
+    let y = (p.y - masks.y0) / masks.scale;
+    let z = p.z / masks.scale;
+
+    // Wing factor: 0.0 inside (y <= 1.66 && z <= 0.56), ramps smoothly to 1.0 over 0.42m.
+    let wing_dy = smoothstep(1.66, 2.08, y);
+    let wing_dz = smoothstep(0.56, 0.96, z);
+    let wing_keep = wing_dy.max(wing_dz);
+    if wing_keep < 1.0 {
+        for &j in &masks.wing {
+            if j < row.len() {
+                row[j] *= wing_keep;
+            }
+        }
+    }
+
+    // Tail factor: 0.0 inside (y <= 1.86 && z >= -0.91 && z <= 0.56), ramps smoothly outside.
+    let tail_dy = smoothstep(1.86, 2.20, y);
+    let tail_dz_back = smoothstep(-0.91, -1.25, z);
+    let tail_dz_fwd = smoothstep(0.56, 0.92, z);
+    let tail_keep = tail_dy.max(tail_dz_back).max(tail_dz_fwd);
+    if tail_keep < 1.0 {
+        for &j in &masks.tail {
+            if j < row.len() {
+                row[j] *= tail_keep;
+            }
+        }
+    }
+
+    let sum: f32 = row.iter().sum();
+    if sum > 1e-8 && sum.is_finite() {
+        for w in row.iter_mut() {
+            *w /= sum;
+        }
+    }
+}
+
+/// Build geodesic surface adjacency (mesh edge neighbors) for Laplacian weight smoothing.
+fn build_vertex_adjacency(mesh: &MeshData) -> Vec<Vec<usize>> {
+    let n = mesh.positions.len();
+    let mut adj = vec![Vec::<usize>::new(); n];
+    for tri in mesh.indices.chunks_exact(3) {
+        let a = tri[0] as usize;
+        let b = tri[1] as usize;
+        let c = tri[2] as usize;
+        if a < n && b < n && c < n {
+            adj[a].push(b);
+            adj[a].push(c);
+            adj[b].push(a);
+            adj[b].push(c);
+            adj[c].push(a);
+            adj[c].push(b);
+        }
+    }
+    for nbrs in &mut adj {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+    }
+    adj
+}
+
+/// Extra geodesic-neighbor Laplacian smoothing across the Wyvern's torso,
+/// shoulder, wing-root, neck, and tail transitions so large organic bends
+/// deform smoothly without strip tearing.
+fn smooth_wyvern_weights_geodesic(
+    mesh: &MeshData,
+    dense: &mut Vec<f32>,
+    joints: usize,
+    masks: &LeakMasks,
+    iterations: usize,
+    alpha: f32,
+) {
+    let n = mesh.positions.len();
+    let adj = build_vertex_adjacency(mesh);
+    let mut next = vec![0.0f32; dense.len()];
+    for _ in 0..iterations {
+        for vi in 0..n {
+            let nbrs = &adj[vi];
+            let off = vi * joints;
+            if nbrs.is_empty() {
+                next[off..off + joints].copy_from_slice(&dense[off..off + joints]);
+                continue;
+            }
+            let inv = 1.0 / (nbrs.len() as f32);
+            let keep = 1.0 - alpha;
+            for j in 0..joints {
+                let mut avg = 0.0f32;
+                for &ni in nbrs {
+                    avg += dense[ni * joints + j];
+                }
+                next[off + j] = keep * dense[off + j] + alpha * (avg * inv);
+            }
+            let p = Vec3::from_array(mesh.positions[vi]);
+            apply_wyvern_smooth_leak_ramp(p, &mut next[off..off + joints], masks);
+        }
+        std::mem::swap(dense, &mut next);
+    }
 }
 
 /// Remove cross-limb bleed at one vertex and renormalize the remaining
@@ -447,9 +609,19 @@ fn stabilize_weights_for_qa(
     let joints = skeleton.joints.len();
     let masks = build_leak_masks(skeleton, mesh);
     let mut dense = dense_from_weights(&initial, n, joints);
-    for vi in 0..n {
-        let p = Vec3::from_array(mesh.positions[vi]);
-        apply_leak_mask(p, &mut dense[vi * joints..(vi + 1) * joints], &masks);
+    if masks.wyvern {
+        merge_wyvern_secondary_bones(skeleton, &mut dense, n);
+        for vi in 0..n {
+            let p = Vec3::from_array(mesh.positions[vi]);
+            apply_wyvern_smooth_leak_ramp(p, &mut dense[vi * joints..(vi + 1) * joints], &masks);
+        }
+        // 8-iteration geodesic-neighbor Laplacian smoothing across torso/shoulder/wing-root transitions.
+        smooth_wyvern_weights_geodesic(mesh, &mut dense, joints, &masks, 8, 0.35);
+    } else {
+        for vi in 0..n {
+            let p = Vec3::from_array(mesh.positions[vi]);
+            apply_leak_mask(p, &mut dense[vi * joints..(vi + 1) * joints], &masks);
+        }
     }
     let mut current = extract_top4(&dense, n, joints);
     let mut repaired = vec![false; n];

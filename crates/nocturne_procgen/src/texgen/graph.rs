@@ -304,31 +304,31 @@ fn eval_pattern(p: &PatternLayer, u: f32, v: f32, seed: u32) -> Sample {
             let colm = col.rem_euclid(bp);
             let mw = (*mortar_width).clamp(0.002, 0.35);
             let d = fx.min(1.0 - fx).min(fy.min(1.0 - fy));
-            let mortar = 1.0 - sstep(mw * 0.45, mw, d);
-            let bevel = sstep(mw * 0.5, mw * 2.6, d);
+            let mortar = 1.0 - sstep(mw * 0.40, mw * 0.92, d);
+            let bevel = sstep(mw * 0.45, mw * 1.55, d);
             let id = hash_u32(colm, rowm, seed);
             let id2 = hash_u32(colm, rowm, seed ^ 0x3141);
             let chip = vnoise(u, v, 32, 32, seed ^ 0x99) * 0.06;
-            let h = (0.30 + (0.42 + 0.16 * id) * bevel + chip * 0.3
-                + (*relief).clamp(0.0, 1.0) * 0.22 * bevel * (1.0 - mortar))
+            let h = (0.36 + (0.38 + 0.14 * id) * bevel + chip * 0.3
+                + (*relief).clamp(0.0, 1.0) * 0.20 * bevel * (1.0 - mortar))
                 .clamp(0.0, 1.0);
             // Correlated stone tint: brightness comes from `id`, with only a subtle warm/cool
             // shift from `id2` so coursed masonry never reads as pastel multi-coloured blocks.
-            let warm = (id2 - 0.5) * 0.6;
+            let warm = (id2 - 0.5) * 0.55;
             let stone = [
-                (0.58 + 0.14 * id + chip + 0.045 * warm).clamp(0.0, 1.0),
-                (0.53 + 0.125 * id + chip).clamp(0.0, 1.0),
-                (0.455 + 0.11 * id + chip - 0.035 * warm).clamp(0.0, 1.0),
+                (0.66 + 0.13 * id + chip + 0.04 * warm).clamp(0.0, 1.0),
+                (0.61 + 0.12 * id + chip).clamp(0.0, 1.0),
+                (0.53 + 0.10 * id + chip - 0.03 * warm).clamp(0.0, 1.0),
             ];
-            // Warm weathered limestone mortar (`#5e5447`-ish) instead of cartoon black outlines: joints
-            // stay readable through the height/normal map while the albedo contrast stays soft.
-            let mortar_c = [0.365, 0.33, 0.278];
+            // Warm weathered sandstone mortar (~#726858 after base_color tint) so stone blocks read
+            // as carved ashlar masonry via subtle normal/height relief rather than dark outlines.
+            let mortar_c = [0.56, 0.525, 0.465];
             Sample {
-                albedo: mix3(mortar_c, stone, sstep(0.06, 0.78, bevel)),
+                albedo: mix3(mortar_c, stone, sstep(0.10, 0.72, bevel)),
                 height: h,
-                rough: 0.82 + 0.12 * mortar - 0.12 * id,
+                rough: 0.80 + 0.10 * mortar - 0.10 * id,
                 metal: 0.0,
-                ao: 0.76 + 0.24 * bevel,
+                ao: 0.88 + 0.12 * bevel,
                 emissive: [0.0; 3],
             }
         }
@@ -428,35 +428,47 @@ fn eval_pattern(p: &PatternLayer, u: f32, v: f32, seed: u32) -> Sample {
             if accent {
                 room = mix3(room, *neon_accent, if hsh > 0.55 { 0.55 } else { 0.28 });
             }
-            // Window interior gradient, blinds and a hint of room depth.
+            // Window interior gradient, ceiling light strip, Venetian blinds and furniture silhouette.
             let sx = ((lx - mw) / (1.0 - 2.0 * mw).max(0.05)).clamp(0.0, 1.0);
             let sy = ((ly - mw) / (1.0 - 2.0 * mw).max(0.05)).clamp(0.0, 1.0);
-            let depth = 0.70 + 0.30 * sy;
-            let blinds = if hsh > 0.42 {
-                0.86 + 0.14 * ((sy * 11.0 + hsh2 * 4.0) * std::f32::consts::PI).sin().abs()
+            let ceiling_glow = 0.58 + 0.42 * sstep(0.55, 0.96, sy);
+            let edge_vignette = (0.72 + 0.28 * (1.0 - (sx * 2.0 - 1.0).powi(2)))
+                * (0.65 + 0.35 * (1.0 - (sy * 2.0 - 1.0).powi(2) * 0.65));
+            let blinds = if hsh > 0.36 {
+                let drop = 0.30 + 0.45 * hsh2;
+                if sy > drop {
+                    0.52 + 0.18 * ((sy * 22.0 + hsh2 * 5.0) * std::f32::consts::PI).sin().abs()
+                } else {
+                    1.0
+                }
             } else {
                 1.0
             };
-            let furniture = if (sx - 0.3).abs() < 0.16 && sy > 0.48 {
-                0.68
+            let furniture = if (sx - 0.32).abs() < 0.18 && sy < 0.42 {
+                0.56
+            } else if (sx - 0.74).abs() < 0.12 && sy < 0.34 {
+                0.62
             } else {
                 1.0
             };
-            let shade = depth * blinds * furniture;
-            let glass_dark = [0.012, 0.018, 0.028];
+            let shade = (ceiling_glow * edge_vignette * blinds * furniture).clamp(0.12, 1.0);
+            // Dark reflective blue-charcoal architectural glass base with subtle sky reflection variation.
+            let refl = 0.85 + 0.30 * (1.0 - sy) + 0.08 * hsh2;
+            let glass_dark = [0.04 * refl, 0.06 * refl, 0.09 * refl];
             let col = mix3(
                 glass_dark,
-                [room[0] * shade, room[1] * shade, room[2] * shade],
-                if lit { 0.90 } else { 0.045 },
+                [room[0] * shade * 0.78, room[1] * shade * 0.78, room[2] * shade * 0.78],
+                if lit { 0.82 } else { 0.035 },
             );
-            let metal_frame = [0.03, 0.035, 0.045];
+            let metal_frame = [0.025, 0.030, 0.038];
             let albedo = mix3(col, metal_frame, frame);
-            let h = 0.18 + 0.20 * (1.0 - sy) + 0.48 * frame;
+            let h = 0.14 + 0.12 * (1.0 - sy) + 0.62 * frame;
             let emis = if lit && frame < 0.5 {
+                let lvl = 0.52 + 0.38 * hsh2;
                 [
-                    room[0] * shade * (0.7 + 0.5 * hsh2),
-                    room[1] * shade * (0.7 + 0.5 * hsh2),
-                    room[2] * shade * (0.7 + 0.5 * hsh2),
+                    room[0] * shade * lvl,
+                    room[1] * shade * lvl,
+                    room[2] * shade * lvl,
                 ]
             } else {
                 [0.0; 3]
@@ -464,9 +476,9 @@ fn eval_pattern(p: &PatternLayer, u: f32, v: f32, seed: u32) -> Sample {
             Sample {
                 albedo,
                 height: h,
-                rough: if frame > 0.5 { 0.35 } else { 0.12 + 0.10 * (1.0 - sy) },
-                metal: if frame > 0.5 { 0.85 } else { 0.25 },
-                ao: 1.0 - 0.3 * frame,
+                rough: if frame > 0.5 { 0.34 } else { 0.06 + 0.04 * (1.0 - sy) },
+                metal: if frame > 0.5 { 0.88 } else { 0.35 },
+                ao: 1.0 - 0.32 * frame,
                 emissive: emis,
             }
         }

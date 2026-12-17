@@ -62,8 +62,8 @@ struct Material {
     base_color: vec4f,
     emissive: vec4f,       // rgb
     params: vec4f,         // x roughness factor, y metallic factor, z uv_scale
-    ids: vec4u,            // x texture layer, y kind (0 standard, 1 terrain), z triplanar (0/1), w detail layer
-    terrain: vec4u,        // x,y,z = material ids of the three terrain layers
+    ids: vec4u,            // x texture layer, y kind (0 standard, 1 terrain, 2 interior glass), z triplanar (0/1), w detail layer
+    terrain: vec4u,        // x,y,z = terrain layer material ids (kind 1) or f32 bits (room_depth, lit_ratio, mullion_width) for kind 2
     detail: vec4f,         // x detail_scale (repeats per uv unit / metre), y detail_strength 0..1, z parallax height scale (uv units)
 }
 

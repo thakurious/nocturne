@@ -108,23 +108,24 @@ fn rain_streak_vertex(vi: u32, ii: u32, is_far: bool) -> WeatherOut {
     var side = cross(dir, to_cam / dist);
     let sl = length(side);
     side = select(vec3f(1.06, 0.0, 0.0), side / max(sl, 1e-4), sl > 1e-3);
+    let sky_lum = dot(G.sky_zenith.xyz + G.sky_horizon.xyz, vec3f(0.2126, 0.7152, 0.0722));
+    let day_f = smoothstep(0.002, 0.08, sky_lum);
     let rain = clamp(G.weather.x, 0.0, 1.0);
-    let streak_len = (0.34 + 0.36 * rain + 0.07 * min(wind_speed(), 12.0)) * select(1.0, 1.75, is_far);
-    // Distance-compensated width: at least ~a pixel wide however far, dimmer as it widens. The brightness
-    // compensation uses the bevy_atmos formula (`max(0.0024, dist * 0.00075)`), while the drawn ribbon is
-    // floored at ~1.15 screen pixels so sub-pixel streaks stay smooth under TAA instead of dotted aliasing.
-    let width = max(0.0024, dist * 0.00075);
+    let streak_len = mix(0.20 + 0.22 * rain, 0.34 + 0.36 * rain, day_f) * select(1.0, 1.55, is_far);
+    // Night rain stays gossamer-fine and translucent (no harsh white/cyan needles); daylight storm streaks
+    // keep visible sky contrast without aliasing.
+    let width = max(mix(0.0014, 0.0024, day_f), dist * mix(0.00045, 0.00075, day_f));
     let px_w = dist * max(G.camera_fwd.w, 0.05) * 2.0 / max(G.render_size.y, 1.0);
-    let draw_w = max(width, px_w * 1.15);
+    let draw_w = max(width, px_w * mix(0.74, 1.15, day_f));
     let uv = quad_uv(vi);
     let head = p;
     let tail = p - dir * streak_len;
     let world = mix(head, tail, uv.y) + side * (uv.x * draw_w);
     let edge = min(min(half.x - abs(off.x), half.y - abs(off.y)), half.z - abs(off.z));
-    // Most drops faint, a few brighter (bevy_atmos rain.wgsl brightness variation).
-    let bright = 0.35 + 0.65 * pow(hash_f32(idx, salt ^ 0x3c6ef372u), 3.0);
-    let fade = smoothstep(1.4, 4.0, dist) * smoothstep(0.0, 2.0, edge) * (0.0024 / width) * bright;
-    if (fade <= 0.001) { return o; }
+    let bright = mix(0.14 + 0.86 * pow(hash_f32(idx, salt ^ 0x3c6ef372u), 4.0), 0.35 + 0.65 * pow(hash_f32(idx, salt ^ 0x3c6ef372u), 3.0), day_f);
+    let cov = mix(clamp(0.0016 / max(draw_w, 1e-4), 0.05, 1.0), 0.0024 / width, day_f);
+    let fade = smoothstep(mix(2.0, 1.4, day_f), mix(4.8, 4.0, day_f), dist) * smoothstep(0.0, 2.2, edge) * cov * bright;
+    if (fade <= 0.0005) { return o; }
     let view_dist = dot(world - cam, G.camera_fwd.xyz);
     o.pos = G.view_proj_nj * vec4f(world, 1.0);
     o.world = world;
@@ -418,20 +419,25 @@ fn fs_rain(in: WeatherOut) -> @location(0) vec4f {
         return vec4f(rgb * alpha * G.exposure.x, alpha);
     }
 
-    // Toroidal rain streak: thin anti-aliased ribbon aligned with its wind-tilted fall velocity.
+    // Toroidal rain streak: delicate gossamer refractive raindrop aligned with wind-tilted fall velocity.
     let u = in.local.x;
     let v = in.local.y;
-    let across = 1.0 - abs(u);
-    let prof = across * across * smoothstep(0.0, 0.18, v) * (1.0 - smoothstep(0.82, 1.0, v));
-    let alpha = prof * 1.15 * in.misc.x * vis;
-    if (alpha <= 0.001) { discard; }
+    let across = clamp(1.0 - abs(u), 0.0, 1.0);
+    let sky_lum = dot(G.sky_zenith.xyz + G.sky_horizon.xyz, vec3f(0.2126, 0.7152, 0.0722));
+    let day_f = smoothstep(0.002, 0.08, sky_lum);
+    let prof = across * across * smoothstep(0.0, 0.24, v) * (1.0 - smoothstep(0.76, 1.0, v));
+    let alpha = clamp(prof * mix(0.32, 1.15, day_f) * in.misc.x * vis, 0.0, mix(0.14, 0.95, day_f));
+    if (alpha <= 0.0008) { discard; }
 
-    var rgb = rain_air_light();
+    var rgb = rain_air_light() * mix(0.50, 1.0, day_f);
     let cam = G.camera_pos.xyz;
     let to_cam = normalize(cam - in.world);
     let n = normalize(mix(vec3f(0.0, 1.0, 0.0), to_cam, 0.55));
-    rgb += min(weather_local_lights(in.world, n, to_cam), vec3f(0.075)) * 0.95;
-    rgb = add_lightning(rgb, 0.55);
+    // Subtle neutral-warm lamp glint only near bright lights; never harsh cyan/white neon needles in darkness.
+    let lcol = min(weather_local_lights(in.world, n, to_cam), vec3f(0.022));
+    let llum = dot(lcol, vec3f(0.2126, 0.7152, 0.0722));
+    rgb += mix(vec3f(llum), lcol, 0.45) * 0.55;
+    rgb = add_lightning(rgb, 0.45);
     rgb = max(rgb, vec3f(0.0));
     return vec4f(rgb * alpha * G.exposure.x, alpha);
 }

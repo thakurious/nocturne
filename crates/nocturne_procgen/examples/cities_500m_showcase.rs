@@ -357,11 +357,14 @@ fn palette_tuning(name: &str, kind: CityKind) -> (f32, f32, f32, f32, [f32; 3], 
     match kind {
         CityKind::Cyber => match name {
             "cyber_concrete_dark" => (0.14, 0.30, 0.035, 0.95, [1.95, 2.02, 2.22], 1.0, [0.0; 3]),
-            "cyber_brushed_steel" => (0.30, 0.22, 0.018, 0.82, [0.98, 1.04, 1.20], 1.0, [0.0; 3]),
-            "cyber_glass_windows" | "cyber_glass_blue" => (0.088, 0.0, 0.0, 1.0, [1.0, 1.0, 1.0], 1.0, [1.0, 1.0, 1.0]),
-            "cyber_storefront_glass" => (0.115, 0.0, 0.0, 1.0, [1.0, 1.0, 1.0], 1.0, [1.0, 1.0, 1.0]),
+            "cyber_brushed_steel" => (0.30, 0.22, 0.018, 0.72, [0.96, 1.04, 1.18], 1.0, [0.0; 3]),
+            // Dedicated dark reflective architectural glass slots (ready to flip to MaterialKind::InteriorGlass in 3 lines!).
+            "cyber_curtain_glass" => (0.22, 0.04, 0.008, 0.06, [0.055, 0.082, 0.125], 0.42, [0.0; 3]),
+            "cyber_office_glass" => (0.24, 0.04, 0.008, 0.06, [0.050, 0.075, 0.115], 0.40, [0.0; 3]),
+            "cyber_apartment_glass" => (0.26, 0.04, 0.008, 0.06, [0.048, 0.068, 0.100], 0.36, [0.0; 3]),
+            "cyber_storefront_glass" => (0.26, 0.0, 0.0, 1.0, [1.0, 1.0, 1.0], 1.0, [1.0, 1.0, 1.0]),
             "cyber_neon_magenta" | "cyber_neon_cyan" | "cyber_neon_amber" | "cyber_neon_vermilion" => {
-                (0.40, 0.0, 0.0, 1.0, [1.0, 1.0, 1.0], 1.0, [1.0, 1.0, 1.0])
+                (0.40, 0.0, 0.0, 1.0, [1.0, 1.0, 1.0], 1.0, [0.68, 0.68, 0.68])
             }
             "cyber_wet_asphalt" => (0.115, 0.18, 0.032, 0.68, [1.85, 1.90, 2.08], 1.0, [0.0; 3]),
             "cyber_sidewalk_concrete" => (0.21, 0.26, 0.022, 0.95, [1.72, 1.78, 1.94], 1.0, [0.0; 3]),
@@ -378,13 +381,16 @@ fn palette_tuning(name: &str, kind: CityKind) -> (f32, f32, f32, f32, [f32; 3], 
         CityKind::Fantasy => match name {
             "fantasy_ashlar_stone" => (0.38, 0.34, 0.035, 0.95, [1.16, 1.07, 0.91], 1.0, [0.0; 3]),
             "fantasy_carved_stone" => (0.46, 0.36, 0.040, 0.92, [1.18, 1.09, 0.93], 1.0, [0.0; 3]),
-            "fantasy_stained_glass" | "fantasy_warm_windows" => (0.15, 0.0, 0.0, 1.0, [1.0, 1.0, 1.0], 1.0, [1.0, 1.0, 1.0]),
+            "fantasy_stained_glass" => (0.15, 0.0, 0.0, 1.0, [1.0, 1.0, 1.0], 1.0, [1.0, 1.0, 1.0]),
+            // Authentic medieval leaded glass: low-roughness amber-slate panes that reflect the
+            // golden-hour sky cleanly with a subtle warm candlelit interior glow (no modern blinds).
+            "fantasy_warm_windows" => (0.35, 0.06, 0.0, 0.11, [0.34, 0.30, 0.26], 0.14, [0.58, 0.38, 0.16]),
             "fantasy_slate_roof" => (0.28, 0.30, 0.032, 0.92, [0.88, 0.94, 1.06], 1.0, [0.0; 3]),
             "fantasy_gold_tile" => (0.42, 0.24, 0.032, 0.88, [1.30, 0.94, 0.36], 1.0, [0.0; 3]),
             "fantasy_plaster" => (0.42, 0.20, 0.028, 0.96, [1.22, 1.09, 0.86], 1.0, [0.0; 3]),
-            "fantasy_flagstone_road" => (0.145, 0.34, 0.035, 0.92, [1.08, 0.99, 0.84], 1.0, [0.0; 3]),
-            "fantasy_cobble_sidewalk" => (0.15, 0.32, 0.032, 0.92, [1.10, 1.02, 0.88], 1.0, [0.0; 3]),
-            "fantasy_plaza_stone" => (0.105, 0.32, 0.032, 0.92, [1.10, 1.01, 0.86], 1.0, [0.0; 3]),
+            "fantasy_flagstone_road" => (0.34, 0.30, 0.018, 0.90, [1.08, 0.99, 0.84], 1.0, [0.0; 3]),
+            "fantasy_cobble_sidewalk" => (0.26, 0.28, 0.018, 0.90, [1.10, 1.02, 0.88], 1.0, [0.0; 3]),
+            "fantasy_plaza_stone" => (0.38, 0.28, 0.018, 0.88, [1.10, 1.01, 0.86], 1.0, [0.0; 3]),
             "fantasy_oak_timber" => (0.50, 0.24, 0.02, 0.92, [0.92, 0.72, 0.50], 1.0, [0.0; 3]),
             "fantasy_wrought_iron" => (0.58, 0.14, 0.012, 0.80, [0.80, 0.82, 0.90], 1.0, [0.0; 3]),
             "fantasy_banner_cloth" => (0.55, 0.24, 0.012, 0.94, [1.28, 0.34, 0.28], 1.0, [0.0; 3]),
@@ -402,6 +408,53 @@ fn create_palette_material(renderer: &mut Renderer, bp: &MaterialBlueprint, kind
     let set = synthesize_material(bp, 512);
     let (uv, detail, height, rough, tint, metal, emissive) = palette_tuning(&bp.name, kind);
     let mut d = MaterialDesc::standard(&set.albedo, &set.normal, &set.orm);
+    // Dedicated reflective architectural glass slots using W8-1A analytical 3D ray-box
+    // interior parallax mapping + Schlick Fresnel sky/neon glass reflections.
+    if matches!(
+        bp.name.as_str(),
+        "cyber_curtain_glass"
+            | "cyber_office_glass"
+            | "cyber_apartment_glass"
+            | "cyber_storefront_glass"
+    ) {
+        let (room_depth, lit_ratio, mullion_width, glass_uv, base_col, rough_v) = match bp.name.as_str() {
+            "cyber_curtain_glass" => (0.95, 0.25, 0.068, 0.34, [0.88, 0.94, 1.0, 1.0], 0.07),
+            "cyber_office_glass" => (0.88, 0.29, 0.075, 0.36, [0.88, 0.94, 1.0, 1.0], 0.07),
+            "cyber_apartment_glass" => (1.05, 0.22, 0.082, 0.38, [0.88, 0.94, 1.0, 1.0], 0.07),
+            _ => (1.15, 0.62, 0.055, 0.34, [1.0, 0.94, 0.86, 1.0], 0.06),
+        };
+        d.base_color = base_col;
+        d.uv_scale = glass_uv;
+        d.triplanar = false;
+        d.detail_scale = 4.0;
+        d.detail_strength = 0.02;
+        d.height_scale = 0.0;
+        d.roughness = rough_v;
+        d.metallic = 0.10;
+        d.emissive = [0.0; 3];
+        d.kind = MaterialKind::InteriorGlass { room_depth, lit_ratio, mullion_width };
+        return renderer.create_material(&d);
+    }
+    if bp.name == "fantasy_warm_windows" {
+        // Authentic medieval leaded glass: true Schlick Fresnel sky reflections + recessed dark
+        // 3D room depth with zero modern office fixtures/blinds (lit_ratio = 0.0) and a subtle
+        // warm candlelit hearth undertone.
+        d.base_color = [0.86, 0.78, 0.66, 1.0];
+        d.uv_scale = 0.42;
+        d.triplanar = false;
+        d.detail_scale = 4.0;
+        d.detail_strength = 0.02;
+        d.height_scale = 0.0;
+        d.roughness = 0.08;
+        d.metallic = 0.10;
+        d.emissive = [0.32, 0.19, 0.07];
+        d.kind = MaterialKind::InteriorGlass {
+            room_depth: 0.95,
+            lit_ratio: 0.0,
+            mullion_width: 0.095,
+        };
+        return renderer.create_material(&d);
+    }
     d.base_color = [tint[0], tint[1], tint[2], 1.0];
     d.uv_scale = uv;
     // Palette materials use the mesh's per-face planar UVs (not triplanar ground mapping), so
@@ -562,24 +615,28 @@ fn terrain_mesh_for_city(renderer: &mut Renderer, kind: CityKind, site: &SiteBlu
                 let r = (x * x + z * z).sqrt();
                 let n1 = 0.5 + 0.5 * (x * 0.041 + 0.2).sin() * (z * 0.046 + 0.7).cos();
                 let n2 = 0.5 + 0.5 * (x * 0.093 - z * 0.081 + 0.9).sin();
-                // Worn dirt/cobble apron along the +Z royal avenue (gate -> citadel) and around the citadel plaza.
+                // Worn dirt/cobble apron along the +Z royal avenue (gate -> citadel), around the citadel plaza,
+                // and across the secondary Market Plaza so green grass never bleeds beneath stone plazas.
                 let avenue = (1.0 - smoothstep(6.5, 12.0, x.abs())) * smoothstep(14.0, 30.0, z) * smoothstep(262.0, 236.0, z);
                 let citadel = 1.0 - smoothstep(24.0, 42.0, r);
-                let grass = ((0.84 + 0.12 * n1) * (1.0 - 0.88 * avenue) * (1.0 - 0.75 * citadel)).clamp(0.03, 1.0);
-                let dirt = (0.04 + 0.08 * n2 + 0.88 * avenue + 0.65 * citadel).clamp(0.0, 1.0);
-                let rock = (0.04 + 0.26 * smoothstep(0.04, 0.22, slope) + 0.18 * avenue + 0.12 * smoothstep(300.0, 400.0, r)).clamp(0.01, 1.0);
+                let market_d = ((x - 109.8).powi(2) + (z - 73.2).powi(2)).sqrt();
+                let market = 1.0 - smoothstep(16.0, 26.0, market_d);
+                let grass = ((0.84 + 0.12 * n1) * (1.0 - 0.88 * avenue) * (1.0 - 0.78 * citadel) * (1.0 - 0.92 * market)).clamp(0.02, 1.0);
+                let dirt = (0.04 + 0.08 * n2 + 0.88 * avenue + 0.65 * citadel + 0.75 * market).clamp(0.0, 1.0);
+                let rock = (0.04 + 0.26 * smoothstep(0.04, 0.22, slope) + 0.18 * avenue + 0.30 * market + 0.12 * smoothstep(300.0, 400.0, r)).clamp(0.01, 1.0);
                 let s = grass + dirt + rock;
                 [grass / s, dirt / s, rock / s]
             };
             let mesh = build_terrain_mesh(&height, 440.0, 184, &weights);
             let mesh_id = renderer.upload_mesh(&mesh);
-            let grass_set = materials::woven_cloth(256, 0xFA17_4701, [0.11, 0.27, 0.035]);
+            // Natural organic meadow turf (fine granite/moss grain — never herringbone woven_cloth!).
+            let grass_set = materials::granite_rock(256, 0xFA17_4701);
             let dirt_set = materials::cracked_mud(256, 0xFA17_4702);
             let rock_set = materials::granite_rock(256, 0xFA17_4703);
-            // Lush emerald-gold meadow turf (lush green so the terraced rings & hillside read alive, not tan desert).
-            let l0 = standard_material(renderer, &grass_set, [0.46, 0.84, 0.33, 1.0], 0.20, 0.20, 0.0, 0.95, 1.0, [0.0; 3], true, false);
-            let l1 = standard_material(renderer, &dirt_set, [0.46, 0.34, 0.20, 1.0], 0.24, 0.24, 0.0, 0.95, 1.0, [0.0; 3], true, false);
-            let l2 = standard_material(renderer, &rock_set, [0.55, 0.52, 0.46, 1.0], 0.22, 0.26, 0.0, 0.95, 1.0, [0.0; 3], true, false);
+            // Lush sunlit meadow turf on hillsides; warm sandstone dirt/rock along avenues & plazas.
+            let l0 = standard_material(renderer, &grass_set, [0.34, 0.56, 0.20, 1.0], 0.22, 0.24, 0.0, 0.94, 0.0, [0.0; 3], true, false);
+            let l1 = standard_material(renderer, &dirt_set, [0.58, 0.48, 0.34, 1.0], 0.24, 0.24, 0.0, 0.92, 0.0, [0.0; 3], true, false);
+            let l2 = standard_material(renderer, &rock_set, [0.62, 0.57, 0.48, 1.0], 0.22, 0.26, 0.0, 0.92, 0.0, [0.0; 3], true, false);
             let mut td = MaterialDesc::standard(&grass_set.albedo, &grass_set.normal, &grass_set.orm);
             td.base_color = [1.0, 1.0, 1.0, 1.0];
             td.uv_scale = 0.20;
@@ -748,7 +805,8 @@ fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> 
         h = h.wrapping_mul(0x85EB_CA6B);
         h ^ (h >> 16)
     };
-    let cyber_windows = [MatSlot(2), MatSlot(10), MatSlot(17)];
+    let cyber_dark_glass = [MatSlot(2), MatSlot(10), MatSlot(19)];
+    let cyber_lit_rooms = MatSlot(17);
     let cyber_signs = [MatSlot(3), MatSlot(8), MatSlot(15), MatSlot(16)];
     let fantasy_windows = [MatSlot(2), MatSlot(15)];
     let mut instances: Vec<MeshInstance> = Vec::with_capacity(city.instances.len() + city.unique_meshes.len() + 64);
@@ -779,22 +837,23 @@ fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> 
             CityKind::Cyber => {
                 let h = hash_mat(&inst.transform, 0x51u32);
                 let bright = (h >> 24) as f32 / 255.0;
-                if cyber_windows.contains(&slot) {
-                    if slot == MatSlot(17) {
-                        mat = palette_mats[17];
-                        emissive = 0.26 + 0.10 * bright;
-                    } else {
-                        // Alternate two dark selective-window glazing recipes per building.
-                        let pick = if (h & 7) < 3 { MatSlot(10) } else { MatSlot(2) };
-                        mat = palette_mats[pick.index()];
-                        emissive = 0.18 + 0.08 * bright;
-                    }
-                    flags = InstanceFlags::UNLIT;
+                if cyber_dark_glass.contains(&slot) {
+                    // Pure lit PBR dark reflective glass (roughness 0.06, metallic 0.35) — catches
+                    // crisp night sky & neon specular highlights instead of flat unlit light stickers.
+                    mat = palette_mats[slot.index()];
+                    emissive = 0.0;
+                    flags = InstanceFlags::NONE;
                     tint = [1.0, 1.0, 1.0, 1.0];
+                } else if slot == cyber_lit_rooms {
+                    // Selective 15-20% recessed lit office/apartment windows & storefronts: subtle warm/cool glow.
+                    mat = palette_mats[17];
+                    emissive = 0.11 + 0.06 * bright;
+                    flags = InstanceFlags::UNLIT;
+                    tint = [1.0, 0.96, 0.90, 1.0];
                 } else if cyber_signs.contains(&slot) {
                     let variants = [palette_mats[3], palette_mats[8], palette_mats[15], palette_mats[16]];
                     mat = variants[(h as usize) % variants.len()];
-                    emissive = 0.62 + 0.28 * bright;
+                    emissive = 0.38 + 0.18 * bright;
                     flags = InstanceFlags::UNLIT;
                     tint = [1.0, 1.0, 1.0, 1.0];
                 }
@@ -829,14 +888,18 @@ fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> 
         let mut tint = [1.0f32; 4];
         match kind {
             CityKind::Cyber => {
-                if cyber_windows.contains(slot) {
-                    mat = palette_mats[if *slot == MatSlot(17) { 17 } else if ui % 2 == 0 { 2 } else { 10 }];
-                    emissive = if *slot == MatSlot(17) { 0.28 } else { 0.20 };
+                if cyber_dark_glass.contains(slot) {
+                    mat = palette_mats[slot.index()];
+                    emissive = 0.0;
+                    flags = InstanceFlags::NONE;
+                } else if *slot == cyber_lit_rooms {
+                    mat = palette_mats[17];
+                    emissive = 0.14;
                     flags = InstanceFlags::UNLIT;
                 } else if cyber_signs.contains(slot) {
                     let variants = [palette_mats[3], palette_mats[8], palette_mats[15], palette_mats[16]];
                     mat = variants[ui % variants.len()];
-                    emissive = 0.68;
+                    emissive = 0.56;
                     flags = InstanceFlags::UNLIT;
                 }
             }
@@ -1555,20 +1618,19 @@ fn build_flame_mesh() -> MeshData {
 
 fn build_car_lamp_meshes() -> (MeshData, MeshData, MeshData, MeshData) {
     // All in car-local space: nose faces -Z, bounds x ±1.29, y 0..1.32, z ±2.425.
-    // 1) Flying AV front: headlamp bars + twin cyan-white forward beams.
+    // 1) Flying AV front: crisp cyan-white navigation headlights (no giant arcade beams).
     let mut head = MeshData::default();
     for sx in [-0.72f32, 0.72] {
-        add_box_mesh(&mut head, Vec3::new(sx, 0.50, -2.43), Vec3::new(0.27, 0.055, 0.035));
-        add_trail_fin(&mut head, Vec3::new(sx, 0.50, -2.44), Vec3::NEG_Z, Vec3::Y, 8.0, 0.048, 0.010);
+        add_box_mesh(&mut head, Vec3::new(sx, 0.50, -2.43), Vec3::new(0.24, 0.050, 0.035));
+        add_trail_fin(&mut head, Vec3::new(sx, 0.50, -2.44), Vec3::NEG_Z, Vec3::Y, 1.1, 0.022, 0.005);
     }
-    add_box_mesh(&mut head, Vec3::new(0.0, 0.40, -2.44), Vec3::new(0.34, 0.030, 0.03));
-    // 2) Flying AV rear: tail strip + layered crimson-orange light trails.
+    add_box_mesh(&mut head, Vec3::new(0.0, 0.40, -2.44), Vec3::new(0.30, 0.026, 0.03));
+    // 2) Flying AV rear: realistic crisp crimson brake bar & subtle navigation glint (no 13 m orange laser tubes).
     let mut tail = MeshData::default();
-    add_box_mesh(&mut tail, Vec3::new(0.0, 0.80, 2.43), Vec3::new(0.92, 0.055, 0.035));
+    add_box_mesh(&mut tail, Vec3::new(0.0, 0.80, 2.43), Vec3::new(0.88, 0.050, 0.035));
     for sx in [-0.86f32, 0.86] {
-        add_box_mesh(&mut tail, Vec3::new(sx, 0.92, 2.42), Vec3::new(0.15, 0.045, 0.035));
-        add_trail_fin(&mut tail, Vec3::new(sx, 0.80, 2.45), Vec3::Z, Vec3::Y, 13.0, 0.058, 0.016);
-        add_trail_fin(&mut tail, Vec3::new(sx, 1.02, 2.45), Vec3::Z, Vec3::Y, 8.0, 0.032, 0.010);
+        add_box_mesh(&mut tail, Vec3::new(sx, 0.92, 2.42), Vec3::new(0.14, 0.040, 0.035));
+        add_trail_fin(&mut tail, Vec3::new(sx, 0.80, 2.45), Vec3::Z, Vec3::Y, 1.4, 0.024, 0.006);
     }
     // 3) Parked car front: just the glowing cyan LED bars.
     let mut parked_head = MeshData::default();
@@ -1591,90 +1653,278 @@ fn build_car_lamp_meshes() -> (MeshData, MeshData, MeshData, MeshData) {
 
 struct TrainMeshes {
     body: MeshData,
+    bellows: MeshData,
+    glass: MeshData,
     nose: MeshData,
+    nose_glass: MeshData,
+    tail_cone: MeshData,
     cyan: MeshData,
-    warm: MeshData,
-    warm_lead: MeshData,
+    interior_bar: MeshData,
     head: MeshData,
     tail: MeshData,
     spacing: f32,
 }
 
+/// Lofts a multi-station symmetrical octagonal/chamfered cross-section along Z (for aerodynamic nose/tail cones).
+fn add_lofted_wedge(mesh: &mut MeshData, stations: &[(f32, f32, f32, f32, f32, f32)]) {
+    // Each station: (z, half_w_bot, half_w_mid, half_w_top, y_bot, y_top)
+    let ring = |s: (f32, f32, f32, f32, f32, f32)| -> [Vec3; 8] {
+        let (z, wb, wm, wt, yb, yt) = s;
+        let ym_lo = yb + (yt - yb) * 0.28;
+        let ym_hi = yb + (yt - yb) * 0.78;
+        [
+            Vec3::new(-wb, yb, z),
+            Vec3::new(wb, yb, z),
+            Vec3::new(wm, ym_lo, z),
+            Vec3::new(wm, ym_hi, z),
+            Vec3::new(wt, yt, z),
+            Vec3::new(-wt, yt, z),
+            Vec3::new(-wm, ym_hi, z),
+            Vec3::new(-wm, ym_lo, z),
+        ]
+    };
+    for i in 0..stations.len().saturating_sub(1) {
+        let r0 = ring(stations[i]);
+        let r1 = ring(stations[i + 1]);
+        for k in 0..8 {
+            let kn = (k + 1) % 8;
+            let a = r0[k];
+            let b = r0[kn];
+            let c = r1[kn];
+            let d = r1[k];
+            let n = (b - a).cross(d - a).normalize_or_zero();
+            let n = if n == Vec3::ZERO { Vec3::Y } else { n };
+            // Ensure outward normal points away from car centerline (0, 1.5, z).
+            let mid = (a + b + c + d) * 0.25;
+            let out = Vec3::new(mid.x, mid.y - 1.45, 0.0);
+            let n = if n.dot(out) < 0.0 { -n } else { n };
+            add_oriented_quad(
+                mesh,
+                [a, b, c, d],
+                n,
+                [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+                [1.0, 1.0, 1.0, 1.0],
+            );
+        }
+    }
+    // Cap front tip cleanly.
+    if let Some(&last) = stations.last() {
+        let r = ring(last);
+        let c = Vec3::new(0.0, 0.5 * (last.4 + last.5), last.0);
+        let cap_n = if stations.len() >= 2 && last.0 < stations[0].0 { Vec3::NEG_Z } else { Vec3::Z };
+        for k in 0..8 {
+            let kn = (k + 1) % 8;
+            add_oriented_quad(
+                mesh,
+                [r[k], r[kn], c, c],
+                cap_n,
+                [[0.0, 0.0], [1.0, 0.0], [0.5, 0.5], [0.5, 0.5]],
+                [1.0, 1.0, 1.0, 1.0],
+            );
+        }
+    }
+}
+
 fn build_train_meshes() -> TrainMeshes {
-    // Sleek 3-car articulated maglev/monorail: per-car local origin at car center, base y = 0,
+    // Sleek sculpted 3-car articulated cyber-monorail: per-car local origin at car center, base y = 0,
     // nose facing -Z. `spacing` is the distance between car centers.
-    let car_len = 9.3f32;
+    let car_len = 9.4f32;
     let half_len = car_len * 0.5;
-    let spacing = car_len + 0.9;
+    let spacing = car_len + 0.85;
     let mut body = MeshData::default();
-    // Undercarriage skirt + main hull + roof fairing + roof pods.
-    add_box_mesh(&mut body, Vec3::new(0.0, 0.36, 0.0), Vec3::new(1.02, 0.36, half_len - 0.15));
-    let hull = prims::bevel_box(Vec3::new(1.24, 1.16, half_len), 0.24, 2);
-    body.merge_xf(&hull, &Mat4::from_translation(Vec3::new(0.0, 1.86, 0.0)));
-    let roof = prims::bevel_box(Vec3::new(0.96, 0.16, half_len - 0.45), 0.12, 2);
-    body.merge_xf(&roof, &Mat4::from_translation(Vec3::new(0.0, 3.10, 0.0)));
-    for sz in [-1.7f32, 1.7] {
-        add_box_mesh(&mut body, Vec3::new(0.0, 3.34, sz), Vec3::new(0.66, 0.10, 0.95));
+    let mut bellows = MeshData::default();
+    let mut glass = MeshData::default();
+
+    // ---- 1) Sculpted chamfered body shell with carved recessed passenger window troughs ----
+    // Lower chamfered hull skirt (below window sill y = 0.62..1.52).
+    let lower_hull = prims::bevel_box(Vec3::new(1.24, 0.46, half_len), 0.16, 2);
+    body.merge_xf(&lower_hull, &Mat4::from_translation(Vec3::new(0.0, 1.08, 0.0)));
+    // Core structural cabin interior wall (recessed inward to x = ±1.06 behind the dark tinted glass!).
+    add_box_mesh(&mut body, Vec3::new(0.0, 1.98, 0.0), Vec3::new(1.06, 0.52, half_len - 0.12));
+    // Upper chamfered roof cant-rail & crown (above window header y = 2.42..3.06).
+    let upper_hull = prims::bevel_box(Vec3::new(1.22, 0.34, half_len), 0.18, 2);
+    body.merge_xf(&upper_hull, &Mat4::from_translation(Vec3::new(0.0, 2.74, 0.0)));
+    // Aerodynamic roof spine fairing + low-profile HVAC pods with louvers.
+    let roof_spine = prims::bevel_box(Vec3::new(0.84, 0.14, half_len - 0.55), 0.10, 2);
+    body.merge_xf(&roof_spine, &Mat4::from_translation(Vec3::new(0.0, 3.12, 0.0)));
+    for sz in [-2.1f32, 0.0, 2.1] {
+        let pod = prims::bevel_box(Vec3::new(0.58, 0.09, 0.78), 0.05, 1);
+        body.merge_xf(&pod, &Mat4::from_translation(Vec3::new(0.0, 3.30, sz)));
     }
-    // Dark window recess band along both flanks to frame the glow strips.
-    for sx in [-1.235f32, 1.235] {
-        add_box_mesh(&mut body, Vec3::new(sx, 2.06, 0.0), Vec3::new(0.02, 0.74, half_len - 0.5));
+    // End bulkheads + vertical structural window pillars & double sliding door mullions along both flanks.
+    for sx in [-1.20f32, 1.20] {
+        for &sz in &[-half_len + 0.24, -2.55, -0.85, 0.85, 2.55, half_len - 0.24] {
+            let pw = if sz.abs() > half_len - 0.5 { 0.26 } else { 0.11 };
+            add_box_mesh(&mut body, Vec3::new(sx, 1.98, sz), Vec3::new(0.055, 0.48, pw));
+        }
+        // Horizontal lower window sill ledge & upper rain drip gutter.
+        add_box_mesh(&mut body, Vec3::new(sx, 1.53, 0.0), Vec3::new(0.06, 0.04, half_len - 0.08));
+        add_box_mesh(&mut body, Vec3::new(sx, 2.43, 0.0), Vec3::new(0.06, 0.04, half_len - 0.08));
     }
-    // Articulation bellows stubs at both ends.
-    for sz in [-1.0f32, 1.0] {
-        add_box_mesh(&mut body, Vec3::new(0.0, 1.72, sz * (half_len + 0.18)), Vec3::new(0.86, 0.82, 0.30));
+
+    // ---- 2) Undercarriage maglev bogie shrouds + dark rubber accordion inter-car bellows ----
+    for &bz in &[-2.65f32, 2.65] {
+        let bogie = prims::bevel_box(Vec3::new(1.06, 0.30, 1.38), 0.09, 1);
+        bellows.merge_xf(&bogie, &Mat4::from_translation(Vec3::new(0.0, 0.34, bz)));
+        // Lower maglev guideway wrap-around caliper skates.
+        for sx in [-0.94f32, 0.94] {
+            add_box_mesh(&mut bellows, Vec3::new(sx, 0.14, bz), Vec3::new(0.14, 0.16, 1.12));
+        }
     }
-    // Nose prow (lead car only).
+    // Central underbelly equipment shroud.
+    add_box_mesh(&mut bellows, Vec3::new(0.0, 0.42, 0.0), Vec3::new(0.88, 0.22, 1.15));
+    // Multi-ribbed dark rubber accordion articulation bellows at car ends.
+    for sz_sign in [-1.0f32, 1.0] {
+        for rib in 0..4 {
+            let rz = sz_sign * (half_len + 0.09 + rib as f32 * 0.11);
+            let rw = if rib % 2 == 0 { 0.96 } else { 0.88 };
+            let rh = if rib % 2 == 0 { 0.92 } else { 0.84 };
+            add_box_mesh(&mut bellows, Vec3::new(0.0, 1.80, rz), Vec3::new(rw, rh, 0.042));
+        }
+    }
+
+    // ---- 3) Deeply recessed dark tinted passenger window strips (LIT PBR reflective glass!) ----
+    for sx in [-1.145f32, 1.145] {
+        let n = Vec3::new(sx.signum(), 0.0, 0.0);
+        let z0 = -half_len + 0.42;
+        let z1 = half_len - 0.42;
+        add_oriented_quad(
+            &mut glass,
+            [
+                Vec3::new(sx, 1.55, z0),
+                Vec3::new(sx, 1.55, z1),
+                Vec3::new(sx, 2.41, z1),
+                Vec3::new(sx, 2.41, z0),
+            ],
+            n,
+            [[0.0, 0.0], [4.0, 0.0], [4.0, 1.0], [0.0, 1.0]],
+            [1.0, 1.0, 1.0, 1.0],
+        );
+    }
+
+    // ---- 4) Aerodynamic sculpted wedge cab nose (lead car) & mirrored rear tail fairing ----
     let mut nose = MeshData::default();
-    let prow = prims::bevel_box(Vec3::new(0.96, 0.58, 0.62), 0.22, 2);
-    nose.merge_xf(&prow, &Mat4::from_translation(Vec3::new(0.0, 1.28, -half_len - 0.44)));
-    let cab = prims::bevel_box(Vec3::new(0.78, 0.58, 0.42), 0.20, 2);
-    nose.merge_xf(&cab, &Mat4::from_translation(Vec3::new(0.0, 2.16, -half_len - 0.30)));
-    add_box_mesh(&mut nose, Vec3::new(0.0, 0.36, -half_len - 0.42), Vec3::new(0.86, 0.30, 0.42));
-    let tip = prims::bevel_box(Vec3::new(0.58, 0.24, 0.26), 0.14, 1);
-    nose.merge_xf(&tip, &Mat4::from_translation(Vec3::new(0.0, 0.94, -half_len - 0.98)));
+    let nose_stations = [
+        (-half_len, 1.04, 1.24, 0.94, 0.56, 3.04),
+        (-half_len - 0.95, 0.96, 1.14, 0.78, 0.50, 2.66),
+        (-half_len - 1.90, 0.78, 0.94, 0.54, 0.46, 1.88),
+        (-half_len - 2.65, 0.50, 0.62, 0.34, 0.52, 1.18),
+    ];
+    add_lofted_wedge(&mut nose, &nose_stations);
+    // Lower cowcatcher aerodynamic splitter & side cheek air-intake cowls.
+    let splitter = prims::bevel_box(Vec3::new(0.84, 0.14, 0.68), 0.06, 1);
+    nose.merge_xf(&splitter, &Mat4::from_translation(Vec3::new(0.0, 0.42, -half_len - 1.85)));
+    for sx in [-0.94f32, 0.94] {
+        add_box_mesh(&mut nose, Vec3::new(sx, 1.02, -half_len - 0.95), Vec3::new(0.10, 0.24, 0.72));
+    }
 
-    // Bright cyan side window strips + accent lines + door verticals (unlit HDR).
+    // Dark recessed sloped aerodynamic cockpit visor glass on the wedge nose (LIT PBR reflective glass!).
+    let mut nose_glass = MeshData::default();
+    let vw_top = 0.76f32;
+    let vw_bot = 0.88f32;
+    let vz_top = -half_len - 0.55;
+    let vz_bot = -half_len - 1.82;
+    let vy_top = 2.68f32;
+    let vy_bot = 1.66f32;
+    let visor_n = Vec3::new(0.0, vz_top - vz_bot, -(vy_top - vy_bot)).normalize();
+    add_oriented_quad(
+        &mut nose_glass,
+        [
+            Vec3::new(-vw_bot, vy_bot, vz_bot),
+            Vec3::new(vw_bot, vy_bot, vz_bot),
+            Vec3::new(vw_top, vy_top, vz_top),
+            Vec3::new(-vw_top, vy_top, vz_top),
+        ],
+        visor_n,
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        [1.0, 1.0, 1.0, 1.0],
+    );
+    // Wraparound cockpit side glass wedges.
+    for sx in [-1.0f32, 1.0] {
+        let sn = Vec3::new(sx * 0.92, 0.18, -0.34).normalize();
+        add_oriented_quad(
+            &mut nose_glass,
+            [
+                Vec3::new(sx * vw_bot, vy_bot, vz_bot),
+                Vec3::new(sx * 1.12, 1.62, -half_len - 0.18),
+                Vec3::new(sx * 1.04, 2.48, -half_len - 0.18),
+                Vec3::new(sx * vw_top, vy_top, vz_top),
+            ],
+            sn,
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            [1.0, 1.0, 1.0, 1.0],
+        );
+    }
+
+    // Mirrored aerodynamic rear tail fairing for the trailing car.
+    let mut tail_cone = MeshData::default();
+    let tail_stations = [
+        (half_len, 1.04, 1.24, 0.94, 0.56, 3.04),
+        (half_len + 0.85, 0.96, 1.12, 0.78, 0.52, 2.70),
+        (half_len + 1.65, 0.78, 0.92, 0.56, 0.56, 2.02),
+    ];
+    add_lofted_wedge(&mut tail_cone, &tail_stations);
+
+    // ---- 5) Crisp thin cyan accent pinstripe + subtle recessed warm-cyan interior ceiling light bar ----
     let mut cyan = MeshData::default();
-    for sx in [-1.265f32, 1.265] {
-        add_box_mesh(&mut cyan, Vec3::new(sx, 2.46, 0.0), Vec3::new(0.022, 0.15, half_len - 0.85));
-        add_box_mesh(&mut cyan, Vec3::new(sx, 1.08, 0.0), Vec3::new(0.024, 0.032, half_len - 0.55));
-        for sz in [-3.55f32, 0.0, 3.55] {
-            add_box_mesh(&mut cyan, Vec3::new(sx, 1.78, sz), Vec3::new(0.022, 0.62, 0.045));
+    for sx in [-1.25f32, 1.25] {
+        // Sleek razor-thin lower chamfer accent line (2.6 cm tall).
+        add_box_mesh(&mut cyan, Vec3::new(sx, 0.88, 0.0), Vec3::new(0.016, 0.022, half_len - 0.35));
+    }
+    // Subtle recessed warm-cyan interior light strip nestled along the top of the dark tinted windows,
+    // plus a thin cockpit HUD rim glow inside the sloped aerodynamic windshield visor.
+    let mut interior_bar = MeshData::default();
+    for sx in [-1.158f32, 1.158] {
+        for &sz in &[-3.40f32, -1.70, 0.0, 1.70, 3.40] {
+            add_box_mesh(&mut interior_bar, Vec3::new(sx, 2.28, sz), Vec3::new(0.012, 0.055, 0.66));
         }
     }
-    add_box_mesh(&mut cyan, Vec3::new(0.0, 3.02, 0.0), Vec3::new(0.84, 0.028, half_len - 0.95));
-
-    // Warm interior window panes: 4 per side per car.
-    let mut warm = MeshData::default();
-    for sx in [-1.262f32, 1.262] {
-        for sz in [-2.95f32, -0.98, 0.98, 2.95] {
-            add_box_mesh(&mut warm, Vec3::new(sx, 1.76, sz), Vec3::new(0.022, 0.34, 0.74));
-        }
-    }
-    // Lead cab windshield (warm glow strip facing forward).
-    let mut warm_lead = MeshData::default();
-    add_box_mesh(&mut warm_lead, Vec3::new(0.0, 2.30, -half_len - 0.70), Vec3::new(0.58, 0.20, 0.03));
-    add_box_mesh(&mut warm_lead, Vec3::new(0.0, 2.30, -half_len - 0.69), Vec3::new(0.06, 0.22, 0.032));
-
-    // Headlamp bar + twin long streaming beams.
+    // Thin subtle cockpit HUD brow line under the sloped nose visor glass (attached to head mesh).
     let mut head = MeshData::default();
-    add_box_mesh(&mut head, Vec3::new(0.0, 1.14, -half_len - 1.20), Vec3::new(0.46, 0.075, 0.04));
-    for sx in [-0.66f32, 0.66] {
-        add_box_mesh(&mut head, Vec3::new(sx, 1.14, -half_len - 1.14), Vec3::new(0.13, 0.075, 0.04));
-        add_trail_fin(&mut head, Vec3::new(sx, 1.14, -half_len - 1.22), Vec3::NEG_Z, Vec3::Y, 14.0, 0.075, 0.012);
+    for sx in [-0.54f32, 0.54] {
+        // Recessed twin angular cyber-LED headlight pods in the wedge nose cheeks.
+        add_box_mesh(&mut head, Vec3::new(sx, 0.96, -half_len - 2.48), Vec3::new(0.18, 0.055, 0.09));
+        add_box_mesh(&mut head, Vec3::new(sx * 1.22, 1.06, -half_len - 2.34), Vec3::new(0.08, 0.042, 0.11));
     }
-    // Rear tail lamps.
+    // Crisp thin cockpit visor accent trim + nose brow LED bar so the sloped windshield silhouette reads cleanly.
+    add_box_mesh(&mut head, Vec3::new(0.0, 1.66, -half_len - 1.85), Vec3::new(0.74, 0.028, 0.035));
+    add_box_mesh(&mut head, Vec3::new(0.0, 2.66, -half_len - 0.54), Vec3::new(0.68, 0.022, 0.03));
+
+    // Sleek full-width red LED tail bar across the rear fairing.
     let mut tail = MeshData::default();
-    add_box_mesh(&mut tail, Vec3::new(0.0, 1.42, half_len + 0.02), Vec3::new(0.82, 0.065, 0.045));
-    for sx in [-0.84f32, 0.84] {
-        add_box_mesh(&mut tail, Vec3::new(sx, 1.08, half_len + 0.02), Vec3::new(0.12, 0.065, 0.045));
+    add_box_mesh(&mut tail, Vec3::new(0.0, 1.56, half_len + 1.66), Vec3::new(0.76, 0.042, 0.035));
+    for sx in [-0.74f32, 0.74] {
+        add_box_mesh(&mut tail, Vec3::new(sx, 1.24, half_len + 1.64), Vec3::new(0.12, 0.045, 0.04));
     }
-    for m in [&mut body, &mut nose, &mut cyan, &mut warm, &mut warm_lead, &mut head, &mut tail] {
+
+    for m in [
+        &mut body,
+        &mut bellows,
+        &mut glass,
+        &mut nose,
+        &mut nose_glass,
+        &mut tail_cone,
+        &mut cyan,
+        &mut interior_bar,
+        &mut head,
+        &mut tail,
+    ] {
         m.fill_missing();
         m.recompute_tangents();
     }
-    TrainMeshes { body, nose, cyan, warm, warm_lead, head, tail, spacing }
+    TrainMeshes {
+        body,
+        bellows,
+        glass,
+        nose,
+        nose_glass,
+        tail_cone,
+        cyan,
+        interior_bar,
+        head,
+        tail,
+        spacing,
+    }
 }
 
 /// Finds the viaduct(s) built by the grammar: (line_x, z_min, z_max) for every grounded highway pier row.
@@ -1762,15 +2012,17 @@ fn add_cyber_hero_props(renderer: &mut Renderer, scene: &mut CityScene) {
     scene.hero_props_loaded = loaded;
 
     // ---- Unlit HDR emissive materials for lamps, trails, windows, kiosk signs ----
-    let mat_head_av = unlit_material(renderer, [1.25, 2.45, 3.30]);
-    let mat_tail_av = unlit_material(renderer, [2.55, 0.32, 0.085]);
+    let mat_head_av = unlit_material(renderer, [1.15, 2.25, 3.00]);
+    let mat_tail_av = unlit_material(renderer, [2.25, 0.26, 0.07]);
+    let mat_head_parked = unlit_material(renderer, [0.72, 1.50, 2.10]);
+    let mat_tail_parked = unlit_material(renderer, [1.60, 0.16, 0.04]);
     let mat_ramen_amber = unlit_material(renderer, [2.5, 0.95, 0.19]);
     let mat_ramen_magenta = unlit_material(renderer, [1.9, 0.22, 1.0]);
     let mat_kiosk_lantern = unlit_material(renderer, [2.2, 0.72, 0.16]);
-    let mat_train_cyan = unlit_material(renderer, [0.32, 2.9, 3.9]);
-    let mat_train_warm = unlit_material(renderer, [3.1, 1.55, 0.52]);
-    let mat_train_head = unlit_material(renderer, [1.7, 2.9, 3.8]);
-    let mat_train_red = unlit_material(renderer, [4.6, 0.42, 0.14]);
+    let mat_train_cyan = unlit_material(renderer, [0.16, 1.05, 1.40]);
+    let mat_train_warm = unlit_material(renderer, [0.34, 0.58, 0.68]);
+    let mat_train_head = unlit_material(renderer, [1.85, 2.35, 2.85]);
+    let mat_train_red = unlit_material(renderer, [3.4, 0.30, 0.10]);
 
     let mut fx = CyberFx {
         steam: Vec::new(),
@@ -1820,7 +2072,7 @@ fn add_cyber_hero_props(renderer: &mut Renderer, scene: &mut CityScene) {
                 [0.92, 0.94, 1.0, 1.0]
             };
             let _ = push_prop(renderer, scene, car, base, tint, 1.0);
-            for (id, mat) in [(ph_id, mat_head_av), (pt_id, mat_tail_av)] {
+            for (id, mat) in [(ph_id, mat_head_parked), (pt_id, mat_tail_parked)] {
                 let mut mi = MeshInstance::new(id, mat, base);
                 mi.emissive = 1.0;
                 mi.flags = InstanceFlags::UNLIT;
@@ -1946,60 +2198,51 @@ fn add_cyber_hero_props(renderer: &mut Renderer, scene: &mut CityScene) {
                 .city
                 .material_palette
                 .iter()
-                .find(|b| b.name == "cyber_dark_metal")
+                .find(|b| b.name == "cyber_brushed_steel")
                 .cloned();
             if let Some(bp) = bp {
                 let set = synthesize_material(&bp, 512);
                 let ts = set.to_texture_set();
-                standard_material(renderer, &ts, [0.92, 1.0, 1.14, 1.0], 0.22, 0.22, 0.018, 0.72, 1.0, [0.0; 3], false, false)
+                standard_material(renderer, &ts, [0.52, 0.58, 0.68, 1.0], 0.28, 0.18, 0.012, 0.32, 0.88, [0.0; 3], false, false)
             } else {
-                scene.palette_mats[12]
+                scene.palette_mats[1]
             }
         };
-        let body_id = {
-            let mut m = tr.body.clone();
+        let bellows_mat = {
+            let set = materials::asphalt(256, 0xC1BE_B311);
+            standard_material(renderer, &set, [0.14, 0.15, 0.17, 1.0], 0.35, 0.16, 0.0, 0.84, 0.12, [0.0; 3], false, false)
+        };
+        let glass_mat = {
+            let set = materials::brushed_aluminum(128, 0xC1BE_61A5);
+            standard_material(renderer, &set, [0.03, 0.05, 0.08, 1.0], 0.25, 0.02, 0.0, 0.05, 0.42, [0.0; 3], false, false)
+        };
+        let upload_part = |renderer: &mut Renderer, src: &MeshData| -> MeshId {
+            let mut m = src.clone();
             m.fill_missing();
             m.recompute_tangents();
             renderer.upload_mesh(&m)
         };
-        let nose_id = {
-            let mut m = tr.nose.clone();
-            m.fill_missing();
-            m.recompute_tangents();
-            renderer.upload_mesh(&m)
-        };
-        let cyan_id = {
-            let mut m = tr.cyan.clone();
-            m.fill_missing();
-            m.recompute_tangents();
-            renderer.upload_mesh(&m)
-        };
-        let warm_id = {
-            let mut m = tr.warm.clone();
-            m.fill_missing();
-            m.recompute_tangents();
-            renderer.upload_mesh(&m)
-        };
-        let warm_lead_id = {
-            let mut m = tr.warm_lead.clone();
-            m.fill_missing();
-            m.recompute_tangents();
-            renderer.upload_mesh(&m)
-        };
-        let head_id = {
-            let mut m = tr.head.clone();
-            m.fill_missing();
-            m.recompute_tangents();
-            renderer.upload_mesh(&m)
-        };
-        let tail_id = {
-            let mut m = tr.tail.clone();
-            m.fill_missing();
-            m.recompute_tangents();
-            renderer.upload_mesh(&m)
-        };
-        let per_train_tris = (tr.body.triangle_count() + tr.cyan.triangle_count() + tr.warm.triangle_count() + tr.head.triangle_count() + tr.tail.triangle_count()) * 3;
-        // Two trains: one racing -Z down the main avenue (+48), one climbing +Z on the west avenue (-48).
+        let body_id = upload_part(renderer, &tr.body);
+        let bellows_id = upload_part(renderer, &tr.bellows);
+        let glass_id = upload_part(renderer, &tr.glass);
+        let nose_id = upload_part(renderer, &tr.nose);
+        let nose_glass_id = upload_part(renderer, &tr.nose_glass);
+        let tail_cone_id = upload_part(renderer, &tr.tail_cone);
+        let cyan_id = upload_part(renderer, &tr.cyan);
+        let interior_bar_id = upload_part(renderer, &tr.interior_bar);
+        let head_id = upload_part(renderer, &tr.head);
+        let tail_id = upload_part(renderer, &tr.tail);
+        let per_train_tris = (tr.body.triangle_count()
+            + tr.bellows.triangle_count()
+            + tr.glass.triangle_count()
+            + tr.cyan.triangle_count()
+            + tr.interior_bar.triangle_count())
+            * 3
+            + tr.nose.triangle_count()
+            + tr.nose_glass.triangle_count()
+            + tr.tail_cone.triangle_count()
+            + tr.head.triangle_count()
+            + tr.tail.triangle_count();
         // Three trains: two +Z-bound on the main east avenue (one passes the street camera right
         // at the opening of the walkthrough, one approaches through the whole 8 s shot) and one
         // -Z-bound on the west avenue for the aerial.
@@ -2031,7 +2274,7 @@ fn add_cyber_hero_props(renderer: &mut Renderer, scene: &mut CityScene) {
                 let mut push_car = |mesh: MeshId, mat: MaterialId, unlit: bool| -> usize {
                     let mut mi = MeshInstance::new(mesh, mat, xf);
                     mi.tint = [1.0, 1.0, 1.0, 1.0];
-                    mi.emissive = 1.0;
+                    mi.emissive = if unlit { 1.0 } else { 0.0 };
                     mi.flags = if unlit { InstanceFlags::UNLIT } else { InstanceFlags::CAST_SHADOW };
                     let idx = scene.instances.len();
                     scene.instances.push(mi);
@@ -2040,14 +2283,17 @@ fn add_cyber_hero_props(renderer: &mut Renderer, scene: &mut CityScene) {
                 let kind = MoverKind::TrainCar { line_x: lx, z_min: zmin, z_max: zmax, speed: sp, dir, offset: off, car_slot: car_k };
                 let mut reg = |inst: usize| scene.movers.push(Mover { inst, kind });
                 reg(push_car(body_id, body_mat, false));
+                reg(push_car(bellows_id, bellows_mat, false));
+                reg(push_car(glass_id, glass_mat, false));
                 reg(push_car(cyan_id, mat_train_cyan, true));
-                reg(push_car(warm_id, mat_train_warm, true));
+                reg(push_car(interior_bar_id, mat_train_warm, true));
                 if car_k == 1 {
                     reg(push_car(nose_id, body_mat, false));
-                    reg(push_car(warm_lead_id, mat_train_warm, true));
+                    reg(push_car(nose_glass_id, glass_mat, false));
                     reg(push_car(head_id, mat_train_head, true));
                 }
                 if car_k == -1 {
+                    reg(push_car(tail_cone_id, body_mat, false));
                     reg(push_car(tail_id, mat_train_red, true));
                 }
             }
@@ -3679,15 +3925,15 @@ fn cyber_shots(scene: &CityScene) -> Result<CyberShots, String> {
     );
     validate_cam(city, "cyber_aerial", aerial.eye, aerial.target, 1.0, 1.0)?;
 
-    // 2) Elevated street-canyon vantage above the rain-slicked boulevard: the wet avenue, parked
-    //    spinner AVs, glowing ramen kiosks, steam wisps and the monorail train gliding along the
-    //    viaduct deck all read in one hero frame.
+    // 2) True first-person perspective (FPP, 1.75 m eye height) standing on the rain-slicked boulevard
+    //    sidewalk: wet asphalt puddle reflections, parked spinner AV, steaming ramen kiosk, towering
+    //    3D parallax-glass skyscrapers, and the sculpted beveled monorail gliding overhead!
     let mut street: Option<ShotCam> = None;
     for (ex, ez, lift, tx, ty, tz, fov) in [
-        (42.7f32, 154.0f32, 11.2f32, 47.0f32, 8.6f32, 112.0f32, 66.0f32),
-        (42.2, 152.0, 11.8, 46.6, 8.4, 110.0, 68.0),
-        (43.2, 156.0, 12.4, 47.2, 8.8, 116.0, 66.0),
-        (40.8, 150.0, 12.6, 46.8, 8.6, 108.0, 70.0),
+        (44.6f32, 146.5f32, 1.75f32, 47.4f32, 5.4f32, 102.0f32, 66.0f32),
+        (44.2, 145.0, 1.75, 47.0, 5.2, 100.0, 66.0),
+        (45.2, 148.0, 1.78, 47.8, 5.6, 104.0, 66.0),
+        (42.7, 154.0, 3.2, 47.0, 6.8, 112.0, 66.0),
     ] {
         let eye = Vec3::new(ex, cyber_height(ex, ez) + lift, ez);
         let target = Vec3::new(tx, cyber_height(tx, tz) + ty, tz);
@@ -4185,6 +4431,15 @@ fn dress_fantasy_hall(renderer: &mut Renderer, scene: &mut CityScene) {
     let ember = mats[11];
     let cloth = mats[9];
     let wood = mats[7];
+    let iron = mats[8];
+    let gold_cloth = {
+        let set = materials::woven_cloth(256, 0xFA17_601D, [0.78, 0.58, 0.18]);
+        standard_material(renderer, &set, [1.22, 1.04, 0.62, 1.0], 0.60, 0.18, 0.0, 0.84, 0.08, [0.0; 3], false, true)
+    };
+    let brass_mat = {
+        let set = materials::brushed_aluminum(128, 0xFA17_B4A5);
+        standard_material(renderer, &set, [0.88, 0.68, 0.24, 1.0], 0.40, 0.10, 0.0, 0.26, 0.92, [0.0; 3], false, false)
+    };
 
     let mut stone_m = MeshData::default();
     let mut carved_m = MeshData::default();
@@ -4192,6 +4447,11 @@ fn dress_fantasy_hall(renderer: &mut Renderer, scene: &mut CityScene) {
     let mut wood_m = MeshData::default();
     let mut charred_m = MeshData::default();
     let mut cloth_m = MeshData::default();
+    let mut gold_m = MeshData::default();
+    let mut brass_m = MeshData::default();
+    let mut iron_m = MeshData::default();
+    let mut wax_m = MeshData::default();
+    let mut candle_flame_m = MeshData::default();
 
     // Stone hearth on the front wall, left of the doorway.
     let hx_c = -4.25f32;
@@ -4287,12 +4547,149 @@ fn dress_fantasy_hall(renderer: &mut Renderer, scene: &mut CityScene) {
         local_cyl(&mut wood_m, Vec3::new(bx, floor + 1.0, bz), r * 0.9, 0.06, 10);
     }
 
+    // ---- 1) Heavy oak ceiling tie-beams, cross-joists & wall corbels ----
+    let beam_y = floor + 4.55;
+    for &bz in &[-2.4f32, 0.2, 2.8, iz1 - 0.55] {
+        // Main transverse timber beam spanning the hall.
+        local_box(&mut wood_m, Vec3::new(0.0, beam_y, bz), Vec3::new(ix1 - 0.04, 0.16, 0.18));
+        // Stone wall corbels & angled timber knee-braces at both walls.
+        for sx in [-1.0f32, 1.0] {
+            let wx = sx * (ix1 - 0.22);
+            local_box(&mut carved_m, Vec3::new(wx, beam_y - 0.42, bz), Vec3::new(0.22, 0.28, 0.22));
+            let brace = prims::box_(Vec3::new(0.11, 0.72, 0.12));
+            wood_m.merge_xf(
+                &brace,
+                &(Mat4::from_translation(Vec3::new(sx * (ix1 - 0.58), beam_y - 0.48, bz))
+                    * Mat4::from_rotation_z(-sx * 0.78)),
+            );
+        }
+    }
+    // Longitudinal oak purlins resting above the tie-beams.
+    for &px in &[-2.8f32, 0.0, 2.8] {
+        local_box(&mut wood_m, Vec3::new(px, beam_y + 0.24, 1.5), Vec3::new(0.12, 0.11, iz1 - 1.2));
+    }
+
+    // ---- 2) Woven crimson & gold royal floor runner rug along the hall axis ----
+    let rug_z0 = 1.05f32;
+    let rug_z1 = iz1 - 0.18;
+    let rug_zc = 0.5 * (rug_z0 + rug_z1);
+    let rug_hz = 0.5 * (rug_z1 - rug_z0);
+    let rug_hx = 1.15f32;
+    // Outer gold border trim + inner rich crimson woven carpet + central golden lozenge motifs.
+    local_box(&mut gold_m, Vec3::new(0.0, floor + 0.012, rug_zc), Vec3::new(rug_hx, 0.012, rug_hz));
+    local_box(&mut cloth_m, Vec3::new(0.0, floor + 0.019, rug_zc), Vec3::new(rug_hx - 0.16, 0.012, rug_hz - 0.16));
+    local_box(&mut gold_m, Vec3::new(0.0, floor + 0.024, rug_zc), Vec3::new(rug_hx - 0.30, 0.008, rug_hz - 0.30));
+    local_box(&mut cloth_m, Vec3::new(0.0, floor + 0.028, rug_zc), Vec3::new(rug_hx - 0.38, 0.008, rug_hz - 0.38));
+    for k in 0..4 {
+        let mz = rug_z0 + 0.72 + k as f32 * ((rug_z1 - rug_z0 - 1.44) / 3.0);
+        let dia = prims::box_(Vec3::new(0.32, 0.009, 0.32));
+        gold_m.merge_xf(
+            &dia,
+            &(Mat4::from_translation(Vec3::new(0.0, floor + 0.032, mz)) * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_4)),
+        );
+    }
+
+    // ---- 3) Carved medieval oak banquet table with benches, golden goblets & brass candelabra ----
+    // Positioned cleanly on the left side of the hall (+X), leaving the central doorway axis clear.
+    let tx = 2.02f32;
+    let tz = 3.55f32;
+    let tbl_hx = 0.54f32;
+    let tbl_hz = 1.52f32;
+    let tbl_y = floor + 0.78;
+    // Heavy chamfered oak tabletop + carved apron + ornate trestle legs + lower stretcher beam.
+    let top = prims::bevel_box(Vec3::new(tbl_hx, 0.048, tbl_hz), 0.018, 1);
+    wood_m.merge_xf(&top, &Mat4::from_translation(Vec3::new(tx, tbl_y, tz)));
+    local_box(&mut wood_m, Vec3::new(tx, tbl_y - 0.11, tz), Vec3::new(tbl_hx - 0.08, 0.065, tbl_hz - 0.14));
+    for &lz in &[tz - tbl_hz + 0.34, tz + tbl_hz - 0.34] {
+        local_box(&mut wood_m, Vec3::new(tx, floor + 0.38, lz), Vec3::new(0.11, 0.38, 0.09));
+        local_box(&mut wood_m, Vec3::new(tx, floor + 0.06, lz), Vec3::new(tbl_hx - 0.06, 0.06, 0.10));
+        local_box(&mut wood_m, Vec3::new(tx, tbl_y - 0.14, lz), Vec3::new(tbl_hx - 0.08, 0.05, 0.08));
+    }
+    local_box(&mut wood_m, Vec3::new(tx, floor + 0.22, tz), Vec3::new(0.06, 0.055, tbl_hz - 0.34));
+    // Crimson/gold table runner + golden goblets + banquet platters + centerpiece brass candelabra.
+    local_box(&mut cloth_m, Vec3::new(tx, tbl_y + 0.052, tz), Vec3::new(0.24, 0.008, tbl_hz + 0.06));
+    local_box(&mut gold_m, Vec3::new(tx, tbl_y + 0.056, tz), Vec3::new(0.17, 0.006, tbl_hz + 0.02));
+    for &(gx, gz) in &[(-0.26f32, -0.92f32), (-0.28, -0.30), (-0.25, 0.35), (-0.27, 0.94), (0.26, -0.68), (0.28, 0.56)] {
+        let p = Vec3::new(tx + gx, tbl_y + 0.05, tz + gz);
+        local_cyl(&mut brass_m, p + Vec3::Y * 0.015, 0.048, 0.03, 8);
+        local_cyl(&mut brass_m, p + Vec3::Y * 0.065, 0.016, 0.08, 6);
+        local_cyl(&mut brass_m, p + Vec3::Y * 0.135, 0.050, 0.09, 8);
+    }
+    // Centerpiece 3-branch brass candelabra with glowing wax candles on the banquet table.
+    let cand_base = Vec3::new(tx, tbl_y + 0.06, tz - 0.10);
+    local_cyl(&mut brass_m, cand_base + Vec3::Y * 0.02, 0.10, 0.04, 10);
+    local_cyl(&mut brass_m, cand_base + Vec3::Y * 0.18, 0.022, 0.30, 8);
+    local_box(&mut brass_m, cand_base + Vec3::Y * 0.30, Vec3::new(0.018, 0.018, 0.22));
+    for &cz_off in &[-0.20f32, 0.0, 0.20] {
+        let cp = cand_base + Vec3::new(0.0, 0.33, cz_off);
+        local_cyl(&mut brass_m, cp, 0.042, 0.018, 8);
+        local_cyl(&mut wax_m, cp + Vec3::Y * 0.095, 0.018, 0.17, 8);
+        let tip = prims::uv_sphere(0.024, 6, 5);
+        candle_flame_m.merge_xf(
+            &tip,
+            &(Mat4::from_translation(cp + Vec3::Y * 0.205) * Mat4::from_scale(Vec3::new(0.85, 1.85, 0.85))),
+        );
+    }
+    // Two matching oak benches flanking the banquet table.
+    for &bx in &[tx - tbl_hx - 0.34, tx + tbl_hx + 0.34] {
+        let seat = prims::bevel_box(Vec3::new(0.19, 0.032, tbl_hz - 0.14), 0.012, 1);
+        wood_m.merge_xf(&seat, &Mat4::from_translation(Vec3::new(bx, floor + 0.45, tz)));
+        for &lz in &[tz - tbl_hz + 0.42, tz + tbl_hz - 0.42] {
+            local_box(&mut wood_m, Vec3::new(bx, floor + 0.22, lz), Vec3::new(0.16, 0.22, 0.055));
+        }
+        local_box(&mut wood_m, Vec3::new(bx, floor + 0.16, tz), Vec3::new(0.035, 0.035, tbl_hz - 0.42));
+    }
+
+    // ---- 4) Forged wrought-iron wheel chandelier with 8 glowing wax candles ----
+    // Lowered cleanly into frame so all 8 glowing candles and forged wheel spokes shine over the hall.
+    let ch_c = Vec3::new(-1.15, floor + 2.74, 3.85);
+    let ch_r = 0.86f32;
+    let wheel = prims::torus(ch_r, 0.046, 20, 8);
+    iron_m.merge_xf(&wheel, &Mat4::from_translation(ch_c));
+    let inner_ring = prims::torus(ch_r * 0.30, 0.028, 12, 6);
+    iron_m.merge_xf(&inner_ring, &Mat4::from_translation(ch_c));
+    let chain_top = beam_y - 0.10;
+    iron_m.merge_xf(
+        &prims::strut_cyl(ch_c + Vec3::Y * 0.10, Vec3::new(ch_c.x, chain_top, ch_c.z), 0.026, 6),
+        &Mat4::IDENTITY,
+    );
+    local_cyl(&mut iron_m, Vec3::new(ch_c.x, ch_c.y + 0.06, ch_c.z), 0.11, 0.16, 8);
+    for k in 0..8 {
+        let a = k as f32 * std::f32::consts::TAU / 8.0;
+        let rim = ch_c + Vec3::new(a.cos() * ch_r, 0.0, a.sin() * ch_r);
+        iron_m.merge_xf(&prims::strut_cyl(ch_c, rim, 0.018, 5), &Mat4::IDENTITY);
+        if k % 2 == 0 {
+            iron_m.merge_xf(
+                &prims::strut_cyl(rim + Vec3::Y * 0.03, Vec3::new(ch_c.x, ch_c.y + 1.05, ch_c.z), 0.015, 5),
+                &Mat4::IDENTITY,
+            );
+        }
+        local_cyl(&mut brass_m, rim + Vec3::Y * 0.055, 0.072, 0.024, 8);
+        local_cyl(&mut wax_m, rim + Vec3::Y * 0.165, 0.028, 0.20, 8);
+        let tip = prims::uv_sphere(0.036, 6, 5);
+        candle_flame_m.merge_xf(
+            &tip,
+            &(Mat4::from_translation(rim + Vec3::Y * 0.305) * Mat4::from_scale(Vec3::new(0.85, 1.85, 0.85))),
+        );
+    }
+
     upload_local_part(renderer, scene, &mut stone_m, stone, xf, [1.05, 1.0, 0.92, 1.0], false);
-    upload_local_part(renderer, scene, &mut carved_m, carved, xf, [1.05, 1.0, 0.92, 1.0], false);
+    upload_local_part(renderer, scene, &mut carved_m, carved, xf, [1.08, 1.02, 0.92, 1.0], false);
     upload_local_part(renderer, scene, &mut ember_m, ember, xf, [1.0, 1.0, 1.0, 1.0], false);
-    upload_local_part(renderer, scene, &mut wood_m, wood, xf, [0.95, 0.9, 0.85, 1.0], false);
+    upload_local_part(renderer, scene, &mut wood_m, wood, xf, [1.04, 0.94, 0.82, 1.0], false);
     upload_local_part(renderer, scene, &mut charred_m, wood, xf, [0.24, 0.20, 0.17, 1.0], false);
     upload_local_part(renderer, scene, &mut cloth_m, cloth, xf, [1.15, 0.9, 0.85, 1.0], false);
+    upload_local_part(renderer, scene, &mut gold_m, gold_cloth, xf, [1.15, 1.02, 0.72, 1.0], false);
+    upload_local_part(renderer, scene, &mut brass_m, brass_mat, xf, [1.0, 1.0, 1.0, 1.0], false);
+    upload_local_part(renderer, scene, &mut iron_m, iron, xf, [0.85, 0.88, 0.94, 1.0], false);
+    upload_local_part(renderer, scene, &mut wax_m, carved, xf, [1.22, 1.16, 0.98, 1.0], false);
+    let mat_candle = unlit_material(renderer, [4.8, 2.75, 0.72]);
+    upload_local_part(renderer, scene, &mut candle_flame_m, mat_candle, xf, [1.0, 1.0, 1.0, 1.0], true);
+    // Warm golden chandelier light illuminating the banquet table, oak beams & runner rug.
+    let chand_l = xf.transform_point3(ch_c - Vec3::Y * 0.25);
+    let cli = scene.lights.len();
+    scene.lights.push(Light::point(chand_l, [1.0, 0.72, 0.36], 46.0, 12.5));
+    scene.flickers.push(Flicker { light: cli, base: 46.0, depth: 0.08, speed: 5.1, phase: 2.3 });
 
     // Layered live hearth flames (unlit HDR teardrops animated every frame) inside the firebox.
     let mat_core = unlit_material(renderer, [6.4, 4.1, 1.25]);
@@ -4453,7 +4850,7 @@ fn add_fantasy_terraces(renderer: &mut Renderer, scene: &mut CityScene) -> Vec<(
                 let bp = Vec3::new(c.x, bottom_y + wall_h * 0.40, c.z) + radial * 1.55;
                 merge_box(&mut m_stone, bp, Vec3::new(0.62, wall_h * 0.40, 0.78), yaw);
                 merge_box(&mut m_trim, bp + Vec3::Y * (wall_h * 0.40), Vec3::new(0.74, 0.22, 0.90), yaw);
-                merge_box(&mut m_trim, bp + radial * 0.15 + Vec3::Y * (wall_h * 0.80), Vec3::new(0.55, 0.55, 0.55), yaw);
+                merge_box(&mut m_trim, bp + radial * 0.08 + Vec3::Y * (wall_h * 0.40 + 0.56), Vec3::new(0.46, 0.42, 0.46), yaw);
                 tri_est += 4;
             }
             added_colliders.push(ColliderBox::new(
@@ -5206,7 +5603,7 @@ fn add_fantasy_garden_courts(renderer: &mut Renderer, scene: &mut CityScene, pro
     }
 
     // ---- 4) Warm sunlit sandstone flagstone paving over the Market Plaza & Grand Avenue apron ----
-    // Prevents coarse hillside terrain grass triangles from poking through flat cobbled squares.
+    // Extends warm Leyndell sandstone cobblestones from the circular plaza out to surrounding walls.
     let mut add_paved_grid = |cx: f32, cz: f32, hx: f32, hz: f32, nx: usize, nz: usize, lift: f32, radial_cut: Option<f32>| {
         let push = |m: &mut MeshData, p: Vec3, uv: [f32; 2]| {
             m.positions.push(p.to_array());
@@ -5233,23 +5630,27 @@ fn add_fantasy_garden_courts(renderer: &mut Renderer, scene: &mut CityScene, pro
                 let cc = Vec3::new(x1, h(x1, z1) + lift, z1);
                 let d = Vec3::new(x0, h(x0, z1) + lift, z1);
                 let base = pavers.positions.len() as u32;
+                // Vertices (a, d, cc, b) are CCW seen from +Y: (d - a) x (cc - a) = (0, +dx*dz, 0).
                 push(&mut pavers, a, [x0, z0]);
                 push(&mut pavers, d, [x0, z1]);
                 push(&mut pavers, cc, [x1, z1]);
                 push(&mut pavers, b, [x1, z0]);
-                if (b - a).cross(cc - a).y < 0.0 {
-                    pavers.indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
-                } else {
+                if (d - a).cross(cc - a).y >= 0.0 {
                     pavers.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+                } else {
+                    pavers.indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
                 }
             }
         }
     };
     if let Some((pc, pr)) = find_secondary_plaza(&scene.city) {
-        let r = pr.max(18.5);
-        add_paved_grid(pc.x, pc.y, r, r, 16, 16, 0.14, Some(r));
+        let r = pr.max(20.5);
+        // Sit at +0.068 so the grammar's circular medallion plaza (+0.085) crowns the center
+        // while warm sandstone cobblestones extend seamlessly past the stalls to the townhouse facades.
+        add_paved_grid(pc.x, pc.y, r, r, 20, 20, 0.068, Some(r));
     }
-    add_paved_grid(0.0, 188.0, 9.5, 28.0, 8, 22, 0.14, None);
+    add_paved_grid(0.0, 188.0, 9.5, 28.0, 8, 22, 0.095, None);
+    add_paved_grid(0.0, 126.0, 9.5, 31.0, 8, 24, 0.095, None);
 
     // Upload merged court meshes.
     let mut tris = 0usize;
@@ -5262,7 +5663,7 @@ fn add_fantasy_garden_courts(renderer: &mut Renderer, scene: &mut CityScene, pro
         standard_material(renderer, &set, [1.20, 1.05, 0.72, 1.0], 0.55, 0.18, 0.0, 0.86, 0.0, [0.0; 3], false, true)
     };
     let buckets: [(&mut MeshData, MaterialId, [f32; 4]); 7] = [
-        (&mut pavers, scene.palette_mats[4], [1.08, 1.0, 0.86, 1.0]),
+        (&mut pavers, scene.palette_mats[6], [1.14, 1.05, 0.88, 1.0]),
         (&mut stone, scene.palette_mats[0], [1.06, 1.0, 0.9, 1.0]),
         (&mut trim, scene.palette_mats[1], [1.06, 1.0, 0.9, 1.0]),
         (&mut oak, scene.palette_mats[7], [1.0, 0.94, 0.86, 1.0]),
@@ -5398,23 +5799,25 @@ fn render_cyber_video(renderer: &mut Renderer, scene: &mut CityScene) -> Result<
     let mut ffmpeg = ffmpeg_spawn(&mp4_path)?;
     let mut stdin = ffmpeg.stdin.take().ok_or_else(|| "ffmpeg stdin unavailable".to_string())?;
     let ui = UiDrawList::default();
-    let z_start = 158.0f32;
-    let z_end = 84.0f32;
+    let z_start = 148.0f32;
+    let z_end = 78.0f32;
     let mut clipped = 0usize;
     let mut stats_last = FrameStats::default();
     for frame in 0..VID_FRAMES {
         let t = frame as f32 / (VID_FRAMES - 1) as f32;
         let e = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
         let z = z_start + (z_end - z_start) * e;
-        let x = 42.65 + 0.35 * (t * std::f32::consts::PI).sin();
-        // Glide just above the wet boulevard beside the viaduct so the monorail trains pass on the
-        // deck while parked AVs, glowing kiosks and rising steam stay framed in the canyon below.
-        let eye = Vec3::new(x, cyber_height(x, z) + 11.2 + 0.22 * (t * 9.0).sin(), z);
-        let blend = smoothstep(0.35, 0.95, t);
+        let x = 44.85 + 0.32 * (t * std::f32::consts::PI).sin();
+        // True FPP street walk (1.80 m eye height) down the rain-slicked neon boulevard corridor:
+        // wet asphalt puddle reflections under foot, parked spinner AVs & steaming ramen kiosks along
+        // both curbs, 3D parallax-glass skyscrapers rising on both sides, and the sculpted monorail
+        // gliding directly overhead along the elevated viaduct deck.
+        let eye = Vec3::new(x, cyber_height(x, z) + 1.80 + 0.028 * (t * 14.0).sin(), z);
+        let blend = smoothstep(0.25, 0.95, t);
         let target = Vec3::new(
-            x + 4.3 - 1.2 * blend,
-            eye.y - 2.7 + 2.4 * blend,
-            z - 30.0,
+            x + 2.4 - 0.6 * blend,
+            eye.y + 2.6 + 2.6 * blend,
+            z - 32.0,
         );
         if point_hits_collider(&scene.city.colliders, eye, 0.08) {
             clipped += 1;
@@ -5537,7 +5940,8 @@ fn run() -> Result<(), String> {
         dump_city_stats("fantasy", &fantasy_site, &fantasy_height);
         return Ok(());
     }
-    let preview = std::env::var_os("W7_CITIES_PREVIEW").is_some();
+    let preview = std::env::var_os("W7_CITIES_PREVIEW").is_some()
+        || std::env::args().any(|a| a == "--preview");
     let skip_video = preview || std::env::var_os("W7_CITIES_SKIP_VIDEO").is_some();
     let gpu = create_device(None).map_err(|e| format!("GPU create: {e}"))?;
     let make_settings = |kind: CityKind| {

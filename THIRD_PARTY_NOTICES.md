@@ -149,3 +149,12 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Quaternius Universal Animation Library (CC0 1.0)
+
+- Source: https://github.com/J-Ponzo/gltf-universal-animation-library (CC0 1.0 Universal Public Domain Dedication)
+- Used for: real humanoid motion-capture animation clips (sword idle, walk/jog/sprint loops,
+  root-motion dodge roll, lunging sword attacks, hit reactions, jump/death cycles) retargeted via
+  `tools/character_forge/retarget_ual_mocap.py` onto the Ashen Vanguard hero rig for the
+  `crates/nocturne_anim/examples/elden_boss_duel.rs` showcase.
+- License: CC0 1.0 Universal (Public Domain Dedication — no copyright reserved).

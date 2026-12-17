@@ -32,6 +32,7 @@ pub const FILES: &[(&str, &str)] = &[
     ("local_lights.wgsl", include_str!("shaders/local_lights.wgsl")),
     ("ambient.wgsl", include_str!("shaders/ambient.wgsl")),
     ("material_textures.wgsl", include_str!("shaders/material_textures.wgsl")),
+    ("interior_glass.wgsl", include_str!("shaders/interior_glass.wgsl")),
     ("prepass.wgsl", include_str!("shaders/prepass.wgsl")),
     ("forward.wgsl", include_str!("shaders/forward.wgsl")),
     ("sky.wgsl", include_str!("shaders/sky.wgsl")),

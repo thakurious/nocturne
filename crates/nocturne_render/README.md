@@ -592,3 +592,19 @@ identical constants (`g = 0.75 / -0.25`, back weight `0.35`, `powder(sigma_t * 0
 - **Perf measured (W7-1A test, 1280x800 High default, Intel LNL iGPU, AC power):** 2 x 30,000-tri/64-bone heroes + 10 x 4,000-tri/32-bone enemies add ~0.1-0.5 ms GPU across shadows+prepass+forward (test budget < 0.8 ms, target < 0.6 ms; 1920x1200 High optional run via `NOCTURNE_SKINNED_PERF_SIZE=1920x1200` measured ~0.40 ms), 0 wgpu validation errors.
 - **Tests (W7-1A):** `crates/nocturne_render/tests/skinning_dqs.rs` — `dqs_180_degree_twist_preserves_cylinder_volume`, `skinned_shadow_moves_with_animated_limb`, `skinned_velocity_buffer_matches_bone_motion`, `blade_trail_ribbon_renders_hdr_emissive_arc`, `skinned_perf_budget_2_heroes_plus_10_enemies`; unit `skinning::tests` cover dual-quaternion round-trip and hemisphere-blended half twist.
 
+## W8-1A: Reflective Architectural Glass + 3D Ray-Box Interior Parallax Mapping
+
+- **Material API (`crates/nocturne_render/src/types.rs`, `crates/nocturne_render/src/resources.rs`):**
+  - Additive `MaterialKind::InteriorGlass { room_depth, lit_ratio, mullion_width }` variant (`room_depth` relative to one UV bay, typical `0.65..1.25`; `lit_ratio` in `0.0..1.0`, typical `0.24..0.32`; `mullion_width` fraction of one UV bay, typical `0.05..0.11`).
+  - Packed losslessly into the existing 96-byte `MaterialGpu` struct (`ids.y = 2u`, `terrain = [room_depth.to_bits(), lit_ratio.to_bits(), mullion_width.to_bits(), 0]`), keeping `RenderFrame` untouched and `Standard`/`Terrain` materials bit-identical with zero extra cost.
+- **Shader (`crates/nocturne_render/src/shaders/interior_glass.wgsl`, included from `crates/nocturne_render/src/shaders/forward.wgsl` and registered in `crates/nocturne_render/src/shader.rs`):**
+  - Tiled UV `uv_scaled = in.uv * m.params.z` maps `1.0` UV unit to one architectural room bay; supports both bottom-up architectural UVs and top-down glTF UVs with orthonormal `(T, B_up, N)` tangent frames.
+  - **Structural mullions & spandrels:** outer vertical mullions (`mullion_width`), wider horizontal floor spandrels (`mullion_width * 1.4`), and a subtle upper transom bar shaded with full PBR brushed dark anodized aluminum/concrete (`direct` + `local` + `ambient` + bevel catchlights).
+  - **Analytical 3D ray-box interior mapping:** intersects the camera view ray entering the recessed glass pane against `[0, 1] x [0, 1] x [0, room_depth]` to hit back wall, ceiling, floor, or side walls with corner AO, recessed ceiling LED troffers, clean procedural furniture/bookshelf/desk/monitor/partition silhouettes, and partially lowered horizontal Venetian blinds on ~35% of panes.
+  - **Per-room deterministic hash & reflections:** PCG3D hash from `(cell_id, instance anchor + face)` selects varied interior light temperatures (warm tungsten, cool fluorescent, warm amber, cyber-cyan studio) vs deep cool slate-indigo dark rooms; blends Schlick Fresnel (`F0 = 0.05`) reflections over per-pane subtly pillowed glass normals using `sky_radiance`, `ambient_radiance`, urban horizon bounce, direct sun/moon GGX specular, local light specular, and rain streaks.
+- **Tests (`crates/nocturne_render/tests/interior_parallax.rs`):**
+  - `interior_glass_parallax_shifts_with_camera_angle` (verifies 3D interior parallax shift between `x = -2.5` and `x = +2.5` while mullions remain locked on the facade plane, 0 wgpu errors).
+  - `interior_glass_fresnel_increases_at_grazing_angle` (verifies grazing sky reflection strongly exceeds head-on reflection, 0 wgpu errors).
+  - `interior_glass_night_rain_tower_proof_capture` (renders a `1280x720` side-by-side 3D night-rain glass tower corner proof capture).
+
+

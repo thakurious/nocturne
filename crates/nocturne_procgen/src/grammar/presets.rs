@@ -66,6 +66,15 @@ fn facade(
         pipe_conduit_density: 0.0,
         timber_framing: false,
         neon_trim_color: None,
+        fin_depth_m: 0.0,
+        spandrel_depth_m: 0.0,
+        sky_lobby_every_n_floors: 0,
+        x_bracing: false,
+        recessed_balcony_depth_m: 0.0,
+        ac_unit_density: 0.0,
+        fire_escape: false,
+        external_elevator: false,
+        lit_window_mat: None,
         wall_mat: MatSlot(wall_mat),
         trim_mat: MatSlot(trim_mat),
         window_mat: MatSlot(window_mat),
@@ -106,21 +115,21 @@ pub fn cyberpunk_materials() -> Vec<MaterialBlueprint> {
             seed: 0xC0DE_0002,
         },
         MaterialBlueprint {
-            name: "cyber_glass_windows".into(),
-            base_color: [0.86, 0.88, 0.92],
-            roughness: 0.22,
+            name: "cyber_curtain_glass".into(),
+            base_color: [0.36, 0.44, 0.56],
+            roughness: 0.06,
             metallic: 0.35,
-            emissive_strength: 2.4,
+            emissive_strength: 0.85,
             pattern: PatternLayer::EmissiveWindowGrid {
-                cols: 8,
-                rows: 10,
-                mullion_w: 0.13,
-                lit_ratio: 0.22,
-                warm_color: [1.0, 0.79, 0.56],
-                cool_color: [0.26, 0.74, 1.0],
-                neon_accent: [1.0, 0.24, 0.62],
+                cols: 6,
+                rows: 4,
+                mullion_w: 0.09,
+                lit_ratio: 0.19,
+                warm_color: [1.0, 0.76, 0.46],
+                cool_color: [0.34, 0.74, 1.0],
+                neon_accent: [0.22, 0.88, 1.0],
             },
-            wear: vec![WearLayer::MicroRoughness { amplitude: 0.08 }],
+            wear: vec![WearLayer::MicroRoughness { amplitude: 0.04 }],
             seed: 0xC0DE_0003,
         },
         MaterialBlueprint {
@@ -223,21 +232,21 @@ pub fn cyberpunk_materials() -> Vec<MaterialBlueprint> {
             seed: 0xC0DE_000A,
         },
         MaterialBlueprint {
-            name: "cyber_glass_blue".into(),
-            base_color: [0.80, 0.86, 0.94],
-            roughness: 0.18,
-            metallic: 0.38,
-            emissive_strength: 2.2,
+            name: "cyber_office_glass".into(),
+            base_color: [0.38, 0.44, 0.54],
+            roughness: 0.06,
+            metallic: 0.35,
+            emissive_strength: 0.85,
             pattern: PatternLayer::EmissiveWindowGrid {
-                cols: 7,
-                rows: 10,
-                mullion_w: 0.12,
-                lit_ratio: 0.21,
-                warm_color: [1.0, 0.82, 0.60],
-                cool_color: [0.24, 0.78, 1.0],
-                neon_accent: [0.22, 0.90, 1.0],
+                cols: 5,
+                rows: 4,
+                mullion_w: 0.10,
+                lit_ratio: 0.20,
+                warm_color: [1.0, 0.80, 0.52],
+                cool_color: [0.30, 0.76, 1.0],
+                neon_accent: [0.28, 0.88, 1.0],
             },
-            wear: vec![],
+            wear: vec![WearLayer::MicroRoughness { amplitude: 0.04 }],
             seed: 0xC0DE_000B,
         },
         MaterialBlueprint {
@@ -322,18 +331,18 @@ pub fn cyberpunk_materials() -> Vec<MaterialBlueprint> {
         },
         MaterialBlueprint {
             name: "cyber_storefront_glass".into(),
-            base_color: [0.98, 0.92, 0.84],
-            roughness: 0.20,
+            base_color: [0.94, 0.88, 0.78],
+            roughness: 0.12,
             metallic: 0.28,
-            emissive_strength: 2.3,
+            emissive_strength: 1.35,
             pattern: PatternLayer::EmissiveWindowGrid {
                 cols: 4,
                 rows: 2,
-                mullion_w: 0.11,
-                lit_ratio: 0.82,
-                warm_color: [1.0, 0.76, 0.46],
-                cool_color: [0.62, 0.86, 1.0],
-                neon_accent: [1.0, 0.44, 0.18],
+                mullion_w: 0.09,
+                lit_ratio: 0.74,
+                warm_color: [1.0, 0.72, 0.38],
+                cool_color: [0.46, 0.78, 0.96],
+                neon_accent: [1.0, 0.42, 0.20],
             },
             wear: vec![],
             seed: 0xC0DE_0011,
@@ -353,6 +362,24 @@ pub fn cyberpunk_materials() -> Vec<MaterialBlueprint> {
             wear: vec![WearLayer::CavityGrime { strength: 0.45, color: [0.12, 0.12, 0.13] }],
             seed: 0xC0DE_0012,
         },
+        MaterialBlueprint {
+            name: "cyber_apartment_glass".into(),
+            base_color: [0.36, 0.40, 0.48],
+            roughness: 0.06,
+            metallic: 0.35,
+            emissive_strength: 0.85,
+            pattern: PatternLayer::EmissiveWindowGrid {
+                cols: 4,
+                rows: 4,
+                mullion_w: 0.11,
+                lit_ratio: 0.21,
+                warm_color: [1.0, 0.70, 0.38],
+                cool_color: [0.40, 0.72, 0.96],
+                neon_accent: [1.0, 0.34, 0.56],
+            },
+            wear: vec![WearLayer::MicroRoughness { amplitude: 0.04 }],
+            seed: 0xC0DE_0013,
+        },
     ]
 }
 
@@ -365,17 +392,21 @@ fn cyber_facade(
     window_mat: u16,
 ) -> FacadeRule {
     let mut f = facade(bay, story, aperture, 0, 12, window_mat, 3);
-    f.pier_width_m = if upper { 0.30 } else { 0.52 };
-    f.pier_depth_m = if upper { 0.12 } else { 0.22 };
-    f.window_recess_m = if matches!(aperture, ApertureKind::CurtainGlassBay) { 0.18 } else { 0.30 };
-    f.mullion_cols = if matches!(aperture, ApertureKind::CurtainGlassBay) { 4 } else { 3 };
-    f.mullion_rows = if matches!(aperture, ApertureKind::CurtainGlassBay) { 1 } else { 2 };
-    f.cornice_height_m = if upper { 0.45 } else { 0.85 };
-    f.cornice_outset_m = if upper { 0.28 } else { 0.46 };
-    f.balcony_every_n_floors = if upper { 3 } else { 0 };
-    f.pipe_conduit_density = if upper { 0.35 } else { 0.30 };
+    f.pier_width_m = if upper { 0.42 } else { 0.58 };
+    f.pier_depth_m = if upper { 0.36 } else { 0.44 };
+    f.window_recess_m = if matches!(aperture, ApertureKind::CurtainGlassBay) { 0.40 } else { 0.46 };
+    f.mullion_cols = if matches!(aperture, ApertureKind::CurtainGlassBay) { 3 } else { 2 };
+    f.mullion_rows = 1;
+    f.cornice_height_m = if upper { 0.48 } else { 0.78 };
+    f.cornice_outset_m = if upper { 0.42 } else { 0.52 };
+    f.balcony_every_n_floors = 0;
+    f.pipe_conduit_density = if upper { 0.25 } else { 0.40 };
     f.timber_framing = false;
     f.neon_trim_color = neon;
+    // True 3D recessed architectural depth: protruding fins + protruding floor spandrels + selective lit rooms.
+    f.fin_depth_m = if upper { 0.44 } else { 0.52 };
+    f.spandrel_depth_m = if upper { 0.32 } else { 0.38 };
+    f.lit_window_mat = Some(MatSlot(17));
     f
 }
 
@@ -385,18 +416,33 @@ pub fn cyberpunk_metropolis_500m(seed: u64) -> SiteBlueprint {
     let cyan = [0.10, 0.84, 1.0];
     let amber = [1.0, 0.56, 0.12];
     let archetypes = vec![
-        // 0: Central corporate megatower citadel (~150 m with crown & beacon).
+        // 0: ARCHETYPE 1 (Hero) — Corporate Glass Spire Megatower (Arasaka / Militech style).
         ArchitectureBlueprint {
             name: "Neon Corporate Megatower".into(),
             tiers: vec![
-                tier(1.30, 2.14, 26.0, 6, FootprintShape::SteppedTower),
-                tier(1.08, 1.82, 30.0, 7, FootprintShape::ChamferedOctagon),
-                tier(0.86, 1.48, 30.0, 7, FootprintShape::Rect),
-                tier(0.56, 1.03, 24.0, 5, FootprintShape::Rect),
+                tier(1.30, 2.14, 26.0, 6, FootprintShape::ChamferedOctagon),
+                tier(1.06, 1.78, 30.0, 6, FootprintShape::ChamferedOctagon),
+                tier(0.82, 1.40, 28.0, 6, FootprintShape::ChamferedOctagon),
+                tier(0.56, 0.98, 22.0, 5, FootprintShape::Rect),
             ],
-            ground_facade: cyber_facade(4.6, 4.3, ApertureKind::ArcadeColonnade, false, Some(cyan), 17),
-            upper_facade: cyber_facade(4.2, 4.2, ApertureKind::CurtainGlassBay, true, None, 2),
-            roof: RoofRule::SteppedCrown { tiers: 3 },
+            ground_facade: {
+                let mut f = cyber_facade(4.6, 4.4, ApertureKind::CurtainGlassBay, false, Some(cyan), 2);
+                f.trim_mat = MatSlot(1); // brushed titanium fins
+                f.fin_depth_m = 0.58;
+                f.spandrel_depth_m = 0.38;
+                f.sky_lobby_every_n_floors = 5;
+                f
+            },
+            upper_facade: {
+                let mut f = cyber_facade(4.2, 4.2, ApertureKind::CurtainGlassBay, true, Some(cyan), 2);
+                f.trim_mat = MatSlot(1); // vertical titanium fins
+                f.fin_depth_m = 0.52;
+                f.spandrel_depth_m = 0.34;
+                f.window_recess_m = 0.45;
+                f.sky_lobby_every_n_floors = 5;
+                f
+            },
+            roof: RoofRule::AngledCrown { slant_height_m: 11.5, twin_spires: true, helipad: true },
             enterable_ground_floor: false,
             door_width_m: 2.4,
             door_height_m: 3.4,
@@ -407,25 +453,39 @@ pub fn cyberpunk_metropolis_500m(seed: u64) -> SiteBlueprint {
             name: "Skyline Corporate Lobby".into(),
             tiers: vec![
                 tier(1.34, 1.53, 13.4, 3, FootprintShape::Rect),
-                tier(1.02, 1.19, 12.0, 3, FootprintShape::Rect),
+                tier(1.02, 1.19, 12.0, 3, FootprintShape::ChamferedOctagon),
             ],
             ground_facade: cyber_facade(3.8, 4.3, ApertureKind::ArcadeColonnade, false, Some(cyan), 17),
-            upper_facade: cyber_facade(3.8, 3.8, ApertureKind::CurtainGlassBay, true, None, 2),
-            roof: RoofRule::RooftopMechanical { antennas: 2, cooling_towers: 1, helipad: true },
+            upper_facade: {
+                let mut f = cyber_facade(3.8, 3.8, ApertureKind::CurtainGlassBay, true, None, 2);
+                f.trim_mat = MatSlot(1);
+                f
+            },
+            roof: RoofRule::AngledCrown { slant_height_m: 4.5, twin_spires: false, helipad: true },
             enterable_ground_floor: true,
             door_width_m: 2.2,
             door_height_m: 3.0,
             seed: seed ^ 0x1002,
         },
-        // 2: Neon arcade block hero enterable.
+        // 2: Neon arcade block hero enterable (Streetfront Mid-Rise).
         ArchitectureBlueprint {
             name: "Neon Arcade Block".into(),
             tiers: vec![
                 tier(1.24, 1.40, 16.8, 4, FootprintShape::Rect),
-                tier(0.96, 1.14, 12.6, 3, FootprintShape::SteppedTower),
+                tier(0.96, 1.14, 12.6, 3, FootprintShape::Rect),
             ],
-            ground_facade: cyber_facade(3.6, 4.2, ApertureKind::NeonSignBay, false, Some(magenta), 17),
-            upper_facade: cyber_facade(3.6, 3.6, ApertureKind::RecessedRectWindow, true, None, 10),
+            ground_facade: {
+                let mut f = cyber_facade(3.6, 4.2, ApertureKind::NeonSignBay, false, Some(magenta), 19);
+                f.ac_unit_density = 0.75;
+                f.pipe_conduit_density = 0.75;
+                f
+            },
+            upper_facade: {
+                let mut f = cyber_facade(3.6, 3.6, ApertureKind::NeonSignBay, true, Some(magenta), 19);
+                f.ac_unit_density = 0.85;
+                f.fire_escape = true;
+                f
+            },
             roof: RoofRule::RooftopMechanical { antennas: 2, cooling_towers: 1, helipad: false },
             enterable_ground_floor: true,
             door_width_m: 2.0,
@@ -436,138 +496,268 @@ pub fn cyberpunk_metropolis_500m(seed: u64) -> SiteBlueprint {
         ArchitectureBlueprint {
             name: "Vendor Market Hall".into(),
             tiers: vec![tier(1.20, 1.32, 12.6, 3, FootprintShape::Rect)],
-            ground_facade: cyber_facade(3.4, 4.2, ApertureKind::ArcadeColonnade, false, Some(amber), 17),
-            upper_facade: cyber_facade(3.4, 3.6, ApertureKind::RecessedRectWindow, true, None, 10),
+            ground_facade: {
+                let mut f = cyber_facade(3.4, 4.2, ApertureKind::NeonSignBay, false, Some(amber), 19);
+                f.ac_unit_density = 0.80;
+                f.pipe_conduit_density = 0.80;
+                f
+            },
+            upper_facade: cyber_facade(3.4, 3.6, ApertureKind::RecessedRectWindow, true, None, 19),
             roof: RoofRule::FlatParapet,
             enterable_ground_floor: true,
             door_width_m: 2.1,
             door_height_m: 2.8,
             seed: seed ^ 0x1004,
         },
-        // 4: Commercial canyon tower (~58 m).
+        // 4: ARCHETYPE 1 — Corporate Glass Spire (Arasaka / Militech chamfered curtain-wall spire).
         ArchitectureBlueprint {
             name: "Commercial Canyon Tower".into(),
             tiers: vec![
-                tier(1.04, 1.77, 22.0, 5, FootprintShape::Rect),
-                tier(0.86, 1.50, 20.0, 5, FootprintShape::ChamferedOctagon),
-                tier(0.64, 1.11, 16.0, 4, FootprintShape::SteppedTower),
+                tier(1.04, 1.77, 22.0, 5, FootprintShape::ChamferedOctagon),
+                tier(0.86, 1.48, 20.0, 5, FootprintShape::ChamferedOctagon),
+                tier(0.64, 1.10, 16.0, 4, FootprintShape::ChamferedOctagon),
             ],
-            ground_facade: cyber_facade(4.0, 4.2, ApertureKind::NeonSignBay, false, Some(amber), 17),
-            upper_facade: cyber_facade(3.8, 3.8, ApertureKind::CurtainGlassBay, true, None, 2),
-            roof: RoofRule::RooftopMechanical { antennas: 2, cooling_towers: 1, helipad: false },
+            ground_facade: {
+                let mut f = cyber_facade(4.0, 4.3, ApertureKind::NeonSignBay, false, Some(cyan), 2);
+                f.trim_mat = MatSlot(1);
+                f.fin_depth_m = 0.50;
+                f.spandrel_depth_m = 0.34;
+                f
+            },
+            upper_facade: {
+                let mut f = cyber_facade(3.8, 3.8, ApertureKind::CurtainGlassBay, true, Some(cyan), 2);
+                f.trim_mat = MatSlot(1);
+                f.fin_depth_m = 0.48;
+                f.spandrel_depth_m = 0.32;
+                f.window_recess_m = 0.44;
+                f.sky_lobby_every_n_floors = 5;
+                f
+            },
+            roof: RoofRule::AngledCrown { slant_height_m: 7.5, twin_spires: true, helipad: false },
             enterable_ground_floor: false,
             door_width_m: 2.0,
             door_height_m: 2.9,
             seed: seed ^ 0x1005,
         },
-        // 5: Slender office tower (~64 m).
+        // 5: ARCHETYPE 1b — Slender Corporate Office Spire with sky-lobby & helipad crown.
         ArchitectureBlueprint {
             name: "Slender Office Tower".into(),
             tiers: vec![
                 tier(0.88, 1.53, 20.0, 5, FootprintShape::Rect),
                 tier(0.74, 1.29, 18.0, 5, FootprintShape::ChamferedOctagon),
-                tier(0.56, 1.00, 16.0, 4, FootprintShape::Rect),
-                tier(0.38, 0.69, 10.0, 3, FootprintShape::SteppedTower),
+                tier(0.56, 0.98, 16.0, 4, FootprintShape::ChamferedOctagon),
+                tier(0.40, 0.72, 11.0, 3, FootprintShape::Rect),
             ],
-            ground_facade: cyber_facade(3.8, 4.2, ApertureKind::NeonSignBay, false, Some(cyan), 17),
-            upper_facade: cyber_facade(3.6, 3.8, ApertureKind::CurtainGlassBay, true, None, 10),
-            roof: RoofRule::RooftopMechanical { antennas: 2, cooling_towers: 1, helipad: false },
+            ground_facade: {
+                let mut f = cyber_facade(3.8, 4.2, ApertureKind::NeonSignBay, false, Some(amber), 10);
+                f.trim_mat = MatSlot(1);
+                f.fin_depth_m = 0.46;
+                f
+            },
+            upper_facade: {
+                let mut f = cyber_facade(3.6, 3.8, ApertureKind::CurtainGlassBay, true, None, 10);
+                f.trim_mat = MatSlot(1);
+                f.fin_depth_m = 0.44;
+                f.spandrel_depth_m = 0.30;
+                f.sky_lobby_every_n_floors = 5;
+                f
+            },
+            roof: RoofRule::AngledCrown { slant_height_m: 6.0, twin_spires: false, helipad: true },
             enterable_ground_floor: false,
             door_width_m: 1.9,
             door_height_m: 2.8,
             seed: seed ^ 0x1006,
         },
-        // 6: Dense mid-rise residential stack.
+        // 6: ARCHETYPE 2b — Brutalist Residential Apartment Stack (deep 0.75m recessed balconies).
         ArchitectureBlueprint {
             name: "Residential Stack".into(),
             tiers: vec![
-                tier(0.96, 1.69, 14.0, 4, FootprintShape::Rect),
-                tier(0.78, 1.43, 12.0, 3, FootprintShape::ChamferedOctagon),
+                tier(0.96, 1.69, 16.0, 4, FootprintShape::Rect),
+                tier(0.80, 1.44, 14.0, 4, FootprintShape::Rect),
             ],
-            ground_facade: cyber_facade(3.5, 3.9, ApertureKind::RecessedRectWindow, false, Some(cyan), 17),
-            upper_facade: cyber_facade(3.5, 3.2, ApertureKind::RecessedRectWindow, true, None, 10),
-            roof: RoofRule::RooftopMechanical { antennas: 1, cooling_towers: 1, helipad: false },
+            ground_facade: {
+                let mut f = cyber_facade(3.6, 4.0, ApertureKind::NeonSignBay, false, Some(amber), 19);
+                f.wall_mat = MatSlot(11); // concrete
+                f.recessed_balcony_depth_m = 0.75;
+                f.spandrel_depth_m = 0.36;
+                f.fin_depth_m = 0.48;
+                f.ac_unit_density = 0.55;
+                f
+            },
+            upper_facade: {
+                let mut f = cyber_facade(3.6, 3.4, ApertureKind::RecessedRectWindow, true, None, 19);
+                f.wall_mat = MatSlot(11);
+                f.recessed_balcony_depth_m = 0.75;
+                f.spandrel_depth_m = 0.36;
+                f.fin_depth_m = 0.48;
+                f
+            },
+            roof: RoofRule::RooftopMechanical { antennas: 1, cooling_towers: 2, helipad: false },
             enterable_ground_floor: false,
             door_width_m: 1.8,
             door_height_m: 2.7,
             seed: seed ^ 0x1007,
         },
-        // 7: Low-mid alley tenement.
+        // 7: ARCHETYPE 3 — Dense Night-City Streetfront Mid-Rise (awnings, AC units, fire escape, conduits, neon blades).
         ArchitectureBlueprint {
             name: "Alley Tenement".into(),
             tiers: vec![
-                tier(0.84, 1.50, 10.5, 3, FootprintShape::Rect),
-                tier(0.72, 1.29, 7.5, 2, FootprintShape::SteppedTower),
+                tier(0.86, 1.52, 13.5, 4, FootprintShape::Rect),
+                tier(0.74, 1.32, 9.5, 3, FootprintShape::Rect),
             ],
-            ground_facade: cyber_facade(3.2, 3.6, ApertureKind::RecessedRectWindow, false, Some(amber), 17),
-            upper_facade: cyber_facade(3.2, 3.1, ApertureKind::RecessedRectWindow, true, None, 2),
-            roof: RoofRule::FlatParapet,
+            ground_facade: {
+                let mut f = cyber_facade(3.4, 3.9, ApertureKind::NeonSignBay, false, Some(magenta), 19);
+                f.ac_unit_density = 0.90;
+                f.pipe_conduit_density = 0.90;
+                f.fire_escape = true;
+                f.fin_depth_m = 0.38;
+                f.spandrel_depth_m = 0.32;
+                f
+            },
+            upper_facade: {
+                let mut f = cyber_facade(3.4, 3.2, ApertureKind::NeonSignBay, true, Some(amber), 19);
+                f.ac_unit_density = 0.92;
+                f.pipe_conduit_density = 0.85;
+                f.fire_escape = true;
+                f.fin_depth_m = 0.36;
+                f.spandrel_depth_m = 0.30;
+                f
+            },
+            roof: RoofRule::RooftopMechanical { antennas: 2, cooling_towers: 1, helipad: false },
             enterable_ground_floor: false,
             door_width_m: 1.7,
             door_height_m: 2.6,
             seed: seed ^ 0x1008,
         },
-        // 8: Brutalist megablock.
+        // 8: ARCHETYPE 2 — Brutalist Concrete Megablock (battered pylons, X-bracing exoskeleton, 0.78m balconies, cooling towers).
         ArchitectureBlueprint {
             name: "Brutalist Megablock".into(),
             tiers: vec![
-                tier(1.10, 1.85, 18.0, 5, FootprintShape::Rect),
-                tier(0.92, 1.56, 14.0, 4, FootprintShape::Rect),
+                MassingTier {
+                    footprint_scale: [1.10, 1.85],
+                    height_m: 22.0,
+                    stories: 5,
+                    taper: 0.45,
+                    cantilever_m: 0.0,
+                    shape: FootprintShape::Rect,
+                },
+                MassingTier {
+                    footprint_scale: [0.92, 1.56],
+                    height_m: 18.0,
+                    stories: 5,
+                    taper: 0.30,
+                    cantilever_m: 0.0,
+                    shape: FootprintShape::Rect,
+                },
             ],
-            ground_facade: cyber_facade(3.6, 3.9, ApertureKind::RecessedRectWindow, false, Some(cyan), 17),
-            upper_facade: cyber_facade(3.6, 3.5, ApertureKind::RecessedRectWindow, true, None, 2),
-            roof: RoofRule::RooftopMechanical { antennas: 2, cooling_towers: 1, helipad: false },
+            ground_facade: {
+                let mut f = cyber_facade(4.2, 4.2, ApertureKind::RecessedRectWindow, false, Some(amber), 19);
+                f.wall_mat = MatSlot(11); // raw brutalist concrete
+                f.trim_mat = MatSlot(12); // heavy dark steel exoskeleton
+                f.pier_width_m = 0.76;
+                f.fin_depth_m = 0.62;
+                f.spandrel_depth_m = 0.42;
+                f.recessed_balcony_depth_m = 0.78;
+                f.x_bracing = true;
+                f
+            },
+            upper_facade: {
+                let mut f = cyber_facade(4.2, 3.6, ApertureKind::RecessedRectWindow, true, None, 19);
+                f.wall_mat = MatSlot(11);
+                f.trim_mat = MatSlot(12);
+                f.pier_width_m = 0.68;
+                f.fin_depth_m = 0.58;
+                f.spandrel_depth_m = 0.40;
+                f.recessed_balcony_depth_m = 0.78;
+                f.x_bracing = true;
+                f
+            },
+            roof: RoofRule::RooftopMechanical { antennas: 2, cooling_towers: 3, helipad: false },
             enterable_ground_floor: false,
             door_width_m: 1.9,
             door_height_m: 2.8,
             seed: seed ^ 0x1009,
         },
-        // 9: Industrial foundry.
+        // 9: ARCHETYPE 4 — Industrial Cyber-Tech Hub (ribbed dark steel, external glass elevator, exhaust ducts, holo truss).
         ArchitectureBlueprint {
             name: "Perimeter Foundry".into(),
             tiers: vec![
-                tier(1.28, 2.01, 9.5, 2, FootprintShape::Rect),
-                tier(1.00, 1.58, 6.5, 2, FootprintShape::SteppedTower),
+                tier(1.24, 1.95, 14.0, 3, FootprintShape::Rect),
+                tier(0.98, 1.56, 12.0, 3, FootprintShape::Rect),
             ],
             ground_facade: {
-                let mut f = cyber_facade(3.6, 3.6, ApertureKind::IndustrialVent, false, Some(amber), 10);
+                let mut f = cyber_facade(3.8, 4.2, ApertureKind::IndustrialVent, false, Some(cyan), 10);
+                f.wall_mat = MatSlot(12); // ribbed dark steel cladding
+                f.trim_mat = MatSlot(1);  // brushed steel frames
+                f.fin_depth_m = 0.46;
+                f.spandrel_depth_m = 0.36;
                 f.pipe_conduit_density = 0.95;
+                f.external_elevator = true;
                 f
             },
-            upper_facade: cyber_facade(3.6, 3.2, ApertureKind::IndustrialVent, true, None, 10),
+            upper_facade: {
+                let mut f = cyber_facade(3.8, 3.8, ApertureKind::IndustrialVent, true, None, 10);
+                f.wall_mat = MatSlot(12);
+                f.trim_mat = MatSlot(1);
+                f.fin_depth_m = 0.44;
+                f.spandrel_depth_m = 0.34;
+                f.pipe_conduit_density = 0.90;
+                f.external_elevator = true;
+                f
+            },
             roof: RoofRule::RooftopMechanical { antennas: 3, cooling_towers: 2, helipad: false },
             enterable_ground_floor: false,
             door_width_m: 1.9,
             door_height_m: 2.8,
             seed: seed ^ 0x100A,
         },
-        // 10: Industrial depot shed.
+        // 10: Industrial depot shed (Cyber-Tech substation).
         ArchitectureBlueprint {
             name: "Perimeter Depot".into(),
-            tiers: vec![tier(1.16, 1.82, 7.5, 2, FootprintShape::Rect)],
+            tiers: vec![tier(1.16, 1.82, 9.5, 2, FootprintShape::Rect)],
             ground_facade: {
-                let mut f = cyber_facade(3.8, 3.5, ApertureKind::IndustrialVent, false, None, 10);
-                f.pipe_conduit_density = 0.8;
+                let mut f = cyber_facade(3.8, 4.2, ApertureKind::IndustrialVent, false, Some(amber), 10);
+                f.wall_mat = MatSlot(12);
+                f.trim_mat = MatSlot(1);
+                f.pipe_conduit_density = 0.90;
+                f.ac_unit_density = 0.65;
                 f
             },
-            upper_facade: cyber_facade(3.8, 3.2, ApertureKind::IndustrialVent, true, None, 10),
-            roof: RoofRule::FlatParapet,
+            upper_facade: cyber_facade(3.8, 3.4, ApertureKind::IndustrialVent, true, None, 10),
+            roof: RoofRule::RooftopMechanical { antennas: 3, cooling_towers: 1, helipad: false },
             enterable_ground_floor: false,
             door_width_m: 1.9,
             door_height_m: 2.7,
             seed: seed ^ 0x100B,
         },
-        // 11: Telecom highrise.
+        // 11: ARCHETYPE 4b — Cyber-Tech Core Tower (ribbed steel, external glass elevator shaft, sky-lobby, holo roof truss).
         ArchitectureBlueprint {
             name: "Telecom Highrise".into(),
             tiers: vec![
-                tier(0.82, 1.43, 18.0, 5, FootprintShape::Rect),
-                tier(0.68, 1.16, 16.0, 4, FootprintShape::ChamferedOctagon),
-                tier(0.48, 0.82, 12.0, 3, FootprintShape::Rect),
+                tier(0.86, 1.48, 20.0, 5, FootprintShape::Rect),
+                tier(0.72, 1.22, 18.0, 5, FootprintShape::Rect),
+                tier(0.54, 0.92, 14.0, 4, FootprintShape::ChamferedOctagon),
             ],
-            ground_facade: cyber_facade(3.6, 4.2, ApertureKind::NeonSignBay, false, Some(cyan), 17),
-            upper_facade: cyber_facade(3.6, 3.8, ApertureKind::CurtainGlassBay, true, None, 2),
-            roof: RoofRule::RooftopMechanical { antennas: 3, cooling_towers: 1, helipad: false },
+            ground_facade: {
+                let mut f = cyber_facade(3.8, 4.2, ApertureKind::NeonSignBay, false, Some(cyan), 10);
+                f.wall_mat = MatSlot(12);
+                f.trim_mat = MatSlot(1);
+                f.external_elevator = true;
+                f.pipe_conduit_density = 0.85;
+                f
+            },
+            upper_facade: {
+                let mut f = cyber_facade(3.8, 3.6, ApertureKind::IndustrialVent, true, Some(cyan), 10);
+                f.wall_mat = MatSlot(12);
+                f.trim_mat = MatSlot(1);
+                f.fin_depth_m = 0.48;
+                f.spandrel_depth_m = 0.34;
+                f.sky_lobby_every_n_floors = 5;
+                f.external_elevator = true;
+                f.pipe_conduit_density = 0.85;
+                f
+            },
+            roof: RoofRule::RooftopMechanical { antennas: 3, cooling_towers: 2, helipad: false },
             enterable_ground_floor: false,
             door_width_m: 1.8,
             door_height_m: 2.8,
@@ -608,7 +798,7 @@ pub fn cyberpunk_metropolis_500m(seed: u64) -> SiteBlueprint {
                 radial_range: [0.34, 0.56],
                 density: 0.97,
                 height_scale: [0.98, 1.46],
-                building_archetypes: vec![4, 5, 11, 6, 8],
+                building_archetypes: vec![4, 5, 11, 8, 7, 6],
                 elevated_walkway_chance: 0.50,
                 street_prop_density: 1.15,
                 light_color: magenta,
@@ -744,15 +934,15 @@ pub fn fantasy_materials() -> Vec<MaterialBlueprint> {
     vec![
         MaterialBlueprint {
             name: "fantasy_ashlar_stone".into(),
-            base_color: [0.78, 0.74, 0.65],
-            roughness: 0.84,
+            base_color: [0.80, 0.76, 0.67],
+            roughness: 0.82,
             metallic: 0.0,
             emissive_strength: 0.0,
-            pattern: PatternLayer::MasonryBond { courses: 8, bricks_per_course: 5, mortar_width: 0.055, running_offset: 0.5, relief: 0.62 },
+            pattern: PatternLayer::MasonryBond { courses: 8, bricks_per_course: 5, mortar_width: 0.032, running_offset: 0.5, relief: 0.52 },
             wear: vec![
-                WearLayer::EdgeWear { strength: 0.30, exposed_metallic: false },
-                WearLayer::CavityGrime { strength: 0.34, color: [0.24, 0.215, 0.165] },
-                WearLayer::VerticalStreaks { density: 0.32, color: [0.22, 0.23, 0.16] },
+                WearLayer::EdgeWear { strength: 0.26, exposed_metallic: false },
+                WearLayer::CavityGrime { strength: 0.16, color: [0.46, 0.42, 0.35] },
+                WearLayer::VerticalStreaks { density: 0.24, color: [0.36, 0.35, 0.28] },
                 WearLayer::MicroRoughness { amplitude: 0.10 },
             ],
             seed: 0xFA17_0001,
@@ -826,25 +1016,25 @@ pub fn fantasy_materials() -> Vec<MaterialBlueprint> {
         },
         MaterialBlueprint {
             name: "fantasy_plaza_stone".into(),
-            base_color: [0.72, 0.68, 0.58],
+            base_color: [0.80, 0.74, 0.61],
             roughness: 0.72,
             metallic: 0.0,
             emissive_strength: 0.0,
-            pattern: PatternLayer::VoronoiCells { cells: 6, mortar_width: 0.08, edge_bevel: 0.18 },
+            pattern: PatternLayer::VoronoiCells { cells: 6, mortar_width: 0.06, edge_bevel: 0.18 },
             wear: vec![
-                WearLayer::CavityGrime { strength: 0.40, color: [0.25, 0.21, 0.155] },
-                WearLayer::EdgeWear { strength: 0.30, exposed_metallic: false },
+                WearLayer::CavityGrime { strength: 0.24, color: [0.42, 0.37, 0.28] },
+                WearLayer::EdgeWear { strength: 0.28, exposed_metallic: false },
             ],
             seed: 0xFA17_0007,
         },
         MaterialBlueprint {
             name: "fantasy_oak_timber".into(),
-            base_color: [0.44, 0.30, 0.18],
-            roughness: 0.76,
+            base_color: [0.56, 0.39, 0.23],
+            roughness: 0.74,
             metallic: 0.0,
             emissive_strength: 0.0,
-            pattern: PatternLayer::FibrousGrain { scale_x: 2.0, scale_y: 16.0, warp: 0.45 },
-            wear: vec![WearLayer::CavityGrime { strength: 0.60, color: [0.12, 0.08, 0.05] }],
+            pattern: PatternLayer::FibrousGrain { scale_x: 2.0, scale_y: 10.0, warp: 0.16 },
+            wear: vec![WearLayer::CavityGrime { strength: 0.28, color: [0.22, 0.14, 0.08] }],
             seed: 0xFA17_0008,
         },
         MaterialBlueprint {

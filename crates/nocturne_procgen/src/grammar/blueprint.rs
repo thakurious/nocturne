@@ -74,6 +74,24 @@ pub struct FacadeRule {
     /// Exposed half-timber beam framing on the facade (medieval jettied townhouses).
     pub timber_framing: bool,
     pub neon_trim_color: Option<[f32; 3]>,
+    /// Depth of protruding full-height vertical structural fins / corner mega-columns (m).
+    pub fin_depth_m: f32,
+    /// Depth of protruding horizontal floor spandrel slab ledges at every story (m).
+    pub spandrel_depth_m: f32,
+    /// Insert a deeply recessed mechanical sky-lobby / louver floor every N floors (0 = none).
+    pub sky_lobby_every_n_floors: u8,
+    /// External diagonal steel X-bracing exoskeleton across facade bays.
+    pub x_bracing: bool,
+    /// Deeply recessed apartment balconies with metal railings (0.0 = none, e.g. 0.75 m).
+    pub recessed_balcony_depth_m: f32,
+    /// Density of 3D wall-mounted AC compressor units (0.0..1.0).
+    pub ac_unit_density: f32,
+    /// External steel fire-escape stair landings and diagonal flights on streetfront facades.
+    pub fire_escape: bool,
+    /// Glass-fronted external elevator shaft with illuminated cab on primary tower face.
+    pub external_elevator: bool,
+    /// Optional recessed interior lit-window slot for selective 15-20% illuminated rooms.
+    pub lit_window_mat: Option<MatSlot>,
     pub wall_mat: MatSlot,
     pub trim_mat: MatSlot,
     pub window_mat: MatSlot,
@@ -100,6 +118,12 @@ pub enum RoofRule {
     RooftopMechanical {
         antennas: u32,
         cooling_towers: u32,
+        helipad: bool,
+    },
+    /// Slanted corporate skyscraper crown with optional twin communication spires and helipad.
+    AngledCrown {
+        slant_height_m: f32,
+        twin_spires: bool,
         helipad: bool,
     },
     CrenellatedBattlement,

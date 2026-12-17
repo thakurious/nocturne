@@ -560,10 +560,13 @@ fn same_grammar_engine_builds_500m_cyberpunk_and_500m_fantasy_cities() {
             (2500..=5200).contains(&street_instances),
             "{label}: expected 2500-4500 micro-detail street instances, got {street_instances}"
         );
-        // Cyberpunk window glass must be dark with selective 25-38% lit panes (no neon cubes).
+        // Cyberpunk window glass must be dark with selective 18-28% lit panes (no neon cubes).
         if label == "cyberpunk" {
             for bp in &site.material_palette {
-                if bp.name == "cyber_glass_windows" || bp.name == "cyber_glass_blue" {
+                if matches!(
+                    bp.name.as_str(),
+                    "cyber_curtain_glass" | "cyber_office_glass" | "cyber_apartment_glass"
+                ) {
                     if let PatternLayer::EmissiveWindowGrid { lit_ratio, .. } = &bp.pattern {
                         assert!(
                             (0.18..=0.28).contains(lit_ratio),

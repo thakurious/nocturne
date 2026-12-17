@@ -9,6 +9,7 @@
 #include "local_lights.wgsl"
 #include "ambient.wgsl"
 #include "material_textures.wgsl"
+#include "interior_glass.wgsl"
 #ifdef SKINNED
 #include "skinned_common.wgsl"
 #endif
@@ -112,6 +113,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     let inst_emissive = si.emissive;
     let inst_flags = si.flags;
     let inst_batch = si.batch_id;
+    let inst_origin = vec3f(si.r0.w, si.r1.w, si.r2.w);
 #else
     let inst = instances[in.inst];
     let inst_material = inst.material;
@@ -119,6 +121,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     let inst_emissive = inst.emissive;
     let inst_flags = inst.flags;
     let inst_batch = inst.batch_id;
+    let inst_origin = vec3f(inst.r0.w, inst.r1.w, inst.r2.w);
 #endif
     // Screen-door fade-out: same pixel decision as prepass.wgsl so the depth-EQUAL test stays consistent.
     if (dither_discard(inst_tint.a, in.pos.xy)) { discard; }
@@ -135,6 +138,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
 #else
     let ng = normalize(in.normal);
 #endif
+    if (m.ids.y == 2u) {
+        return eval_interior_glass(
+            m, in.world, ng, in.tangent, in.uv,
+            ddx_p, ddy_p, duvdx, duvdy,
+            in.pos, inst_tint.rgb, inst_emissive, inst_flags, inst_batch, inst_origin,
+        );
+    }
     var mo = eval_material(inst_material, in.world, ng, in.tangent, in.uv, ddx_p, ddy_p, duvdx, duvdy, in.color, inst_tint.rgb);
 #ifdef FOLIAGE_SEASON_WEATHER
     // Seasonal foliage tint (default [1,1,1] = neutral) + upward-facing snow dusting on boughs/leaves so

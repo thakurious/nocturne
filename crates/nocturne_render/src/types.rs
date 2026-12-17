@@ -520,6 +520,16 @@ pub enum MaterialKind {
     /// Blends three other materials' texture layers by vertex colour rgb (r, g, b = weights, normalised in
     /// the shader). Always triplanar, with height-based blend sharpening (ORM alpha = height).
     Terrain { layers: [MaterialId; 3] },
+    /// Reflective architectural curtain-wall / window glass with analytical 3D ray-box
+    /// interior parallax rooms behind dark tinted glass and crisp structural mullions.
+    InteriorGlass {
+        /// Room depth relative to one UV cell (typical 0.65..1.25).
+        room_depth: f32,
+        /// Fraction of rooms with interior lights turned on (0.0..1.0, typical 0.24..0.32).
+        lit_ratio: f32,
+        /// Border mullion width as fraction of one UV cell (typical 0.05..0.11).
+        mullion_width: f32,
+    },
 }
 
 pub struct MaterialDesc<'a> {
