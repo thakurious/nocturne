@@ -30,7 +30,7 @@
 use super::*;
 use crate::culling::{batches_for_variant, CullView, DrawBatch, Frustum, MaterialVariant};
 use crate::skinning::skinned_vertex_buffers;
-use crate::types::InstanceFlags;
+use crate::types::{InstanceFlags, MeshId};
 use glam::{Mat4, Vec3, Vec4};
 
 pub const MAX_CASCADES: usize = 4;
@@ -46,9 +46,13 @@ pub const LOCAL_ATLAS_SIZE: u32 = LOCAL_TILE_RES * LOCAL_ATLAS_GRID;
 pub const LOCAL_TILE_SCALE: f32 = LOCAL_TILE_RES as f32 / LOCAL_ATLAS_SIZE as f32;
 /// Point lights allocate all six cube faces.
 pub const LOCAL_POINT_FACES: usize = 6;
-/// Staggered steady-state refresh cadence and per-frame tile budget.
-const LOCAL_REFRESH_PERIOD: u32 = 8;
-const LOCAL_REFRESH_BUDGET: u32 = 4;
+/// Steady-state refresh budget: at most this many cached local tiles are redrawn per frame once the
+/// atlas has warmed up (new or moved lights still refresh immediately).
+const LOCAL_REFRESH_BUDGET: u32 = 1;
+/// A key light dimmer than this (night moonlight) refreshes its cascades at a sparser cadence: its
+/// shadows are subtle and keeping the 1/2/3-frame cadence buys no visible detail at a large GPU cost.
+const DIM_KEY_KLX: f32 = 0.05;
+const DIM_KEY_PERIOD_MUL: u32 = 8;
 const SPOT_NEAR: f32 = 0.15;
 /// Array index of the world layer in the uniform's matrix array (the texture layer is `cascade_count`).
 pub const WORLD_SLOT: usize = MAX_CASCADES;
@@ -93,8 +97,12 @@ pub fn spot_projection(half_angle: f32, near: f32, far: f32) -> Mat4 {
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct TileKey {
-    /// Quantised lamp position: identifies the lamp across frames.
+    /// Quantised lamp position: identifies a moving lamp across frames.
     pos: [i32; 3],
+    /// Quantised spot direction and cone/range so a rotating or rescaled lamp invalidates its tile.
+    dir: [i32; 3],
+    radius_q: i32,
+    outer_q: i32,
     /// 0 = spot (or point +X face), 1..=5 = remaining point cube faces.
     face: u8,
 }
@@ -115,8 +123,20 @@ struct SelectedLocal {
     base_tile: u32,
 }
 
-fn light_key(l: &crate::types::Light) -> [i32; 3] {
-    [(l.pos.x * 8.0).round() as i32, (l.pos.y * 8.0).round() as i32, (l.pos.z * 8.0).round() as i32]
+fn light_key(l: &crate::types::Light, face: u8) -> TileKey {
+    let q = |v: f32| (v * 8.0).round() as i32;
+    let qd = |v: f32| (v * 64.0).round() as i32;
+    let (dir, outer_q) = match l.kind {
+        crate::types::LightKind::Spot { dir, outer, .. } => ([qd(dir.x), qd(dir.y), qd(dir.z)], (outer * 64.0).round() as i32),
+        crate::types::LightKind::Point => ([0; 3], 0),
+    };
+    TileKey {
+        pos: [q(l.pos.x), q(l.pos.y), q(l.pos.z)],
+        dir,
+        radius_q: q(l.radius),
+        outer_q,
+        face,
+    }
 }
 
 /// Cube-face direction and up vector matching the atlas tile face order (+X,-X,+Y,-Y,+Z,-Z).
@@ -271,6 +291,9 @@ pub struct ShadowPass {
     tile_cursor: u32,
     /// Last unjittered camera view-projection seen in `prepare`, used to detect `reset_history()` camera cuts.
     last_view_proj_nj: Option<Mat4>,
+    /// Previous-frame (mesh, transform, casts-shadow) of every instance so local tiles only refresh when a
+    /// moving caster actually overlaps their light, rather than redrawing static geometry forever.
+    prev_casters: Vec<(MeshId, u32, Mat4, bool)>,
 }
 
 const LAYER_STRIDE: u64 = 256;
@@ -517,6 +540,7 @@ impl ShadowPass {
             spot_scratch: Vec::new(),
             tile_cursor: 0,
             last_view_proj_nj: None,
+            prev_casters: Vec::new(),
         }
     }
 
@@ -680,7 +704,43 @@ impl ShadowPass {
             tan_half_fov: tan_y,
         };
 
-        // ---- near cascades
+        // Identify casters that moved since the previous frame. This drives both cascade cadence (a fully
+        // static world never redraws its shadow layers) and local-tile invalidation (only lamps whose
+        // radius covers an actually moving caster need their 512px tile refreshed).
+        let mut next_prev: Vec<(MeshId, u32, Mat4, bool)> = Vec::with_capacity(ctx.frame.instances.len());
+        let mut moved_spheres: Vec<(Vec3, f32)> = Vec::new();
+        let len_changed = self.prev_casters.len() != ctx.frame.instances.len();
+        // Material/style or caster-set changes invalidate maps immediately (e.g. cutout <-> opaque swaps);
+        // pure transform motion follows the staggered cascade cadence and per-tile local budget.
+        let mut layout_changed = len_changed;
+        for (i, inst) in ctx.frame.instances.iter().enumerate() {
+            let casts = inst.flags.contains(InstanceFlags::CAST_SHADOW) && !inst.flags.contains(InstanceFlags::VIEWMODEL);
+            let prev = self.prev_casters.get(i);
+            let changed = len_changed
+                || prev.map_or(true, |p| p.0 != inst.mesh || p.1 != inst.material.0 || p.2 != inst.transform || p.3 != casts);
+            if changed && casts {
+                if prev.map_or(len_changed, |p| p.0 != inst.mesh || p.1 != inst.material.0 || p.3 != casts) {
+                    layout_changed = true;
+                }
+                if let Some(rec) = ctx.pool.get(inst.mesh) {
+                    let c = inst.transform.transform_point3(rec.center);
+                    let sc = inst.transform.x_axis.truncate().length()
+                        .max(inst.transform.y_axis.truncate().length())
+                        .max(inst.transform.z_axis.truncate().length());
+                    moved_spheres.push((c, rec.radius * sc));
+                }
+            } else if changed && !casts && prev.is_some_and(|p| p.3) {
+                layout_changed = true;
+            }
+            next_prev.push((inst.mesh, inst.material.0, inst.transform, casts));
+        }
+        self.prev_casters = next_prev;
+        let scene_moved = !moved_spheres.is_empty() || skin_force;
+
+        // ---- near cascades (dim night key lights redraw at a sparser cadence; static scenes stay cached)
+        let key_illum = ctx.frame.env.sun_illuminance.max_element();
+        let dim_key = key_illum > 0.0 && key_illum < DIM_KEY_KLX;
+        let period_mul = if dim_key { DIM_KEY_PERIOD_MUL } else { 1 };
         for i in 0..if key_on { count } else { 0 } {
             let n = if i == 0 { 0.05 } else { splits[i - 1] };
             let (c_dist, r) = slice_sphere(n, splits[i], tan_y, aspect);
@@ -688,9 +748,9 @@ impl ShadowPass {
             let radius = ((r * 1.03) * 4.0).ceil() / 4.0;
             let center = cam.pos + fwd * c_dist;
             let l = &self.layers[i];
-            let due = frame_no.wrapping_add(i as u32) % CASCADE_PERIOD[i] == 0;
+            let due = frame_no.wrapping_add(i as u32) % (CASCADE_PERIOD[i] * period_mul).max(1) == 0;
             let jumped = (center - l.center).length() > 0.035 * radius || (radius - l.radius).abs() > 1e-3;
-            if l.valid && !due && !jumped && !skin_force {
+            if l.valid && !jumped && !skin_force && !layout_changed && !(due && scene_moved) {
                 continue;
             }
             let (vp, snapped, texel, depth_scale) = fit_layer(dir, center, radius, size);
@@ -720,9 +780,13 @@ impl ShadowPass {
                 let snap = |v: f32| (v / 16.0).round() * 16.0;
                 let center = Vec3::new(snap(b.center().x), snap(b.center().y), snap(b.center().z));
                 let l = &self.layers[WORLD_SLOT];
-                // Near cascades refresh every frame for animated skinned casters; the coarse far-world layer keeps its
-                // periodic refresh cadence (its shadow detail is sub-texel for limb motion and it is not a cascade).
-                if world_layer_due(l.valid, l.last_frame, frame_no, l.center, l.radius, center, radius) {
+                let jumped = (center - l.center).length() > 0.035 * l.radius.max(1.0) || (radius - l.radius).abs() > 1e-2;
+                // Static worlds keep the cached world layer; moving casters refresh it on the periodic cadence,
+                // dim night keys at a reduced cadence, with a failsafe catch-up after ~120 frames.
+                let due = world_layer_due(l.valid, l.last_frame, frame_no, l.center, l.radius, center, radius);
+                let failsafe = frame_no.wrapping_sub(l.last_frame) >= WORLD_REFRESH_FRAMES * 4;
+                let periodic_ok = (due && scene_moved && !dim_key) || failsafe;
+                if !l.valid || jumped || periodic_ok {
                     let (vp, snapped, texel, depth_scale) = fit_layer(dir, center, radius, size);
                     self.layers[WORLD_SLOT] = Layer { view_proj: vp, center: snapped, radius, texel, depth_scale, valid: true, last_frame: frame_no };
                     ctx.cull.cull_sort_batch(ctx.frame.instances, ctx.pool, &caster_view(Frustum::from_view_proj(&vp), 0.35), &mut self.cascade_batches[count]);
@@ -736,17 +800,16 @@ impl ShadowPass {
         let mut expected: [Option<(TileKey, usize)>; LOCAL_SHADOW_TILES] = [None; LOCAL_SHADOW_TILES];
         for sel in &self.selected {
             let Some(l) = ctx.frame.lights.get(sel.light_index) else { continue };
-            let key_pos = light_key(l);
             match l.kind {
                 crate::types::LightKind::Spot { .. } => {
                     if let Some(slot) = expected.get_mut(sel.base_tile as usize) {
-                        *slot = Some((TileKey { pos: key_pos, face: 0 }, sel.light_index));
+                        *slot = Some((light_key(l, 0), sel.light_index));
                     }
                 }
                 crate::types::LightKind::Point => {
                     for face in 0..LOCAL_POINT_FACES {
                         if let Some(slot) = expected.get_mut(sel.base_tile as usize + face) {
-                            *slot = Some((TileKey { pos: key_pos, face: face as u8 }, sel.light_index));
+                            *slot = Some((light_key(l, face as u8), sel.light_index));
                         }
                     }
                 }
@@ -769,14 +832,52 @@ impl ShadowPass {
             }
         }
 
-        // Immediate refresh for newly selected/changed tiles (and every tile while skinned casters animate);
-        // steady-state tiles refresh round-robin within a small per-frame budget.
-        let mut to_refresh = [false; LOCAL_SHADOW_TILES];
+        // Immediate refresh for newly visible / moved / changed lights (and while skinned casters animate).
+        // Already-valid static tiles only re-enter the budgeted queue when a moving caster sphere overlaps
+        // their lamp's range, so static alley/boulevard shadow tiles settle after the warm-up and stay cached.
+        let mut immediate = [false; LOCAL_SHADOW_TILES];
         for (ti, tile) in self.local_tiles.iter().enumerate() {
             if tile.key.is_some() && (!tile.drawn || skin_force) {
-                to_refresh[ti] = true;
+                immediate[ti] = true;
             }
         }
+        let mut dirty = [false; LOCAL_SHADOW_TILES];
+        let moved_any = !moved_spheres.is_empty();
+        if moved_any {
+            for (ti, tile) in self.local_tiles.iter().enumerate() {
+                if immediate[ti] || tile.key.is_none() {
+                    continue;
+                }
+                let Some(l) = ctx.frame.lights.get(tile.light_index) else { continue };
+                let reach = l.radius.max(0.0) + 0.25;
+                let cone = match l.kind {
+                    crate::types::LightKind::Spot { dir, outer, .. } => Some((dir.normalize_or_zero(), outer.max(0.0))),
+                    crate::types::LightKind::Point => None,
+                };
+                for &(c, r) in moved_spheres.iter() {
+                    let rel = c - l.pos;
+                    let d2 = rel.length_squared();
+                    let lim = reach + r;
+                    if d2 > lim * lim {
+                        continue;
+                    }
+                    if let Some((dir, outer)) = cone {
+                        let d = d2.sqrt();
+                        // Sphere-in-cone test: ignore movers above/outside the lamp's cone (e.g. high
+                        // flying AVs over the street) so they do not dirty every streetlamp tile.
+                        if d > r + 0.05 {
+                            let cos_lim = (outer + (r / d).min(1.0).asin()).min(1.55).cos();
+                            if rel.dot(dir) < d * cos_lim {
+                                continue;
+                            }
+                        }
+                    }
+                    dirty[ti] = true;
+                    break;
+                }
+            }
+        }
+        let mut to_refresh = immediate;
         let mut budget = LOCAL_REFRESH_BUDGET;
         let start = self.tile_cursor as usize % LOCAL_SHADOW_TILES;
         for off in 0..LOCAL_SHADOW_TILES {
@@ -784,11 +885,10 @@ impl ShadowPass {
                 break;
             }
             let ti = (start + off) % LOCAL_SHADOW_TILES;
-            let tile = &self.local_tiles[ti];
-            if to_refresh[ti] || tile.key.is_none() {
+            if to_refresh[ti] || !dirty[ti] {
                 continue;
             }
-            if frame_no.wrapping_sub(tile.last_frame) >= LOCAL_REFRESH_PERIOD {
+            if frame_no.wrapping_sub(self.local_tiles[ti].last_frame) >= 1 {
                 to_refresh[ti] = true;
                 budget -= 1;
             }

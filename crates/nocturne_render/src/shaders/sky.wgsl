@@ -283,8 +283,9 @@ fn fs_sky(in: VsOut) -> @location(0) vec4f {
     let overcast = max(smoothstep(0.40, 0.78, cloud_cov), smoothstep(0.15, 0.55, precip));
     let night_overcast = night * overcast;
     if (night_overcast > 0.001) {
-        let canopy_zenith = vec3f(0.0180, 0.0200, 0.0218);
-        let canopy_horizon = vec3f(0.0265, 0.0300, 0.0330);
+        // Brooding nocturnal slate-charcoal canopy targets, grading up gently toward the urban horizon.
+        let canopy_zenith = vec3f(0.0060, 0.0076, 0.0098);
+        let canopy_horizon = vec3f(0.0115, 0.0145, 0.0180);
         let grad = smoothstep(0.0, 0.72, clamp(dir.y, 0.0, 1.0));
         let base = mix(canopy_horizon, canopy_zenith, grad);
         let inv_y = 1.0 / (max(dir.y, 0.0) + 0.35);

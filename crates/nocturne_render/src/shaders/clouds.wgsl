@@ -214,13 +214,19 @@ fn cs_clouds(@builtin(global_invocation_id) gid: vec3u) {
         let t_sun = light_transmittance(p_km, cu.sun_dir.xyz);
         let t_moon = light_transmittance(p_km, cu.moon_dir.xyz);
         let pow_d = std_powder(sigma_t * 0.3, cos_vs);
-        let sun_term = cu.sun_cloud_color.xyz * t_sun * phase * pow_d;
-        let moon_term = cu.moon_cloud_color.xyz * t_moon * std_hg_phase(0.6, dot(dir, cu.moon_dir.xyz)) * 0.5;
+        // Night cloud diffuse damping: once the sun is below the horizon the cloud slab is lit almost
+        // entirely by moon + sky ambient, which at night-exposure levels reads as chalk-white daylight
+        // cumulus. Keep only an eerie moon/ambient rim and let the urban horizon glow carry the cloud
+        // under-lighting; daytime (sun_up ~ 1) is untouched.
+        let sun_up = smoothstep(0.02, 0.10, cu.sun_dir.y);
+        let night_damp = mix(0.42, 1.0, sun_up);
+        let sun_term = cu.sun_cloud_color.xyz * t_sun * phase * pow_d * sun_up;
+        let moon_term = cu.moon_cloud_color.xyz * t_moon * std_hg_phase(0.6, dot(dir, cu.moon_dir.xyz)) * 0.5 * night_damp;
         // Horizon-glow under-lighting: city light pollution scatters upward into the cloud slab and decays with
         // height, so low overcast bottoms glow from underneath while the cloud tops stay dark (Blade Runner look).
         let under = exp(-h * max(cu.horizon_glow.w * 0.55, 0.60));
         let glow_under = cu.horizon_glow.xyz * ((under * 0.92 + 0.08) * 2.8);
-        let ambient = mix(cu.ambient_bottom.xyz, cu.ambient_top.xyz, h) * 0.6 + glow_under;
+        let ambient = mix(cu.ambient_bottom.xyz, cu.ambient_top.xyz, h) * 0.6 * night_damp + glow_under;
         // Source term S must carry a sigma_s (~= sigma_t, cloud albedo ~= 1) factor, same as the atmosphere
         // LUT's `phase` variable does (sky_luts.wgsl folds ray_s/mie_s into it) -- `sun_term`/`moon_term`/
         // `ambient` above are pure phase-function-weighted radiances (sr^-1, not yet a per-length source), so
@@ -274,33 +280,45 @@ fn fs_clouds_composite(in: VsOut) -> @location(0) vec4f {
     // Brooding overcast storm deck (coverage > 0.65): mute stark white storm puffs into heavy slate-grey
     // stratus so rain/storm/blizzard skies read moody and dramatic. Clear's 0.35 default is untouched.
     let glow_present = select(0.0, 1.0, max(G.horizon_glow.r, max(G.horizon_glow.g, G.horizon_glow.b)) > 1e-6);
-    let storm = smoothstep(0.65, 0.90, clamp(G.sky_zenith.w, 0.0, 1.0));
+    let storm = smoothstep(0.62, 0.86, clamp(G.sky_zenith.w, 0.0, 1.0));
     if (storm > 0.001) {
         let lum = dot(base_rgb, vec3f(0.2126, 0.7152, 0.0722));
         let slate = vec3f(lum) * vec3f(0.72, 0.79, 0.94) * 0.62;
-        // Keep the coloured horizon-glow under-lighting alive on storm decks; default glow=0 keeps the old slate mix.
-        base_rgb = mix(base_rgb, slate, storm * 0.72 * (1.0 - 0.92 * glow_present));
+        // Authored horizon glow must not disable the storm-deck compression: keep most of it even when
+        // city glow is present so overcast never reads as white daytime cumulus.
+        base_rgb = mix(base_rgb, slate, storm * 0.72 * mix(1.0, 0.78, glow_present));
     }
-    // Night storm overcast: compress cloud luminance into the dark smoky indigo canopy (same target colours as
-    // sky.wgsl) so dense night clouds blend organically into the dome with zero bright white-grey cutouts.
+    // Night storm overcast: compress cloud luminance into the dark smoky slate-charcoal canopy (same
+    // target colours as sky.wgsl) so dense night clouds blend organically into the dome with zero bright
+    // white-grey cutouts, keeping only a faint teal-amber urban under-glow along the lower cloud deck.
     let night = clamp(1.0 - G.exposure.w, 0.0, 1.0);
     let cov_c = clamp(G.sky_zenith.w, 0.0, 1.0);
     let precip_c = clamp(max(G.weather.x, G.weather.y), 0.0, 1.0);
-    let night_storm = night * max(smoothstep(0.65, 0.88, cov_c), smoothstep(0.15, 0.50, precip_c));
+    let night_storm = night * max(smoothstep(0.55, 0.82, cov_c), smoothstep(0.15, 0.50, precip_c));
     if (night_storm > 0.001) {
         let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
         let far_h = G.inv_view_proj * vec4f(ndc, 1.0, 1.0);
         let dir = normalize(far_h.xyz / max(far_h.w, 1e-6) - G.camera_pos.xyz);
-        let canopy_zenith = vec3f(0.0180, 0.0200, 0.0218);
-        let canopy_horizon = vec3f(0.0265, 0.0300, 0.0330);
+        let canopy_zenith = vec3f(0.0090, 0.0120, 0.0160);
+        let canopy_horizon = vec3f(0.0180, 0.0235, 0.0295);
         let grad = smoothstep(0.0, 0.72, clamp(dir.y, 0.0, 1.0));
-        let canopy = mix(canopy_horizon, canopy_zenith, grad) / max(G.exposure.x, 1e-4);
+        let inv_exp = 1.0 / max(G.exposure.x, 1e-4);
+        let canopy = mix(canopy_horizon, canopy_zenith, grad) * inv_exp;
         let lvec = vec3f(0.2126, 0.7152, 0.0722);
         let canopy_l = max(dot(canopy, lvec), 1e-6);
         let cloud_l = dot(base_rgb, lvec);
-        let ratio = clamp(cloud_l / canopy_l, 0.82, 1.15);
-        let toned = canopy * ratio * vec3f(0.95, 0.98, 1.03);
-        base_rgb = mix(base_rgb, toned, night_storm * (1.0 - 0.94 * glow_present));
+        // Preserve the raymarch's billowing luminance structure (relative to the canopy target) instead
+        // of clamping it flat: log-ratio keeps broad lit/shadowed lobes legible in the compressed canopy.
+        let logr = log2(max(cloud_l, 1e-8) / max(canopy_l, 1e-8));
+        let lobe = clamp(1.0 + 0.18 * (logr - 4.2), 0.55, 1.75);
+        let density = clamp(1.0 - c.a, 0.0, 1.0);
+        let billow = lobe * mix(1.10, 0.72, density * 0.75);
+        let under = smoothstep(0.60, 0.0, clamp(dir.y, 0.0, 1.0));
+        let under_glow = G.horizon_glow.xyz * inv_exp * (0.18 + 0.46 * under) * glow_present;
+        let toned = canopy * billow * vec3f(0.94, 0.98, 1.04) + under_glow * (1.0 - 0.40 * density);
+        // Replace (not a weak lerp over huge physical cloud radiance) so dense night overcast lands on
+        // the smoky canopy instead of leaking white daytime cumulus through the residual.
+        base_rgb = mix(base_rgb, toned, clamp(night_storm * 1.45, 0.0, 1.0));
     }
     let rgb = base_rgb * (1.0 + 1.9 * flash)
         + vec3f(0.55, 0.68, 0.95) * flash * flash_rad * cloud_amt;

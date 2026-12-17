@@ -95,6 +95,10 @@ pub struct SkyPass {
     skyview_moon_bg: wgpu::BindGroup,
     skyview_sun_buf: wgpu::Buffer,
     skyview_moon_buf: wgpu::Buffer,
+    /// Cached (direction bits, r_km bits) of the last baked sky-view LUT: the celestial LUT only depends
+    /// on light direction and camera altitude, so static night scenes reuse it instead of recomputing.
+    skyview_sun_key: Option<([u32; 3], u32)>,
+    skyview_moon_key: Option<([u32; 3], u32)>,
 
     aerial_pipeline: wgpu::ComputePipeline,
     aerial_bg: wgpu::BindGroup,
@@ -342,6 +346,8 @@ impl SkyPass {
             skyview_moon_bg,
             skyview_sun_buf,
             skyview_moon_buf,
+            skyview_sun_key: None,
+            skyview_moon_key: None,
             aerial_pipeline,
             aerial_bg,
             aerial_buf,
@@ -375,23 +381,32 @@ impl SkyPass {
         let env = &ctx.frame.env;
         let r_km = 6360.0 + (ctx.frame.camera.pos.y.max(0.0)) / 1000.0;
 
-        let sun_u = SkyViewUniformGpu { light_dir: env.celestial_sun_dir.normalize_or_zero().extend(r_km), params: Vec4::ZERO };
-        ctx.queue.write_buffer(&self.skyview_sun_buf, 0, bytemuck::bytes_of(&sun_u));
-        {
+        let r_bits = r_km.to_bits();
+        let sun_dir = env.celestial_sun_dir.normalize_or_zero();
+        let sun_key = ([sun_dir.x.to_bits(), sun_dir.y.to_bits(), sun_dir.z.to_bits()], r_bits);
+        if self.skyview_sun_key != Some(sun_key) {
+            let sun_u = SkyViewUniformGpu { light_dir: sun_dir.extend(r_km), params: Vec4::ZERO };
+            ctx.queue.write_buffer(&self.skyview_sun_buf, 0, bytemuck::bytes_of(&sun_u));
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sky-view (sun)"), timestamp_writes: None });
             pass.set_pipeline(&self.skyview_pipeline);
             pass.set_bind_group(0, &self.skyview_sun_bg, &[]);
             pass.dispatch_workgroups(SKYVIEW_SIZE.0.div_ceil(8), SKYVIEW_SIZE.1.div_ceil(8), 1);
+            self.skyview_sun_key = Some(sun_key);
         }
 
         let moon_bright = env.moon_illuminance.max_element();
         if moon_bright > 1e-6 {
-            let moon_u = SkyViewUniformGpu { light_dir: env.moon_dir.normalize_or_zero().extend(r_km), params: Vec4::ZERO };
-            ctx.queue.write_buffer(&self.skyview_moon_buf, 0, bytemuck::bytes_of(&moon_u));
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sky-view (moon)"), timestamp_writes: None });
-            pass.set_pipeline(&self.skyview_pipeline);
-            pass.set_bind_group(0, &self.skyview_moon_bg, &[]);
-            pass.dispatch_workgroups(SKYVIEW_SIZE.0.div_ceil(8), SKYVIEW_SIZE.1.div_ceil(8), 1);
+            let moon_dir = env.moon_dir.normalize_or_zero();
+            let moon_key = ([moon_dir.x.to_bits(), moon_dir.y.to_bits(), moon_dir.z.to_bits()], r_bits);
+            if self.skyview_moon_key != Some(moon_key) {
+                let moon_u = SkyViewUniformGpu { light_dir: moon_dir.extend(r_km), params: Vec4::ZERO };
+                ctx.queue.write_buffer(&self.skyview_moon_buf, 0, bytemuck::bytes_of(&moon_u));
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("sky-view (moon)"), timestamp_writes: None });
+                pass.set_pipeline(&self.skyview_pipeline);
+                pass.set_bind_group(0, &self.skyview_moon_bg, &[]);
+                pass.dispatch_workgroups(SKYVIEW_SIZE.0.div_ceil(8), SKYVIEW_SIZE.1.div_ceil(8), 1);
+                self.skyview_moon_key = Some(moon_key);
+            }
         }
 
         let aerial_u = AerialUniformGpu {

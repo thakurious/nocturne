@@ -305,7 +305,9 @@ impl CullContext {
         // Shadow views therefore ignore a `lod_bias` below the camera's; they still get the cheap path (same table, no sqrt chain).
         let eff_bias = if shadow_view && view.lod_bias > 0.0 { view.lod_bias.max(self.main_lod_bias) } else { view.lod_bias };
         let tau = if eff_bias > 0.0 { LOD_TAU_PX / eff_bias } else { 0.0 };
-        let min_px = self.min_instance_px * if view.require.contains(InstanceFlags::CAST_SHADOW) { 1.5 } else { 1.0 };
+        // Shadow views cull small props (bolts, blades, street clutter) more aggressively: their depth
+        // delta is far below a shadow texel, so drawing them only wastes depth-only triangles.
+        let min_px = self.min_instance_px * if view.require.contains(InstanceFlags::CAST_SHADOW) { 2.5 } else { 1.0 };
         let state_key = view.lod_bias.to_bits();
         let mut state = std::mem::take(self.lod_state.entry(state_key).or_default());
         state.resize(instances.len(), 0);

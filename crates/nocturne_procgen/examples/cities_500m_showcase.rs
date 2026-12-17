@@ -17,7 +17,7 @@ use nocturne_asset::{build_lods, load_glb_file, load_pbr_pack, load_png_file, mo
 use nocturne_core::{Aabb, Heightfield, MeshData, Obb, Rng, SurfaceKind, TextureData, TextureKind};
 use nocturne_physics::{CharacterController, CharacterState, PhysicsWorld};
 use nocturne_procgen::grammar::{
-    cyberpunk_metropolis_500m, fantasy_kingdom_500m, synthesize_city, EnterableInterior, MatSlot,
+    cyberpunk_metropolis_500m, fantasy_kingdom_500m, synthesize_city, CityInstance, EnterableInterior, KitMesh, MatSlot,
     SignageAtlasLayout, SiteBlueprint, SynthesizedCity, WaypointKind,
 };
 use nocturne_procgen::interior::ColliderBox;
@@ -50,7 +50,7 @@ const FANTASY_SEED: u64 = 0xFA47_2026;
 const CYBER_UNLIT_SCALE: f32 = 0.024;
 // Material emissive multiplier paired with atlas emissive albedo; instance emissive supplies the 1.8..2.4 boost.
 const CYBER_SIGN_EMISSIVE: f32 = 0.032;
-const CYBER_SIGN_TRIM_EMISSIVE: f32 = 0.0030;
+const CYBER_SIGN_TRIM_EMISSIVE: f32 = 0.0017;
 
 static OUT_DIR_OVERRIDE: OnceLock<String> = OnceLock::new();
 
@@ -388,7 +388,6 @@ struct TexTriple {
 
 struct CyberPbr {
     asphalt: TexTriple,
-    sidewalk: TexTriple,
     concrete_wall: TexTriple,
     dark_metal: TexTriple,
 }
@@ -443,12 +442,10 @@ fn load_pack_or_fallback(root: &str, slot: &str, bp: &MaterialBlueprint, res: u3
 
 fn load_cyber_pbr(site: &SiteBlueprint) -> CyberPbr {
     let asphalt_bp = fallback_blueprint(site, "cyber_wet_asphalt", "asphalt");
-    let sidewalk_bp = fallback_blueprint(site, "cyber_sidewalk_concrete", "sidewalk");
     let concrete_bp = fallback_blueprint(site, "cyber_concrete_dark", "concrete_wall");
     let metal_bp = fallback_blueprint(site, "cyber_dark_metal", "dark_metal");
     CyberPbr {
         asphalt: load_pack_or_fallback(CYBER_PBR_ROOT, "asphalt", &asphalt_bp, 1024),
-        sidewalk: load_pack_or_fallback(CYBER_PBR_ROOT, "sidewalk", &sidewalk_bp, 1024),
         concrete_wall: load_pack_or_fallback(CYBER_PBR_ROOT, "concrete_wall", &concrete_bp, 1024),
         dark_metal: load_pack_or_fallback(CYBER_PBR_ROOT, "dark_metal", &metal_bp, 1024),
     }
@@ -722,16 +719,13 @@ fn create_palette_material(
             "cyber_neon_amber" => [1.0, 0.52, 0.10],
             _ => [1.0, 0.12, 0.15],
         };
-        // Tinted dark corrugated steel under-panel: the PBR normal/albedo breakup keeps long accent
-        // strips reading as architectural LED panels instead of flat saturated slabs.
+        // Clean solid neon trim: uniform emissive strips (the corrugated albedo painted rib stripes
+        // across thin facade accents and huge awning/gantry panels that now map to dark concrete).
+        let _ = pbr;
         let fallback_albedo = TextureData::solid(4, 4, TextureKind::Srgb, [255, 255, 255, 255]);
         let fallback_normal = TextureData::solid(4, 4, TextureKind::Linear, [128, 128, 255, 255]);
         let fallback_orm = TextureData::solid(4, 4, TextureKind::Linear, [255, 230, 0, 255]);
-        let (albedo, normal, orm) = match pbr {
-            Some(p) => (&p.dark_metal.albedo, &p.dark_metal.normal, &p.dark_metal.orm),
-            None => (&fallback_albedo, &fallback_normal, &fallback_orm),
-        };
-        let mut d = MaterialDesc::standard(albedo, normal, orm);
+        let mut d = MaterialDesc::standard(&fallback_albedo, &fallback_normal, &fallback_orm);
         d.base_color = [1.0, 1.0, 1.0, 1.0];
         d.emissive = [
             col[0] * CYBER_SIGN_TRIM_EMISSIVE,
@@ -753,12 +747,16 @@ fn create_palette_material(
         if let Some(p) = pbr {
             let pbr_spec: Option<(&TexTriple, f32, [f32; 4], f32, f32, f32)> = match bp.name.as_str() {
                 // (tex, tile_m, tint, detail_strength, roughness_mul, metallic_mul)
-                "cyber_wet_asphalt" => Some((&p.asphalt, 4.0, [0.62, 0.67, 0.80, 1.0], 0.12, 1.0, 1.0)),
-                "cyber_sidewalk_concrete" => Some((&p.sidewalk, 2.5, [0.72, 0.76, 0.88, 1.0], 0.10, 1.0, 1.0)),
-                "cyber_concrete_dark" => Some((&p.concrete_wall, 6.0, [0.42, 0.45, 0.54, 1.0], 0.10, 1.0, 1.0)),
-                "cyber_concrete_light" => Some((&p.concrete_wall, 6.0, [0.60, 0.64, 0.74, 1.0], 0.10, 1.0, 1.0)),
-                "cyber_dark_metal" => Some((&p.dark_metal, 3.0, [0.28, 0.32, 0.40, 1.0], 0.12, 1.0, 1.0)),
-                "cyber_brushed_steel" => Some((&p.dark_metal, 3.0, [0.42, 0.48, 0.60, 1.0], 0.10, 0.85, 1.0)),
+                "cyber_wet_asphalt" => Some((&p.asphalt, 4.0, [0.58, 0.62, 0.74, 1.0], 0.12, 1.0, 1.0)),
+                // Dark weathered wet poured concrete for sidewalks, curbs, plinths and all architectural trim
+                // (no corrugated-iron zebra stripes or bright pink concrete slabs).
+                "cyber_sidewalk_concrete" => Some((&p.concrete_wall, 2.5, [0.34, 0.37, 0.41, 1.0], 0.10, 1.0, 1.0)),
+                "cyber_concrete_dark" => Some((&p.concrete_wall, 4.5, [0.34, 0.37, 0.41, 1.0], 0.10, 1.0, 1.0)),
+                "cyber_concrete_light" => Some((&p.concrete_wall, 4.0, [0.42, 0.45, 0.50, 1.0], 0.10, 1.0, 1.0)),
+                // Rain-soaked gunmetal charcoal steel with clean metric texel density (~2 m tile).
+                "cyber_dark_metal" => Some((&p.dark_metal, 2.0, [0.22, 0.25, 0.29, 1.0], 0.12, 1.15, 1.0)),
+                "cyber_brushed_steel" => Some((&p.dark_metal, 2.5, [0.36, 0.42, 0.52, 1.0], 0.10, 1.0, 1.0)),
+                "cyber_roof_dark" => Some((&p.concrete_wall, 4.0, [0.22, 0.25, 0.29, 1.0], 0.10, 1.0, 1.0)),
                 _ => None,
             };
             if let Some((tex, tile_m, tint, detail, rough, metal)) = pbr_spec {
@@ -1053,12 +1051,14 @@ fn extra_theme_lights(kind: CityKind, city: &SynthesizedCity, height: &dyn Fn(f3
     let mut out = Vec::new();
     match kind {
         CityKind::Cyber => {
-            // Rich saturated cyberpunk neon palette (electric cyan, hot magenta, ramen amber, crimson).
-            let cyan = [0.06, 0.78, 1.0];
-            let magenta = [1.0, 0.10, 0.62];
-            let amber = [1.0, 0.52, 0.12];
-            let crimson = [1.0, 0.14, 0.16];
-            let colors = [cyan, magenta, amber, crimson];
+            // Film-style fill palette: warm sodium-amber balanced against cool cyan-teal. Vivid magenta,
+            // coral and amber stay on the neon signage faces and thin accent strips instead of washing
+            // whole concrete facades hot pink.
+            let sodium_amber = [1.0, 0.72, 0.38];
+            let cyan_teal = [0.32, 0.85, 1.0];
+            let warm_amber = [1.0, 0.58, 0.30];
+            let deep_teal = [0.16, 0.68, 0.92];
+            let colors = [cyan_teal, sodium_amber, deep_teal, warm_amber];
             // Saturated pools around the central megatower plaza.
             let base = height(0.0, 0.0);
             for j in 0..8 {
@@ -1067,8 +1067,8 @@ fn extra_theme_lights(kind: CityKind, city: &SynthesizedCity, height: &dyn Fn(f3
                 out.push(Light::point(
                     Vec3::new(a.cos() * 26.5, base + 7.0, a.sin() * 26.5),
                     c,
-                    1.1,
-                    12.0,
+                    0.40,
+                    11.0,
                 ));
             }
             // Saturated storefront-awning / streetlamp pools lining both sidewalks of the central
@@ -1082,13 +1082,15 @@ fn extra_theme_lights(kind: CityKind, city: &SynthesizedCity, height: &dyn Fn(f3
                 let mut k = bi * 2;
                 while z <= z_end {
                     let sgn = if k % 2 == 0 { -1.0f32 } else { 1.0f32 };
-                    let x = bx + sgn * 8.9;
+                    // Hang the fill light over the carriageway edge (2.6 m off the facade) instead of
+                    // 0.8 m from the wall so it paints soft warm/cool pools without washing the concrete.
+                    let x = bx + sgn * 6.3;
                     let jitter = ((k as f32) * 1.71).sin() * 1.1;
                     let zz = z + jitter;
                     let y = height(x, zz) + 3.45;
                     let c = colors[k % colors.len()];
-                    let inten = 0.55 + 0.16 * (((k as f32) * 0.83).sin() * 0.5 + 0.5);
-                    out.push(Light::point(Vec3::new(x, y, zz), c, inten, 11.0));
+                    let inten = 0.22 + 0.08 * (((k as f32) * 0.83).sin() * 0.5 + 0.5);
+                    out.push(Light::point(Vec3::new(x, y, zz), c, inten, 9.5));
                     z += step;
                     k += 1;
                 }
@@ -1096,13 +1098,13 @@ fn extra_theme_lights(kind: CityKind, city: &SynthesizedCity, height: &dyn Fn(f3
             // Warm pools inside the hero lobbies and just outside their doorways.
             for h in &city.hero_enterables {
                 let c = h.center;
-                out.push(Light::point(c + Vec3::Y * 2.4, [1.0, 0.66, 0.34], 1.0, 9.0));
+                out.push(Light::point(c + Vec3::Y * 2.4, [1.0, 0.66, 0.34], 0.45, 8.5));
                 let front = Mat4::from_rotation_y(hero_yaw(h)).transform_vector3(Vec3::Z);
                 out.push(Light::point(
                     c + front * (h.footprint_m[1] * 0.5 + 2.2) + Vec3::Y * 2.4,
                     [1.0, 0.56, 0.24],
-                    0.9,
-                    8.5,
+                    0.35,
+                    8.0,
                 ));
             }
         }
@@ -1182,6 +1184,102 @@ fn hero_yaw(h: &EnterableInterior) -> f32 {
         .unwrap_or_else(|| h.transform.to_scale_rotation_translation().1.to_euler(glam::EulerRot::YXZ).0)
 }
 
+/// Separates large flat accent-material slabs (rooftop holo-gantry panels, backlit awning undersides)
+/// from thin neon trim strips. The slabs move to dark wet concrete so no solid magenta square sits on
+/// a roof or under an awning; the thin strips keep their crisp saturated neon emission.
+fn split_cyber_accent_panels(city: &mut SynthesizedCity) {
+    let mut panel_meshes: Vec<(usize, KitMesh)> = Vec::new();
+    for ki in 0..city.kit_meshes.len() {
+        if city.kit_meshes[ki].mat_slot != MatSlot(3) || city.kit_meshes[ki].mesh.indices.is_empty() {
+            continue;
+        }
+        let src_name = city.kit_meshes[ki].name.clone();
+        let src = &city.kit_meshes[ki].mesh;
+        let mut neon = MeshData::default();
+        let mut panel = MeshData::default();
+        let mut panel_tris = 0usize;
+        let copy_tri = |dst: &mut MeshData, ids: [usize; 3]| {
+            let base = dst.positions.len() as u32;
+            for &vi in &ids {
+                dst.positions.push(src.positions[vi]);
+                dst.normals.push(src.normals[vi]);
+                dst.tangents.push(src.tangents[vi]);
+                dst.uvs.push(src.uvs[vi]);
+                dst.colors.push(src.colors[vi]);
+            }
+            dst.indices.extend_from_slice(&[base, base + 1, base + 2]);
+        };
+        for tri in src.indices.chunks_exact(3) {
+            let ids = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+            if ids.iter().any(|&i| i >= src.positions.len()) {
+                continue;
+            }
+            let p0 = Vec3::from_array(src.positions[ids[0]]);
+            let p1 = Vec3::from_array(src.positions[ids[1]]);
+            let p2 = Vec3::from_array(src.positions[ids[2]]);
+            let e1 = p1 - p0;
+            let e2 = p2 - p0;
+            let cross = e1.cross(e2);
+            let area = 0.5 * cross.length();
+            let n = cross.normalize_or_zero();
+            let max_edge = e1.length().max(e2.length()).max((p2 - p1).length());
+            let min_alt = if max_edge > 1e-5 { 2.0 * area / max_edge } else { 0.0 };
+            // Downward-facing wide strips are backlit awning undersides; compact faces wider than 2.2 m
+            // are roof gantry/fascia slabs. Long thin corner strips & narrow sign blades stay neon.
+            let is_panel = (n.y < -0.55 && min_alt > 0.28 && area > 0.25)
+                || (min_alt > 2.2 && area > 1.5)
+                || (area > 3.2 && min_alt > 1.5)
+                || area > 12.0;
+            if is_panel {
+                copy_tri(&mut panel, ids);
+                panel_tris += 1;
+            } else {
+                copy_tri(&mut neon, ids);
+            }
+        }
+        if panel_tris == 0 {
+            continue;
+        }
+        for m in [&mut neon, &mut panel] {
+            m.fill_missing();
+            m.recompute_tangents();
+        }
+        city.kit_meshes[ki].mesh = neon;
+        let aabb = panel.aabb();
+        let new_ki = city.kit_meshes.len() + panel_meshes.len();
+        panel_meshes.push((
+            ki,
+            KitMesh {
+                name: format!("{src_name}_panel"),
+                mesh: panel,
+                mat_slot: MatSlot(0),
+                aabb,
+                local_aabb: aabb,
+            },
+        ));
+        let _ = new_ki;
+    }
+    if panel_meshes.is_empty() {
+        return;
+    }
+    let first_new = city.kit_meshes.len();
+    let mut remap: Vec<(usize, usize)> = Vec::new();
+    for (i, (src_ki, km)) in panel_meshes.into_iter().enumerate() {
+        city.kit_meshes.push(km);
+        remap.push((src_ki, first_new + i));
+    }
+    let mut extra: Vec<CityInstance> = Vec::new();
+    for inst in &city.instances {
+        if let Some(&(_, new_ki)) = remap.iter().find(|&&(src_ki, _)| src_ki == inst.kit_mesh) {
+            let mut ci = inst.clone();
+            ci.kit_mesh = new_ki;
+            extra.push(ci);
+        }
+    }
+    city.instances.extend(extra);
+    eprintln!("[cyber] split {} large accent slabs from neon trim kits", city.kit_meshes.len() - first_new);
+}
+
 fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> Result<CityScene, String> {
     let t0 = Instant::now();
     let height: fn(f32, f32) -> f32 = match kind {
@@ -1210,6 +1308,7 @@ fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> 
     };
     if kind == CityKind::Cyber {
         rebuild_grammar_atlas_meshes(&mut city, &signage.layout);
+        split_cyber_accent_panels(&mut city);
     }
     let sign_cards: Vec<MeshId> = if kind == CityKind::Cyber {
         (0..16usize)
@@ -1233,7 +1332,18 @@ fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> 
     let mut kit_mats = Vec::with_capacity(city.kit_meshes.len());
     for km in &city.kit_meshes {
         kit_ids.push(renderer.upload_mesh(&km.mesh));
-        kit_mats.push(palette_mats[km.mat_slot.index()]);
+        let mut mat = palette_mats[km.mat_slot.index()];
+        if kind == CityKind::Cyber
+            && km.mat_slot == MatSlot(12)
+            && (km.name.ends_with("_foundation")
+                || km.name.starts_with("bridge_")
+                || site.archetypes.iter().any(|a| km.name.starts_with(a.name.as_str())))
+        {
+            // Architectural trim (awnings, ledges, lower bases, foundation plinths, bridge piers) is dark
+            // weathered wet poured concrete; only street props keep the gunmetal corrugated steel.
+            mat = palette_mats[0];
+        }
+        kit_mats.push(mat);
     }
     let hash_mat = |m: &Mat4, salt: u32| -> u32 {
         let a = m.to_cols_array();
@@ -1441,10 +1551,12 @@ fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> 
     for l in &city.lights {
         let (inten, radius) = match kind {
             CityKind::Cyber => {
+                // Low-intensity fills: concrete walls sit <1 m from many grammar anchors, so the old
+                // 0.32/1.1 multipliers washed whole facades hot pink/cream. Keep subtle pools only.
                 if l.radius <= 9.5 {
-                    (l.intensity * 0.32, l.radius.max(8.0))
+                    (l.intensity * 0.10, l.radius.max(6.5))
                 } else {
-                    (l.intensity * 1.1, l.radius.max(10.5))
+                    (l.intensity * 0.26, l.radius.max(9.0))
                 }
             }
             CityKind::Fantasy => {
@@ -2023,35 +2135,6 @@ fn add_box_mesh(mesh: &mut MeshData, center: Vec3, half: Vec3) {
     mesh.merge_xf(&prims::box_(half), &Mat4::from_translation(center));
 }
 
-/// Tapered ribbon quad from `a` to `b` spread along `right`.
-fn add_ribbon_quad(mesh: &mut MeshData, a: Vec3, b: Vec3, right: Vec3, half0: f32, half1: f32) {
-    let r = right.normalize_or_zero();
-    let p0 = a - r * half0;
-    let p1 = a + r * half0;
-    let p2 = b + r * half1;
-    let p3 = b - r * half1;
-    let n = (p1 - p0).cross(p3 - p0).normalize_or_zero();
-    let base = mesh.positions.len() as u32;
-    for (p, uv) in [(p0, [0.0, 0.0]), (p1, [1.0, 0.0]), (p2, [1.0, 1.0]), (p3, [0.0, 1.0])] {
-        mesh.positions.push(p.to_array());
-        mesh.normals.push(n.to_array());
-        mesh.tangents.push([1.0, 0.0, 0.0, 1.0]);
-        mesh.uvs.push(uv);
-        mesh.colors.push([1.0, 1.0, 1.0, 1.0]);
-    }
-    mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-}
-
-/// Light-trail ribbon: two crossed tapered fins (horizontal + vertical) along `dir` (length `len`).
-fn add_trail_fin(mesh: &mut MeshData, start: Vec3, dir: Vec3, up: Vec3, len: f32, half_w: f32, tip: f32) {
-    let d = dir.normalize_or_zero();
-    let u = up.normalize_or_zero();
-    let side = d.cross(u).normalize_or_zero();
-    let end = start + d * len;
-    add_ribbon_quad(mesh, start, end, side, half_w, tip);
-    add_ribbon_quad(mesh, start, end, u, half_w * 0.62, tip * 0.7);
-}
-
 fn build_flame_mesh() -> MeshData {
     // Organic teardrop flame blade (base at y = 0, tip at y = 1), slightly twisted.
     let profile = [
@@ -2079,34 +2162,164 @@ fn build_flame_mesh() -> MeshData {
     m
 }
 
+/// Adds a slim curved LED blade hugging a sampled surface strip. `xs`/`z_surf` are stations across
+/// the lamp in car-local metres; `outward` is +1 for rear (+Z) lamps and -1 for front (-Z) lamps.
+#[allow(clippy::too_many_arguments)]
+fn add_led_blade(mesh: &mut MeshData, xs: &[f32], z_surf: &[f32], y: f32, half_h: f32, thick: f32, outward: f32) {
+    let col = [1.0, 1.0, 1.0, 1.0];
+    let n_out = Vec3::new(0.0, 0.0, outward);
+    let n_in = -n_out;
+    let back = -outward * 0.008;
+    for k in 0..xs.len().saturating_sub(1) {
+        let (xa, xb) = (xs[k], xs[k + 1]);
+        let (za, zb) = (z_surf[k], z_surf[k + 1]);
+        let fa = za + outward * thick;
+        let fb = zb + outward * thick;
+        let ba = za + back;
+        let bb = zb + back;
+        let top = y + half_h;
+        let bot = y - half_h;
+        // Outer glowing face.
+        add_oriented_quad(
+            mesh,
+            [
+                Vec3::new(xa, top, fa),
+                Vec3::new(xb, top, fb),
+                Vec3::new(xb, bot, fb),
+                Vec3::new(xa, bot, fa),
+            ],
+            n_out,
+            [[xa, top], [xb, top], [xb, bot], [xa, bot]],
+            col,
+        );
+        // Back/embed face keeps it solid from grazing inner angles.
+        add_oriented_quad(
+            mesh,
+            [
+                Vec3::new(xb, top, bb),
+                Vec3::new(xa, top, ba),
+                Vec3::new(xa, bot, ba),
+                Vec3::new(xb, bot, bb),
+            ],
+            n_in,
+            [[xb, top], [xa, top], [xa, bot], [xb, bot]],
+            col,
+        );
+        // Top & bottom bevel walls.
+        add_oriented_quad(
+            mesh,
+            [
+                Vec3::new(xa, top, ba),
+                Vec3::new(xb, top, bb),
+                Vec3::new(xb, top, fb),
+                Vec3::new(xa, top, fa),
+            ],
+            Vec3::Y,
+            [[xa, ba], [xb, bb], [xb, fb], [xa, fa]],
+            col,
+        );
+        add_oriented_quad(
+            mesh,
+            [
+                Vec3::new(xa, bot, fa),
+                Vec3::new(xb, bot, fb),
+                Vec3::new(xb, bot, bb),
+                Vec3::new(xa, bot, ba),
+            ],
+            Vec3::NEG_Y,
+            [[xa, fa], [xb, fb], [xb, bb], [xa, ba]],
+            col,
+        );
+    }
+    let last = xs.len().saturating_sub(1);
+    if last == 0 {
+        return;
+    }
+    for (k, sign) in [(0usize, -1.0f32), (last, 1.0)] {
+        let x = xs[k];
+        let z = z_surf[k];
+        let f = z + outward * thick;
+        let b = z + back;
+        let top = y + half_h;
+        let bot = y - half_h;
+        add_oriented_quad(
+            mesh,
+            [
+                Vec3::new(x, top, b),
+                Vec3::new(x, bot, b),
+                Vec3::new(x, bot, f),
+                Vec3::new(x, top, f),
+            ],
+            Vec3::new(sign, 0.0, 0.0),
+            [[b, top], [b, bot], [f, bot], [f, top]],
+            col,
+        );
+    }
+}
+
 fn build_car_lamp_meshes() -> (MeshData, MeshData, MeshData, MeshData) {
     // All in car-local space: nose faces -Z, bounds x ±1.29, y 0..1.32, z ±2.425.
-    // 1) Flying AV front: crisp cyan-white navigation headlights (no giant arcade beams).
+    // The GLB nose is at z ~ -2.35 (center) .. -2.18 (fenders) and the rear deck sweeps back from
+    // z ~ 2.28 (fenders) to 2.42 (center), so every lamp follows that curved skin instead of
+    // floating out in front of / behind the body.
+    let front_z = |x: f32| -> f32 { -2.350 + 0.170 * (x / 0.90).powi(2) };
+    let head_side = |side: f32| -> (Vec<f32>, Vec<f32>) {
+        let xs = [0.56f32, 0.64, 0.72, 0.80, 0.865]
+            .iter()
+            .map(|x| x * side)
+            .collect::<Vec<_>>();
+        let zs = xs.iter().map(|&x| front_z(x)).collect::<Vec<_>>();
+        (xs, zs)
+    };
+    // Rear deck curve measured from the sculpted body: flat center, sweeping forward at the corners.
+    let rear_table = [
+        (-0.94f32, 2.21f32),
+        (-0.88, 2.275),
+        (-0.78, 2.345),
+        (-0.62, 2.395),
+        (-0.40, 2.418),
+        (-0.20, 2.423),
+        (0.0, 2.425),
+        (0.20, 2.423),
+        (0.40, 2.418),
+        (0.62, 2.395),
+        (0.78, 2.345),
+        (0.88, 2.275),
+        (0.94, 2.21),
+    ];
+    let rear_z = |x: f32| -> f32 {
+        if x <= rear_table[0].0 {
+            return rear_table[0].1;
+        }
+        for w in rear_table.windows(2) {
+            if x <= w[1].0 {
+                let t = (x - w[0].0) / (w[1].0 - w[0].0);
+                return w[0].1 + (w[1].1 - w[0].1) * t;
+            }
+        }
+        rear_table[rear_table.len() - 1].1
+    };
+    let rear_xs: Vec<f32> = (-6..=6).map(|i| i as f32 * 0.155).collect();
+    let rear_zs: Vec<f32> = rear_xs.iter().map(|&x| rear_z(x)).collect();
+
+    // 1) Flying AV front: sleek recessed ice-blue LED blades tucked inside the front fascia width.
     let mut head = MeshData::default();
-    for sx in [-0.72f32, 0.72] {
-        add_box_mesh(&mut head, Vec3::new(sx, 0.50, -2.43), Vec3::new(0.24, 0.050, 0.035));
-        add_trail_fin(&mut head, Vec3::new(sx, 0.50, -2.44), Vec3::NEG_Z, Vec3::Y, 1.1, 0.022, 0.005);
+    for side in [-1.0f32, 1.0] {
+        let (xs, zs) = head_side(side);
+        add_led_blade(&mut head, &xs, &zs, 0.505, 0.0125, 0.010, -1.0);
     }
-    add_box_mesh(&mut head, Vec3::new(0.0, 0.40, -2.44), Vec3::new(0.30, 0.026, 0.03));
-    // 2) Flying AV rear: realistic crisp crimson brake bar & subtle navigation glint (no 13 m orange laser tubes).
+    // 2) Flying AV rear: continuous slim curved crimson LED blade.
     let mut tail = MeshData::default();
-    add_box_mesh(&mut tail, Vec3::new(0.0, 0.80, 2.43), Vec3::new(0.88, 0.050, 0.035));
-    for sx in [-0.86f32, 0.86] {
-        add_box_mesh(&mut tail, Vec3::new(sx, 0.92, 2.42), Vec3::new(0.14, 0.040, 0.035));
-        add_trail_fin(&mut tail, Vec3::new(sx, 0.80, 2.45), Vec3::Z, Vec3::Y, 1.4, 0.024, 0.006);
-    }
-    // 3) Parked car front: just the glowing cyan LED bars.
+    add_led_blade(&mut tail, &rear_xs, &rear_zs, 0.805, 0.014, 0.014, 1.0);
+    // 3) Parked car front: the same flush curved blades, no protruding center stick.
     let mut parked_head = MeshData::default();
-    for sx in [-0.72f32, 0.72] {
-        add_box_mesh(&mut parked_head, Vec3::new(sx, 0.50, -2.43), Vec3::new(0.25, 0.044, 0.030));
+    for side in [-1.0f32, 1.0] {
+        let (xs, zs) = head_side(side);
+        add_led_blade(&mut parked_head, &xs, &zs, 0.505, 0.013, 0.010, -1.0);
     }
-    add_box_mesh(&mut parked_head, Vec3::new(0.0, 0.40, -2.44), Vec3::new(0.30, 0.022, 0.026));
-    // 4) Parked car rear: sleek slim crimson LED tail-lamps (no giant blown-out bar).
+    // 4) Parked car rear: one continuous slim curved crimson blade flush with the rear deck.
     let mut parked_tail = MeshData::default();
-    add_box_mesh(&mut parked_tail, Vec3::new(0.0, 0.80, 2.43), Vec3::new(0.76, 0.032, 0.026));
-    for sx in [-0.82f32, 0.82] {
-        add_box_mesh(&mut parked_tail, Vec3::new(sx, 0.86, 2.42), Vec3::new(0.12, 0.028, 0.026));
-    }
+    add_led_blade(&mut parked_tail, &rear_xs, &rear_zs, 0.805, 0.013, 0.014, 1.0);
     for m in [&mut head, &mut tail, &mut parked_head, &mut parked_tail] {
         m.fill_missing();
         m.recompute_tangents();
@@ -2676,8 +2889,8 @@ fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
             let li = scene.lights.len();
             let lp = frame_xf.transform_point3(Vec3::new(inward * 0.18, 0.5, 0.72 * w));
             let col = sign_cols[first_slot];
-            let inten = 0.62 + 0.22 * h1;
-            let radius = 9.5 + 2.0 * h2;
+            let inten = 0.12 + 0.05 * h1;
+            let radius = 7.5 + 1.5 * h2;
             scene.lights.push(Light::point(lp, col, inten, radius));
             if k % 5 == 2 {
                 scene.flickers.push(Flicker {
@@ -2717,10 +2930,10 @@ fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
             if i % 2 == 0 {
                 let col = sign_cols[slot];
                 scene.lights.push(Light::point(
-                    Vec3::new(wall_x + inward * 1.15, gy + hgt, z),
+                    Vec3::new(wall_x + inward * 1.45, gy + hgt, z),
                     col,
-                    0.50,
-                    9.5,
+                    0.10,
+                    8.0,
                 ));
             }
             facade_count += 1;
@@ -2773,8 +2986,8 @@ fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
         m.recompute_tangents();
         renderer.upload_mesh(&m)
     };
-    let mat_strip_mag = cyber_unlit_material(renderer, [2.35, 0.14, 1.40]);
-    let mat_strip_amber = cyber_unlit_material(renderer, [2.65, 1.00, 0.18]);
+    let mat_strip_mag = cyber_unlit_material(renderer, [2.05, 0.13, 1.15]);
+    let mat_strip_amber = cyber_unlit_material(renderer, [2.45, 0.96, 0.20]);
     for (si, &strip_x) in [39.05f32, 56.95f32].iter().enumerate() {
         let mut z = 46.0f32 + si as f32 * 3.1;
         let mut k = si as u32;
@@ -2790,10 +3003,10 @@ fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
             push_custom_instance(scene, strip_id, mat, xf, 1.0, true, false);
             scene.triangle_count += strip_tris;
             {
-                let col = if amber { [1.0, 0.56, 0.18] } else { [1.0, 0.12, 0.62] };
+                let col = if amber { [1.0, 0.68, 0.34] } else { [0.95, 0.36, 0.52] };
                 let inward = if si == 0 { 1.15 } else { -1.15 };
                 let lp = Vec3::new(strip_x + inward, y - 0.55, z + len * 0.5);
-                scene.lights.push(Light::point(lp, col, 0.72 + 0.20 * h, 10.0));
+                scene.lights.push(Light::point(lp, col, 0.15 + 0.05 * h, 8.5));
             }
             z += 7.8;
             k += 1;
@@ -2817,7 +3030,7 @@ fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
             push_custom_instance(scene, cable_id, metal_mat, xf, 0.0, false, false);
             let cyan = (k + bi as u32) % 2 == 0;
             let col = if cyan { [0.08, 0.72, 1.0] } else { [1.0, 0.54, 0.16] };
-            scene.lights.push(Light::point(Vec3::new(bx, base_y + 6.35, zz), col, 0.50, 10.5));
+            scene.lights.push(Light::point(Vec3::new(bx, base_y + 6.35, zz), col, 0.16, 9.5));
             scene.triangle_count += cable_tris;
             z += step;
             k += 1;
@@ -2851,7 +3064,7 @@ fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
                 push_custom_instance(scene, term_screen_id, mat, xf, 1.0, true, false);
                 scene.triangle_count += term_body_tris + term_screen_tris;
                 let inward = if si == 0 { 0.85 } else { -0.85 };
-                scene.lights.push(Light::point(Vec3::new(x + inward, y + 1.35, z), col, 0.50, 7.5));
+                scene.lights.push(Light::point(Vec3::new(x + inward, y + 1.35, z), col, 0.14, 6.5));
                 term_count += 1;
             }
             z += 15.5 + 5.0 * hash01(k * 9 + 7, 0x7E22);
@@ -3028,10 +3241,10 @@ fn add_cyber_hero_props(renderer: &mut Renderer, scene: &mut CityScene) {
     scene.hero_props_loaded = loaded;
 
     // ---- Unlit HDR emissive materials for lamps, trails, windows, kiosk signs ----
-    let mat_head_av = cyber_unlit_material(renderer, [1.15, 2.25, 3.00]);
-    let mat_tail_av = cyber_unlit_material(renderer, [1.45, 0.080, 0.024]);
-    let mat_head_parked = cyber_unlit_material(renderer, [0.72, 1.50, 2.10]);
-    let mat_tail_parked = cyber_unlit_material(renderer, [0.32, 0.006, 0.012]);
+    let mat_head_av = cyber_unlit_material(renderer, [0.62, 1.20, 1.68]);
+    let mat_tail_av = cyber_unlit_material(renderer, [0.72, 0.034, 0.018]);
+    let mat_head_parked = cyber_unlit_material(renderer, [0.34, 0.80, 1.18]);
+    let mat_tail_parked = cyber_unlit_material(renderer, [0.17, 0.005, 0.010]);
     let mat_ramen_amber = cyber_unlit_material(renderer, [2.5, 0.95, 0.19]);
     let mat_ramen_magenta = cyber_unlit_material(renderer, [1.9, 0.22, 1.0]);
     let mat_kiosk_lantern = cyber_unlit_material(renderer, [2.2, 0.72, 0.16]);
@@ -3098,10 +3311,10 @@ fn add_cyber_hero_props(renderer: &mut Renderer, scene: &mut CityScene) {
         }
         // Wet-asphalt light pools under a few prominent parked cars in the boulevard canyon.
         for (x, z, col, inten) in [
-            (42.3, 138.0, [0.20, 0.80, 1.0], 0.65),
-            (53.2, 130.0, [1.0, 0.22, 0.10], 0.58),
-            (42.3, 122.0, [0.20, 0.80, 1.0], 0.62),
-            (53.2, 114.0, [1.0, 0.22, 0.10], 0.55),
+            (42.3, 138.0, [0.20, 0.80, 1.0], 0.30),
+            (53.2, 130.0, [1.0, 0.22, 0.10], 0.24),
+            (42.3, 122.0, [0.20, 0.80, 1.0], 0.28),
+            (53.2, 114.0, [1.0, 0.22, 0.10], 0.22),
         ] {
             let p = Vec3::new(x, cyber_height(x, z) + 0.95, z);
             scene.lights.push(Light::point(p, col, inten, 9.0));
@@ -3412,8 +3625,8 @@ fn add_cyber_hero_props(renderer: &mut Renderer, scene: &mut CityScene) {
             let front = rot.transform_vector3(Vec3::new(0.0, 0.0, 2.9 * *sc));
             let lp = Vec3::new(*x, base_y, *z) + front + Vec3::Y * (2.15 * *sc);
             let li = scene.lights.len();
-            scene.lights.push(Light::point(lp, [1.0, 0.56, 0.20], 0.75, 9.0));
-            scene.flickers.push(Flicker { light: li, base: 0.75, depth: 0.08, speed: 2.2, phase: *x * 0.37 + *z * 0.21 });
+            scene.lights.push(Light::point(lp, [1.0, 0.62, 0.28], 0.15, 7.0));
+            scene.flickers.push(Flicker { light: li, base: 0.15, depth: 0.03, speed: 2.2, phase: *x * 0.37 + *z * 0.21 });
             fx.steam.push(SteamSource {
                 pos: Vec3::new(*x, base_y + 3.45 * *sc, *z) - front * 0.25,
                 kind: 0,
@@ -3465,6 +3678,7 @@ fn add_cyber_hero_props(renderer: &mut Renderer, scene: &mut CityScene) {
     add_cyber_street_markings(renderer, scene, &fx);
     add_cyber_distant_skyline(renderer, scene);
     add_cyber_canyon_dressing(renderer, scene);
+    add_cyber_roof_beacons(renderer, scene);
     scene.cyber_fx = Some(fx);
     eprintln!(
         "[cyber] hero dressing: {} parked AVs, {} flying AVs, {} monorail trains on {} viaduct lines, {} ramen kiosks, {} steam grates, {} hero props [{}] in {:.0} ms",
@@ -3647,21 +3861,28 @@ fn add_cyber_street_markings(renderer: &mut Renderer, scene: &mut CityScene, fx:
 }
 
 fn add_cyber_distant_skyline(renderer: &mut Renderer, scene: &mut CityScene) {
-    // Distant megalopolis silhouette ring (radius 285..460 m) so aerial views never show a floating diorama edge.
+    // Dense megalopolis silhouette ring stretching from the 500 m city edge towards the horizon.
+    // 160 varied outer towers + 40 huge hazy far megablocks + a dark nocturnal ground skirt with sparse
+    // warm/cyan pinprick city lights so aerial views never show a flat pale ground-plane edge.
     let concrete_mat = scene.palette_mats[0];
     let mut rng = Rng::new(0x9C17_5A11);
     let eye_az = 132.0f32.atan2(112.0);
     let aerial_eye = Vec3::new(112.0, 126.0, 132.0);
     let mut towers = MeshData::default();
-    let mut beacons_amber = MeshData::default();
-    let mut beacons_cyan = MeshData::default();
-    let mut beacons_mag = MeshData::default();
-    let mut placed: Vec<Vec2> = Vec::new();
+    let mut strips_amber = MeshData::default();
+    let mut strips_cyan = MeshData::default();
+    let mut strips_mag = MeshData::default();
+    let mut beacons_red = MeshData::default();
+    let mut ground_amber = MeshData::default();
+    let mut ground_cyan = MeshData::default();
+    let mut placed: Vec<(Vec2, f32)> = Vec::new();
     let mut tower_count = 0usize;
     let mut attempts = 0usize;
-    while tower_count < 90 && attempts < 1000 {
-        attempts += 1;
-        let r = rng.range(292.0, 462.0);
+    let mut far_count = 0usize;
+
+    let spawn_tower = |rng: &mut Rng, r: f32, far: bool, towers: &mut MeshData, placed: &mut Vec<(Vec2, f32)>,
+                           strips_amber: &mut MeshData, strips_cyan: &mut MeshData, strips_mag: &mut MeshData,
+                           beacons_red: &mut MeshData, ground_amber: &mut MeshData, ground_cyan: &mut MeshData| -> bool {
         let a = rng.range(0.0, std::f32::consts::TAU);
         let cx = a.cos() * r;
         let cz = a.sin() * r;
@@ -3673,83 +3894,157 @@ fn add_cyber_distant_skyline(renderer: &mut Renderer, scene: &mut CityScene) {
         while daz < -std::f32::consts::PI {
             daz += std::f32::consts::TAU;
         }
-        // Keep the aerial camera corridor and its near-side foreground free of obstructions.
-        if daz.abs() < 0.62 {
-            continue;
+        // Keep the aerial camera corridor and its near foreground clear of obstructions.
+        if daz.abs() < 0.58 {
+            return false;
         }
-        if (Vec3::new(cx, 0.0, cz) - Vec3::new(aerial_eye.x, 0.0, aerial_eye.z)).length() < 140.0 {
-            continue;
+        if (Vec3::new(cx, 0.0, cz) - Vec3::new(aerial_eye.x, 0.0, aerial_eye.z)).length() < 145.0 {
+            return false;
         }
-        let slender = 0.72 + 0.28 * rng.f32();
-        let hw = rng.range(5.5, 13.5) * (0.85 + r * 0.0009) * slender;
-        let hd = rng.range(5.0, 12.5) * (0.85 + r * 0.0009) * slender;
+        let wide = rng.range(0.60, 1.30);
+        let slender = if rng.f32() < 0.35 { rng.range(0.52, 0.78) } else { rng.range(0.90, 1.35) };
+        let hw = rng.range(5.0, 15.0) * (0.82 + r * 0.0008) * wide;
+        let hd = rng.range(4.8, 13.5) * (0.82 + r * 0.0008) * slender;
         let p2 = Vec2::new(cx, cz);
-        if placed.iter().any(|q| (*q - p2).length() < (hw + hd) * 1.35 + 5.0) {
-            continue;
+        let rad = hw.max(hd) * 1.12;
+        if placed.iter().any(|&(q, pr)| (q - p2).length() < rad + pr + if far { 6.0 } else { 2.0 }) {
+            return false;
         }
-        placed.push(p2);
-        let height = if r < 350.0 {
-            rng.range(24.0, 58.0)
+        placed.push((p2, rad));
+        let height = if far {
+            if rng.f32() < 0.28 { rng.range(92.0, 142.0) } else { rng.range(42.0, 108.0) }
+        } else if r < 340.0 {
+            rng.range(22.0, 68.0)
+        } else if r < 440.0 {
+            let big = rng.f32() < 0.22;
+            if big { rng.range(72.0, 122.0) } else { rng.range(28.0, 82.0) }
         } else {
-            let big = rng.f32() < 0.18;
-            if big { rng.range(74.0, 118.0) } else { rng.range(32.0, 78.0) }
+            let big = rng.f32() < 0.26;
+            if big { rng.range(78.0, 132.0) } else { rng.range(30.0, 88.0) }
         };
         let base_y = -9.0f32;
         let yaw = -a + rng.range(-0.35, 0.35);
         let rot = Mat4::from_rotation_y(yaw);
         let body = prims::box_(Vec3::new(hw, height * 0.5, hd));
         towers.merge_xf(&body, &(Mat4::from_translation(Vec3::new(cx, base_y + height * 0.5, cz)) * rot));
-        // Stepped megastructure crown and antenna spire on the tallest silhouettes.
-        let upper_h = height * rng.range(0.08, 0.20);
-        let bw = hw * rng.range(0.42, 0.70);
-        let bd = hd * rng.range(0.42, 0.70);
+        // Stepped megastructure crown and antenna spire / rooftop mechanical penthouse.
+        let upper_h = height * rng.range(0.06, 0.18);
+        let bw = hw * rng.range(0.38, 0.68);
+        let bd = hd * rng.range(0.38, 0.68);
         let crown = prims::box_(Vec3::new(bw, upper_h * 0.5, bd));
         towers.merge_xf(&crown, &(Mat4::from_translation(Vec3::new(cx, base_y + height + upper_h * 0.5, cz)) * rot));
-        if height > 28.0 {
-            let sp_h = rng.range(4.0, 10.0) + if height > 90.0 { rng.range(8.0, 16.0) } else { 0.0 };
-            let spire = prims::box_(Vec3::new(0.42, sp_h * 0.5, 0.42));
-            towers.merge_xf(&spire, &Mat4::from_translation(Vec3::new(cx, base_y + height + upper_h + sp_h * 0.5, cz)));
+        if !far && height > 34.0 && rng.f32() < 0.6 {
+            // Small rooftop mech housing + twin vents silhouette against the storm deck.
+            let mx = hw * rng.range(0.20, 0.34);
+            let mz = hd * rng.range(0.20, 0.34);
+            let mech = prims::box_(Vec3::new(mx, 1.9, mz));
+            towers.merge_xf(&mech, &(Mat4::from_translation(Vec3::new(cx + bw * 0.25, base_y + height + upper_h + 1.9, cz)) * rot));
         }
-        // Sparse tiny amber / cyan / magenta window bands and rooftop beacons.
+        if height > 30.0 {
+            let sp_h = rng.range(4.5, 11.5) + if height > 88.0 { rng.range(8.0, 18.0) } else { 0.0 };
+            let spire = prims::box_(Vec3::new(0.42, sp_h * 0.5, 0.42));
+            let sx = cx + rot.transform_vector3(Vec3::X * (bw * 0.28)).x;
+            let sz = cz + rot.transform_vector3(Vec3::Z * (bd * 0.28)).z;
+            towers.merge_xf(&spire, &Mat4::from_translation(Vec3::new(sx, base_y + height + upper_h + sp_h * 0.5, sz)));
+        }
+        // Sparse tiny amber / cyan / magenta window bands and rooftop lights on the skyline silhouettes.
         let strip_colors = rng.next_u32() % 3;
-        let n_strips = 1 + (rng.next_u32() % 2) as usize;
+        let n_strips = if far { 1 + (rng.next_u32() % 2) as usize } else { 2 + (rng.next_u32() % 3) as usize };
         for k in 0..n_strips {
-            let y = base_y + height * (0.25 + 0.55 * (k as f32 + rng.f32()) / n_strips as f32);
-            let len = hw * rng.range(0.18, 0.42);
+            let y = base_y + height * (0.16 + 0.72 * (k as f32 + rng.f32()) / n_strips as f32);
+            let len = hw * rng.range(0.16, 0.44);
             let half = Vec3::new(len, 0.20, 0.22);
-            let off = Vec3::new(rng.range(-hw * 0.35, hw * 0.35), 0.0, -hd - 0.24);
+            let face = (rng.next_u32() % 4) as usize;
+            let off = match face {
+                0 => Vec3::new(rng.range(-hw * 0.35, hw * 0.35), 0.0, -hd - 0.24),
+                1 => Vec3::new(rng.range(-hw * 0.35, hw * 0.35), 0.0, hd + 0.24),
+                2 => Vec3::new(-hw - 0.24, 0.0, rng.range(-hd * 0.35, hd * 0.35)),
+                _ => Vec3::new(hw + 0.24, 0.0, rng.range(-hd * 0.35, hd * 0.35)),
+            };
             let c = Vec3::new(cx, y, cz) + rot.transform_vector3(off);
             let mesh = match strip_colors {
-                0 => &mut beacons_amber,
-                1 => &mut beacons_cyan,
-                _ => &mut beacons_mag,
+                0 => &mut *strips_amber,
+                1 => &mut *strips_cyan,
+                _ => &mut *strips_mag,
             };
-            let strip = prims::box_(half);
+            let strip = prims::box_(if face >= 2 { Vec3::new(0.22, 0.20, len) } else { half });
             mesh.merge_xf(&strip, &(Mat4::from_translation(c) * rot));
         }
-        if height > 78.0 && rng.f32() < 0.55 {
-            let bl = Vec3::new(cx, base_y + height + upper_h + 1.0, cz);
-            let dot = prims::uv_sphere(0.42, 5, 3);
-            let mesh = if rng.f32() < 0.55 { &mut beacons_amber } else { &mut beacons_cyan };
-            mesh.merge_xf(&dot, &Mat4::from_translation(bl));
+        // Tiny red aviation beacon dots on tall roofs.
+        if height > 78.0 && rng.f32() < 0.62 {
+            let bl = Vec3::new(cx, base_y + height + upper_h + 0.8, cz);
+            let dot = prims::uv_sphere(0.44, 5, 3);
+            let _ = &dot;
+            beacons_red.merge_xf(&dot, &Mat4::from_translation(bl));
         }
-        tower_count += 1;
+        // Sparse pinprick city lights scattered on the dark horizon basin around the tower ring.
+        if !far && rng.f32() < 0.95 {
+            let n = 4 + (rng.next_u32() % 6) as usize;
+            for _ in 0..n {
+                let rr = rng.range(120.0, 1120.0);
+                let aa = rng.range(0.0, std::f32::consts::TAU);
+                let gx = aa.cos() * rr;
+                let gz = aa.sin() * rr;
+                let gy = if rr < 780.0 { cyber_height(gx, gz) + 0.65 } else { 1.65 };
+                let hw0 = rng.range(0.9, 2.6);
+                let hh0 = rng.range(0.22, 0.60);
+                let dot = prims::box_(Vec3::new(hw0, hh0, hw0 * rng.range(0.8, 1.4)));
+                let dst = if rng.f32() < 0.58 { &mut *ground_amber } else { &mut *ground_cyan };
+                dst.merge_xf(&dot, &Mat4::from_translation(Vec3::new(gx, gy, gz)));
+            }
+        }
+        true
+    };
+
+    while tower_count < 160 && attempts < 6000 {
+        attempts += 1;
+        let r = rng.range(282.0, 548.0);
+        if spawn_tower(
+            &mut rng, r, false, &mut towers, &mut placed,
+            &mut strips_amber, &mut strips_cyan, &mut strips_mag,
+            &mut beacons_red, &mut ground_amber, &mut ground_cyan,
+        ) {
+            tower_count += 1;
+        }
     }
-    for mesh in [&mut towers, &mut beacons_amber, &mut beacons_cyan, &mut beacons_mag] {
+    let mut far_attempts = 0usize;
+    while far_count < 40 && far_attempts < 800 {
+        far_attempts += 1;
+        let r = rng.range(585.0, 980.0);
+        if spawn_tower(
+            &mut rng, r, true, &mut towers, &mut placed,
+            &mut strips_amber, &mut strips_cyan, &mut strips_mag,
+            &mut beacons_red, &mut ground_amber, &mut ground_cyan,
+        ) {
+            far_count += 1;
+        }
+    }
+    for mesh in [
+        &mut towers,
+        &mut strips_amber,
+        &mut strips_cyan,
+        &mut strips_mag,
+        &mut beacons_red,
+        &mut ground_amber,
+        &mut ground_cyan,
+    ] {
         mesh.fill_missing();
         mesh.recompute_tangents();
     }
     let tower_tris = towers.triangle_count();
     let towers_id = renderer.upload_mesh(&towers);
     let mut mi = MeshInstance::new(towers_id, concrete_mat, Mat4::IDENTITY);
-    mi.tint = [0.015, 0.020, 0.030, 1.0];
+    mi.tint = [0.110, 0.145, 0.215, 1.0];
     mi.flags = InstanceFlags::NONE;
     scene.instances.push(mi);
     scene.triangle_count += tower_tris;
     for (mesh, col) in [
-        (&beacons_amber, [3.1, 1.35, 0.24f32]),
-        (&beacons_cyan, [0.14, 1.45, 2.05f32]),
-        (&beacons_mag, [1.75, 0.16, 1.05f32]),
+        (&strips_amber, [2.4, 1.15, 0.28f32]),
+        (&strips_cyan, [0.18, 1.05, 1.55f32]),
+        (&strips_mag, [1.45, 0.16, 0.86f32]),
+        (&beacons_red, [3.4, 0.14, 0.08f32]),
+        (&ground_amber, [0.80, 0.46, 0.17f32]),
+        (&ground_cyan, [0.18, 0.50, 0.82f32]),
     ] {
         if mesh.indices.is_empty() {
             continue;
@@ -3764,7 +4059,8 @@ fn add_cyber_distant_skyline(renderer: &mut Renderer, scene: &mut CityScene) {
         scene.instances.push(bi);
         scene.triangle_count += tris;
     }
-    // Extend a dark ground skirt far beyond the detailed terrain so its straight edge never cuts the horizon.
+    // Extend a dark charcoal-indigo ground skirt far beyond the detailed terrain so its straight edge
+    // never cuts the horizon with a pale ground band.
     let mut skirt = MeshData::default();
     let sx = 9000.0f32;
     let sy = 1.2f32;
@@ -3778,12 +4074,58 @@ fn add_cyber_distant_skyline(renderer: &mut Renderer, scene: &mut CityScene) {
     skirt.recompute_tangents();
     let skirt_tris = skirt.triangle_count();
     let skirt_id = renderer.upload_mesh(&skirt);
-    let mut ski = MeshInstance::new(skirt_id, concrete_mat, Mat4::IDENTITY);
-    ski.tint = [0.02, 0.025, 0.035, 1.0];
-    ski.flags = InstanceFlags::NONE;
+    let skirt_mat = cyber_unlit_material(renderer, [0.026, 0.035, 0.048]);
+    let mut ski = MeshInstance::new(skirt_id, skirt_mat, Mat4::IDENTITY);
+    ski.tint = [1.0, 1.0, 1.0, 1.0];
+    ski.emissive = 1.0;
+    ski.flags = InstanceFlags::UNLIT;
     scene.instances.push(ski);
     scene.triangle_count += skirt_tris;
-    eprintln!("[cyber] distant megalopolis skyline ring: {} towers ({} tris) + horizon ground skirt", tower_count, tower_tris);
+    eprintln!(
+        "[cyber] distant megalopolis skyline ring: {} outer + {} far megablocks ({} tris) + dark horizon ground skirt & pinprick lights",
+        tower_count, far_count, tower_tris
+    );
+}
+
+/// Tiny crisp red aviation beacons dotted across the tallest city roofs (replaces the old flat magenta
+/// roof slabs with proper nocturnal rooftop punctuation).
+fn add_cyber_roof_beacons(renderer: &mut Renderer, scene: &mut CityScene) {
+    let mut roofs: Vec<(f32, f32, f32)> = scene
+        .city
+        .buildings
+        .iter()
+        .filter(|b| b.height_m > 26.0 && !b.enterable)
+        .map(|b| (b.height_m, b.center[0], b.center[1]))
+        .collect();
+    roofs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    roofs.truncate(84);
+    if roofs.is_empty() {
+        return;
+    }
+    let dot = prims::uv_sphere(0.24, 6, 3);
+    let mut beacons = MeshData::default();
+    for (i, &(h, cx, cz)) in roofs.iter().enumerate() {
+        let base_y = scene
+            .city
+            .buildings
+            .iter()
+            .find(|b| (b.center[0] - cx).abs() < 0.01 && (b.center[1] - cz).abs() < 0.01)
+            .map_or(2.4, |b| b.base_y);
+        let top = base_y + h + 0.35 + (i % 3) as f32 * 0.12;
+        beacons.merge_xf(&dot, &Mat4::from_translation(Vec3::new(cx, top, cz)));
+    }
+    beacons.fill_missing();
+    beacons.recompute_tangents();
+    let tris = beacons.triangle_count();
+    let id = renderer.upload_mesh(&beacons);
+    let mat = cyber_unlit_material(renderer, [3.15, 0.16, 0.085]);
+    let mut mi = MeshInstance::new(id, mat, Mat4::IDENTITY);
+    mi.tint = [1.0, 1.0, 1.0, 1.0];
+    mi.emissive = 1.0;
+    mi.flags = InstanceFlags::UNLIT;
+    scene.instances.push(mi);
+    scene.triangle_count += tris;
+    eprintln!("[cyber] rooftop red aviation beacons: {} ({} tris)", roofs.len(), tris);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3802,6 +4144,364 @@ fn push_hero_spot(
     let idx = scene.lights.len();
     scene.lights.push(l);
     idx
+}
+
+fn add_sag_cable(mesh: &mut MeshData, a: Vec3, b: Vec3, sag: f32, thick: f32, segs: usize) {
+    let mut prev = a;
+    for i in 1..=segs {
+        let t = i as f32 / segs as f32;
+        let p = a.lerp(b, t) - Vec3::Y * (sag * 4.0 * t * (1.0 - t));
+        mesh.merge_xf(&prims::strut_box(prev, p, thick), &Mat4::IDENTITY);
+        prev = p;
+    }
+}
+
+/// Dresses the skybridge alley with gritty Blade-Runner street texture: wall-mounted AC condensers,
+/// bundled conduit pipes, beveled crates/barrels/dumpsters tucked against the walls, sagging overhead
+/// cables, a warm hanging lantern, and a steaming ground vent lit by soft warm/cyan cones that mirror
+/// in the wet alley puddles.
+fn add_cyber_alley_dressing(renderer: &mut Renderer, scene: &mut CityScene, shots: &CyberShots) {
+    let eye = shots.skybridge.eye;
+    let target = shots.skybridge.target;
+    let d2 = Vec2::new(target.x - eye.x, target.z - eye.z).normalize_or_zero();
+    if d2.length_squared() < 0.25 {
+        return;
+    }
+    let perp = Vec2::new(-d2.y, d2.x);
+    let metal = scene.palette_mats[12];
+    let colliders = scene.city.colliders.clone();
+    let timber = materials::timber_planks(256, 0xC1BE_A11E);
+    let crate_mat = standard_material(renderer, &timber, [0.30, 0.23, 0.16, 1.0], 0.9, 0.16, 0.015, 0.84, 0.04, [0.0; 3], false, false);
+    let iron = materials::forged_iron(256, 0xC1BE_B221);
+    let barrel_mat = standard_material(renderer, &iron, [0.24, 0.19, 0.13, 1.0], 1.7, 0.18, 0.02, 0.72, 0.82, [0.0; 3], false, false);
+    let led_mat = cyber_unlit_material(renderer, [1.35, 0.68, 0.20]);
+    let lantern_mat = cyber_unlit_material(renderer, [2.6, 1.15, 0.32]);
+
+    let wall_at = |along: f32, side: f32, h_probe: f32, max_dist: f32| -> Option<(Vec2, Vec2)> {
+        let c = Vec2::new(eye.x, eye.z) + d2 * along;
+        let mut step = 1;
+        while (step as f32) * 0.12 <= max_dist {
+            let dist = step as f32 * 0.12;
+            let p = c + perp * side * dist;
+            let probe = Vec3::new(p.x, cyber_height(p.x, p.y) + h_probe, p.y);
+            if point_hits_collider(&colliders, probe, 0.06) {
+                return Some((p, -perp * side));
+            }
+            step += 1;
+        }
+        None
+    };
+    let yaw_for_inward = |inw: Vec2| -> f32 { inw.x.atan2(inw.y) };
+
+    // ---- 1) Wall AC condenser kit + grille + amber status LED ----
+    let mut ac_body = MeshData::default();
+    ac_body.merge_xf(&prims::bevel_box(Vec3::new(0.46, 0.30, 0.20), 0.032, 1), &Mat4::from_translation(Vec3::new(0.0, 0.0, 0.20)));
+    for sx in [-0.41f32, 0.41] {
+        ac_body.merge_xf(&prims::bevel_box(Vec3::new(0.035, 0.05, 0.30), 0.01, 1), &Mat4::from_translation(Vec3::new(sx, -0.28, 0.28)));
+        ac_body.merge_xf(&prims::box_(Vec3::new(0.025, 0.30, 0.025)), &Mat4::from_translation(Vec3::new(sx, -0.02, 0.06)));
+    }
+    // drip pipe falling down the wall
+    ac_body.merge_xf(&prims::cylinder(0.028, 1.4, 6, 0.0), &Mat4::from_translation(Vec3::new(0.38, -1.02, 0.06)));
+    ac_body.fill_missing();
+    ac_body.recompute_tangents();
+    let mut ac_grille = MeshData::default();
+    ac_grille.merge_xf(
+        &prims::cylinder(0.215, 0.03, 12, 0.01),
+        &(Mat4::from_translation(Vec3::new(0.0, 0.0, 0.408)) * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+    );
+    for k in 0..4 {
+        let a = k as f32 * std::f32::consts::FRAC_PI_4;
+        ac_grille.merge_xf(
+            &prims::box_(Vec3::new(0.030, 0.19, 0.016)),
+            &(Mat4::from_translation(Vec3::new(0.0, 0.0, 0.424)) * Mat4::from_rotation_z(a)),
+        );
+    }
+    ac_grille.fill_missing();
+    ac_grille.recompute_tangents();
+    let ac_body_id = renderer.upload_mesh(&ac_body);
+    let ac_grille_id = renderer.upload_mesh(&ac_grille);
+    let ac_body_tris = ac_body.triangle_count();
+    let ac_grille_tris = ac_grille.triangle_count();
+    let mut ac_led = MeshData::default();
+    ac_led.merge_xf(&prims::box_(Vec3::new(0.040, 0.012, 0.012)), &Mat4::from_translation(Vec3::new(-0.34, 0.20, 0.412)));
+    ac_led.fill_missing();
+    ac_led.recompute_tangents();
+    let ac_led_id = renderer.upload_mesh(&ac_led);
+    let ac_led_tris = ac_led.triangle_count();
+    let mut ac_count = 0usize;
+    for (si, side) in [-1.0f32, 1.0].iter().enumerate() {
+        for (k, along) in [3.1f32, 5.9, 8.8, 11.7].iter().enumerate() {
+            if (k + si) % 3 == 2 {
+                continue;
+            }
+            let Some((wp, inw)) = wall_at(*along + (k as f32 * 0.37), *side, 2.2, 3.2) else { continue };
+            let base_y = cyber_height(wp.x, wp.y);
+            let h = 3.0 + 0.55 * (((k + si) % 2) as f32);
+            let yaw = yaw_for_inward(inw);
+            let xf = Mat4::from_translation(Vec3::new(wp.x, base_y + h, wp.y)) * Mat4::from_rotation_y(yaw);
+            push_custom_instance(scene, ac_body_id, scene.palette_mats[0], xf, 0.0, false, true);
+            push_custom_instance(scene, ac_grille_id, metal, xf, 0.0, false, false);
+            push_custom_instance(scene, ac_led_id, led_mat, xf, 1.0, true, false);
+            scene.triangle_count += ac_body_tris + ac_grille_tris + ac_led_tris;
+            ac_count += 1;
+        }
+    }
+
+    // ---- 2) Vertical + horizontal bundled conduit pipes along both walls ----
+    let mut pipes = MeshData::default();
+    for (k, &px) in [-0.34f32, -0.15, 0.06, 0.24].iter().enumerate() {
+        let r = if k == 1 { 0.068 } else { 0.044 };
+        pipes.merge_xf(&prims::cylinder(r, 6.2, 7, 0.0), &Mat4::from_translation(Vec3::new(px, 3.15, 0.11 + k as f32 * 0.012)));
+    }
+    for (py, r) in [(4.12f32, 0.052f32), (4.27, 0.036)] {
+        pipes.merge_xf(
+            &prims::cylinder(r, 3.5, 7, 0.0),
+            &(Mat4::from_translation(Vec3::new(0.0, py, 0.14)) * Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2)),
+        );
+    }
+    for cy in [0.65f32, 1.8, 3.3, 4.2, 5.6] {
+        pipes.merge_xf(&prims::box_(Vec3::new(0.44, 0.045, 0.045)), &Mat4::from_translation(Vec3::new(-0.04, cy, 0.16)));
+    }
+    pipes.fill_missing();
+    pipes.recompute_tangents();
+    let pipes_id = renderer.upload_mesh(&pipes);
+    let pipes_tris = pipes.triangle_count();
+    let mut pipe_count = 0usize;
+    for (si, side) in [-1.0f32, 1.0].iter().enumerate() {
+        for (k, along) in [1.9f32, 4.5, 7.3, 9.9, 12.9].iter().enumerate() {
+            if (k + si) % 2 == 1 {
+                continue;
+            }
+            let Some((wp, inw)) = wall_at(*along, *side, 2.0, 3.2) else { continue };
+            let base_y = cyber_height(wp.x, wp.y);
+            let yaw = yaw_for_inward(inw);
+            let xf = Mat4::from_translation(Vec3::new(wp.x, base_y + 0.15, wp.y)) * Mat4::from_rotation_y(yaw);
+            push_custom_instance(scene, pipes_id, metal, xf, 0.0, false, true);
+            scene.triangle_count += pipes_tris;
+            pipe_count += 1;
+        }
+    }
+
+    // ---- 3) Stacked crates, oil barrels and a grimy dumpster against the walls ----
+    let mut crate_wood = MeshData::default();
+    crate_wood.merge_xf(&prims::bevel_box(Vec3::new(0.30, 0.30, 0.30), 0.035, 1), &Mat4::from_translation(Vec3::new(0.0, 0.30, 0.0)));
+    // slat ribs on all four sides
+    for (off, sz) in [(Vec3::new(0.0, 0.30, 0.305), Vec3::new(0.26, 0.055, 0.025)), (Vec3::new(0.0, 0.30, -0.305), Vec3::new(0.26, 0.055, 0.025))] {
+        crate_wood.merge_xf(&prims::box_(sz), &Mat4::from_translation(off));
+    }
+    crate_wood.fill_missing();
+    crate_wood.recompute_tangents();
+    let mut crate_bands = MeshData::default();
+    for sx in [-0.292f32, 0.292] {
+        for sz in [-0.292f32, 0.292] {
+            crate_bands.merge_xf(&prims::box_(Vec3::new(0.032, 0.315, 0.032)), &Mat4::from_translation(Vec3::new(sx, 0.30, sz)));
+        }
+    }
+    crate_bands.merge_xf(&prims::box_(Vec3::new(0.305, 0.028, 0.305)), &Mat4::from_translation(Vec3::new(0.0, 0.58, 0.0)));
+    crate_bands.fill_missing();
+    crate_bands.recompute_tangents();
+    let crate_wood_id = renderer.upload_mesh(&crate_wood);
+    let crate_band_id = renderer.upload_mesh(&crate_bands);
+    let crate_wood_tris = crate_wood.triangle_count();
+    let crate_band_tris = crate_bands.triangle_count();
+
+    let mut barrel = MeshData::default();
+    barrel.merge_xf(&prims::cylinder(0.29, 0.92, 12, 0.02), &Mat4::from_translation(Vec3::new(0.0, 0.46, 0.0)));
+    for y in [0.15f32, 0.47, 0.78] {
+        barrel.merge_xf(&prims::cylinder(0.305, 0.045, 12, 0.008), &Mat4::from_translation(Vec3::new(0.0, y, 0.0)));
+    }
+    barrel.merge_xf(&prims::cylinder(0.30, 0.03, 12, 0.01), &Mat4::from_translation(Vec3::new(0.0, 0.925, 0.0)));
+    barrel.fill_missing();
+    barrel.recompute_tangents();
+    let barrel_id = renderer.upload_mesh(&barrel);
+    let barrel_tris = barrel.triangle_count();
+
+    let mut dumpster = MeshData::default();
+    dumpster.merge_xf(&prims::bevel_box(Vec3::new(0.88, 0.46, 0.56), 0.05, 1), &Mat4::from_translation(Vec3::new(0.0, 0.50, 0.0)));
+    dumpster.merge_xf(&prims::bevel_box(Vec3::new(0.92, 0.07, 0.60), 0.03, 1), &(Mat4::from_translation(Vec3::new(0.0, 1.00, 0.02)) * Mat4::from_rotation_x(-0.16)));
+    for sx in [-0.65f32, -0.22, 0.22, 0.65] {
+        dumpster.merge_xf(&prims::box_(Vec3::new(0.045, 0.42, 0.03)), &Mat4::from_translation(Vec3::new(sx, 0.50, 0.575)));
+    }
+    for sx in [-0.70f32, 0.70] {
+        dumpster.merge_xf(&prims::cylinder(0.11, 0.16, 8, 0.01), &(Mat4::from_translation(Vec3::new(sx, 0.10, -0.42)) * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2)));
+    }
+    dumpster.fill_missing();
+    dumpster.recompute_tangents();
+    let dumpster_id = renderer.upload_mesh(&dumpster);
+    let dumpster_tris = dumpster.triangle_count();
+
+    let mut prop_count = 0usize;
+    for (si, side) in [-1.0f32, 1.0].iter().enumerate() {
+        for (k, along) in [2.4f32, 4.4, 6.7, 8.5, 10.7, 13.0].iter().enumerate() {
+            let h = hash01(k as u32 * 7 + si as u32 * 13 + 3, 0xA11E);
+            let h2 = hash01(k as u32 * 11 + si as u32 * 5 + 7, 0xA11F);
+            let Some((wp, inw)) = wall_at(*along + h * 0.6, *side, 1.4, 3.2) else { continue };
+            let center = Vec2::new(eye.x, eye.z) + d2 * (*along + h * 0.6);
+            let wall_dist = (wp - center).length();
+            if wall_dist > 4.0 {
+                continue;
+            }
+            let kind = (k + si) % 5;
+            let yaw = yaw_for_inward(inw) + (h - 0.5) * 0.9;
+            if kind <= 1 {
+                // Crate stack: 1 low crate plus a staggered second and optional top crate.
+                let n = if kind == 0 { 2 } else { 3 };
+                for c in 0..n {
+                    let off_in = 0.42f32;
+                    let off_side = (c as f32 - 0.5) * 0.46;
+                    let along_vec = Vec2::new(-inw.y, inw.x);
+                    let p = wp + inw * off_in + along_vec * off_side;
+                    let gy = cyber_height(p.x, p.y);
+                    let stack = if c == 2 { 0.60 } else { 0.0 };
+                    let xf = Mat4::from_translation(Vec3::new(p.x, gy + stack, p.y))
+                        * Mat4::from_rotation_y(yaw + c as f32 * 0.5)
+                        * Mat4::from_scale(Vec3::splat(if c == 2 { 0.85 } else { 1.0 }));
+                    push_custom_instance(scene, crate_wood_id, crate_mat, xf, 0.0, false, true);
+                    push_custom_instance(scene, crate_band_id, metal, xf, 0.0, false, false);
+                    scene.triangle_count += crate_wood_tris + crate_band_tris;
+                }
+                prop_count += 1;
+            } else if kind <= 3 {
+                // Barrel pair/trio clustered against the wall.
+                let n = 2 + (if h2 > 0.55 { 1 } else { 0 });
+                for b in 0..n {
+                    let off_in = 0.38f32 + (b as f32) * 0.12;
+                    let off_side = (b as f32 - 0.5) * 0.52;
+                    let along_vec = Vec2::new(-inw.y, inw.x);
+                    let p = wp + inw * off_in + along_vec * off_side;
+                    let gy = cyber_height(p.x, p.y);
+                    let tint = if b % 2 == 0 { [1.0, 0.96, 0.90, 1.0] } else { [0.86, 0.92, 1.0, 1.0] };
+                    let mut mi = MeshInstance::new(
+                        barrel_id,
+                        barrel_mat,
+                        Mat4::from_translation(Vec3::new(p.x, gy, p.y)) * Mat4::from_rotation_y(yaw + b as f32 * 1.3),
+                    );
+                    mi.tint = tint;
+                    mi.flags = InstanceFlags::CAST_SHADOW;
+                    scene.instances.push(mi);
+                    scene.triangle_count += barrel_tris;
+                }
+                prop_count += 1;
+            } else {
+                // Dumpster nosed up to the wall with a dark tarp bundle beside it.
+                let p = wp + inw * 0.62;
+                let gy = cyber_height(p.x, p.y);
+                let xf = Mat4::from_translation(Vec3::new(p.x, gy, p.y)) * Mat4::from_rotation_y(yaw + 0.12);
+                push_custom_instance(scene, dumpster_id, metal, xf, 0.0, false, true);
+                scene.triangle_count += dumpster_tris;
+                prop_count += 1;
+            }
+        }
+    }
+
+    // ---- 4) Sagging overhead cables spanning the alley + one along-wall utility line ----
+    let mut cables = MeshData::default();
+    let mut cable_count = 0usize;
+    for (k, along) in [2.6f32, 4.1, 5.8, 7.6, 9.4, 11.3, 13.1].iter().enumerate() {
+        let h = hash01(k as u32 * 5 + 13, 0xCAB1);
+        let Some((wl, inl)) = wall_at(*along, 1.0, 1.8, 3.4) else { continue };
+        let Some((wr, inr)) = wall_at(*along + 0.2, -1.0, 1.8, 3.4) else { continue };
+        let yl = cyber_height(wl.x, wl.y) + 4.5 + 1.5 * h;
+        let yr = cyber_height(wr.x, wr.y) + 4.7 + 1.3 * (1.0 - h);
+        let a = Vec3::new(wl.x, yl, wl.y) + Vec3::new(inl.x, 0.0, inl.y) * 0.05;
+        let b = Vec3::new(wr.x, yr, wr.y) + Vec3::new(inr.x, 0.0, inr.y) * 0.05;
+        add_sag_cable(&mut cables, a, b, 0.32 + 0.55 * h, 0.028 + 0.014 * h, 8);
+        if k % 3 == 1 {
+            // second thinner line slightly offset for a tangled cable-bundle look
+            let off = d2 * 0.54;
+            add_sag_cable(
+                &mut cables,
+                a + Vec3::new(off.x, 0.28, off.y),
+                b + Vec3::new(off.x, 0.24, off.y),
+                0.45 + 0.4 * h,
+                0.020,
+                8,
+            );
+        }
+        cable_count += 1;
+    }
+    cables.fill_missing();
+    cables.recompute_tangents();
+    let cables_id = renderer.upload_mesh(&cables);
+    let cable_tris = cables.triangle_count();
+    push_custom_instance(scene, cables_id, metal, Mat4::IDENTITY, 0.0, false, true);
+    scene.triangle_count += cable_tris;
+
+    // ---- 5) Hanging warm lantern over the alley + steam vent in the wet center lane ----
+    let vent_along = 4.9f32;
+    let vent_center = Vec2::new(eye.x, eye.z) + d2 * vent_along;
+    let vent_gy = cyber_height(vent_center.x, vent_center.y);
+    // Grate frame mesh (merged slats) placed flush on the wet alley floor.
+    let mut grate = MeshData::default();
+    grate.merge_xf(&prims::box_(Vec3::new(0.62, 0.025, 0.82)), &Mat4::from_translation(Vec3::new(0.0, 0.03, 0.0)));
+    for k in -4..=4i32 {
+        grate.merge_xf(&prims::box_(Vec3::new(0.54, 0.020, 0.035)), &Mat4::from_translation(Vec3::new(0.0, 0.058, k as f32 * 0.17)));
+    }
+    grate.fill_missing();
+    grate.recompute_tangents();
+    let grate_id = renderer.upload_mesh(&grate);
+    let grate_tris = grate.triangle_count();
+    let gxf = Mat4::from_translation(Vec3::new(vent_center.x, vent_gy, vent_center.y))
+        * Mat4::from_rotation_y(d2.x.atan2(d2.y));
+    push_custom_instance(scene, grate_id, metal, gxf, 0.0, false, true);
+    scene.triangle_count += grate_tris;
+    // Small warm under-grate glow strip + point light pooling on the puddles.
+    let glow_box = {
+        let mut m = MeshData::default();
+        m.merge_xf(&prims::box_(Vec3::new(0.46, 0.010, 0.035)), &Mat4::IDENTITY);
+        m.fill_missing();
+        m.recompute_tangents();
+        renderer.upload_mesh(&m)
+    };
+    let vent_light_pos = Vec3::new(vent_center.x, vent_gy + 0.35, vent_center.y);
+    for k in -3..=3i32 {
+        let off = gxf.transform_vector3(Vec3::new(0.0, 0.0, k as f32 * 0.21));
+        let xf = Mat4::from_translation(Vec3::new(vent_center.x, vent_gy + 0.068, vent_center.y) + off) * Mat4::from_rotation_y(d2.x.atan2(d2.y));
+        push_custom_instance(scene, glow_box, led_mat, xf, 1.0, true, false);
+        scene.triangle_count += 12;
+    }
+    scene.lights.push(Light::point(vent_light_pos, [1.0, 0.68, 0.32], 0.52, 3.6));
+
+    // Hanging lantern on a drooping cable near the steam plume.
+    let lan_along = 3.9f32;
+    let lan_center = Vec2::new(eye.x, eye.z) + d2 * lan_along;
+    let lan_gy = cyber_height(lan_center.x, lan_center.y);
+    let lan_pos = Vec3::new(lan_center.x + perp.x * 0.35, lan_gy + 4.15, lan_center.y + perp.y * 0.35);
+    let mut lantern = MeshData::default();
+    lantern.merge_xf(&prims::uv_sphere(0.12, 8, 5), &Mat4::from_translation(lan_pos));
+    lantern.fill_missing();
+    lantern.recompute_tangents();
+    let lantern_id = renderer.upload_mesh(&lantern);
+    let mut lmi = MeshInstance::new(lantern_id, lantern_mat, Mat4::IDENTITY);
+    lmi.tint = [1.0, 1.0, 1.0, 1.0];
+    lmi.emissive = 1.0;
+    lmi.flags = InstanceFlags::UNLIT;
+    scene.instances.push(lmi);
+    scene.triangle_count += lantern.triangle_count();
+    let mut lantern_cage = MeshData::default();
+    lantern_cage.merge_xf(&prims::cylinder(0.016, 1.2, 6, 0.0), &Mat4::from_translation(lan_pos + Vec3::Y * 0.68));
+    lantern_cage.merge_xf(&prims::cylinder(0.145, 0.05, 8, 0.01), &Mat4::from_translation(lan_pos + Vec3::Y * 0.16));
+    lantern_cage.fill_missing();
+    lantern_cage.recompute_tangents();
+    let cage_id = renderer.upload_mesh(&lantern_cage);
+    push_custom_instance(scene, cage_id, metal, Mat4::IDENTITY, 0.0, false, false);
+    scene.triangle_count += lantern_cage.triangle_count();
+    let lli = scene.lights.len();
+    scene.lights.push(Light::point(lan_pos + Vec3::Y * 0.55, [1.0, 0.66, 0.30], 0.56, 5.2));
+    scene.flickers.push(Flicker { light: lli, base: 0.56, depth: 0.07, speed: 2.3, phase: 1.7 });
+
+    // Rising steam plume rooted at the vent grate.
+    if let Some(fx) = scene.cyber_fx.as_mut() {
+        fx.steam.push(SteamSource {
+            pos: Vec3::new(vent_center.x, vent_gy + 0.12, vent_center.y),
+            kind: 2,
+            phase: 0.37,
+        });
+    }
+    eprintln!(
+        "[cyber] skybridge alley dressing: {} AC units, {} pipe bundles, {} prop clusters, {} overhead cable spans",
+        ac_count, pipe_count, prop_count, cable_count
+    );
 }
 
 /// Mounts close-up atlas signage on the wall of the skybridge hero alley so the narrow canyon has clean,
@@ -3865,10 +4565,10 @@ fn add_cyber_hero_signage(scene: &mut CityScene, shots: &CyberShots) {
         scene.triangle_count += 4;
         let col = cols[k % cols.len()];
         scene.lights.push(Light::point(
-            pos + Vec3::new(inward.x * 0.8, 0.0, inward.y * 0.8),
+            pos + Vec3::new(inward.x * 1.25, 0.0, inward.y * 1.25),
             col,
-            0.9,
-            8.5,
+            0.13,
+            7.5,
         ));
         placed += 1;
     }
@@ -3895,6 +4595,8 @@ fn add_cyber_hero_lights(scene: &mut CityScene, shots: &CyberShots) {
     let mut used = vec![false; lamp_heads.len()];
     let targets = [138.0f32, 128.0, 118.0, 108.0, 96.0, 84.0];
     let mut street_spots = 0usize;
+    let sodium_amber = [1.0, 0.72, 0.38];
+    let cyan_teal = [0.32, 0.85, 1.0];
     for (i, &tz) in targets.iter().enumerate() {
         let side_x = if i % 2 == 0 { 40.4f32 } else { 55.6f32 };
         let mut best: Option<(f32, usize)> = None;
@@ -3907,43 +4609,54 @@ fn add_cyber_hero_lights(scene: &mut CityScene, shots: &CyberShots) {
                 best = Some((d, k));
             }
         }
-        let pos = if let Some((_, k)) = best {
+        let head = if let Some((_, k)) = best {
             used[k] = true;
             lamp_heads[k]
         } else {
             Vec3::new(side_x, cyber_height(side_x, tz) + 0.24 + 6.40, tz)
         };
-        let color = if i % 2 == 0 { [1.0, 0.42, 0.10] } else { [0.07, 0.62, 1.0] };
-        let dir = Vec3::new((48.0 - pos.x) * 0.055, -1.0, 0.04).normalize();
-        push_hero_spot(scene, pos + Vec3::Y * 0.06, dir, color, 76.0 + (i as f32) * 2.5, 18.0, 0.12, 0.36);
+        // Raise the boulevard goosenecks to ~8.5 m and shift the hero luminaire slightly forward and
+        // inboard so its soft wide cone rakes across the parked car and wet puddles instead of dropping
+        // a tight stage-light disc directly behind it.
+        let gy = cyber_height(head.x, head.z);
+        let forward_shift = if i == 0 { 2.0f32 } else { 1.0 };
+        let inboard = (48.0 - head.x) * 0.18;
+        let pos = Vec3::new(head.x + inboard, gy + 8.50, head.z - forward_shift);
+        let aim_z = tz - if i == 0 { 3.0 } else { 0.5 };
+        let aim_x = 48.0 + if i % 2 == 0 { 1.8 } else { -1.8 };
+        let aim = Vec3::new(aim_x, cyber_height(aim_x, aim_z) + 0.04, aim_z);
+        let dir = (aim - pos).normalize_or_zero();
+        let color = if i % 2 == 0 { sodium_amber } else { cyan_teal };
+        push_hero_spot(scene, pos, dir, color, 11.0 + (i as f32) * 0.8, 20.0, 0.36, 1.10);
         street_spots += 1;
     }
-    // Under-viaduct sodium & cyan pools carving cones through the rain mist around the piers.
+    // Under-viaduct sodium & cyan pools feathering across the rain mist around the piers.
     for (i, &z) in [122.0f32, 98.0].iter().enumerate() {
         let x = if i == 0 { 46.0 } else { 50.0 };
         let pos = Vec3::new(x, cyber_height(x, z) + 8.18, z);
-        let color = if i == 0 { [1.0, 0.48, 0.16] } else { [0.30, 0.80, 1.0] };
-        let dir = Vec3::new(if i == 0 { 0.12 } else { -0.12 }, -1.0, 0.0).normalize();
-        push_hero_spot(scene, pos, dir, color, 90.0, 20.0, 0.16, 0.40);
+        let color = if i == 0 { sodium_amber } else { cyan_teal };
+        let dir = Vec3::new(if i == 0 { 0.10 } else { -0.10 }, -1.0, 0.0).normalize();
+        push_hero_spot(scene, pos, dir, color, 12.0, 20.0, 0.36, 1.10);
     }
-    // Hero intersection (main boulevard x = 48, secondary cross street z = 104): cyan + magenta pools.
+    // Hero intersection (main boulevard x = 48, secondary cross street z = 104): cyan + sodium pools.
     for (i, &x) in [43.6f32, 52.4].iter().enumerate() {
         let gy = cyber_height(x, 104.0);
         let pos = Vec3::new(x, gy + 9.6, 104.0);
         let target = Vec3::new(48.0 + if i == 0 { 2.0 } else { -2.0 }, gy + 0.2, 104.0);
-        let color = if i == 0 { [0.14, 0.78, 1.0] } else { [1.0, 0.14, 0.62] };
-        push_hero_spot(scene, pos, target - pos, color, 82.0, 20.0, 0.14, 0.38);
+        let color = if i == 0 { cyan_teal } else { sodium_amber };
+        push_hero_spot(scene, pos, target - pos, color, 9.0, 20.0, 0.36, 1.10);
     }
-    // Alley pools along the skybridge hero camera axis (hanging below the conduit height).
+    // Alley pools along the skybridge hero camera axis: soft warm-amber + cyan-teal feather cones
+    // hanging under the overhead conduits and lighting the rising steam plume.
     let eye = shots.skybridge.eye;
     let target = shots.skybridge.target;
     let a_dir = Vec3::new(target.x - eye.x, 0.0, target.z - eye.z).normalize_or_zero();
-    for (i, &frac) in [0.28f32, 0.62].iter().enumerate() {
+    for (i, &frac) in [0.30f32, 0.66].iter().enumerate() {
         let p = eye.lerp(target, frac);
-        let pos = Vec3::new(p.x, cyber_height(p.x, p.z) + 5.25, p.z);
-        let color = if i == 0 { [1.0, 0.16, 0.66] } else { [0.12, 0.80, 1.0] };
-        let dir = Vec3::new(-a_dir.x * 0.10, -1.0, -a_dir.z * 0.10).normalize();
-        push_hero_spot(scene, pos, dir, color, 17.0, 12.0, 0.14, 0.38);
+        let pos = Vec3::new(p.x, cyber_height(p.x, p.z) + 5.95, p.z);
+        let color = if i == 0 { sodium_amber } else { cyan_teal };
+        let dir = Vec3::new(-a_dir.x * 0.12, -1.0, -a_dir.z * 0.12).normalize();
+        push_hero_spot(scene, pos, dir, color, if i == 0 { 2.4 } else { 1.9 }, 13.0, 0.38, 1.12);
     }
     // Parked spinner AV headlights along the central boulevard: cool volumetric cones cutting the wet asphalt.
     let cars: [(f32, f32, f32); 4] = [
@@ -3954,9 +4667,9 @@ fn add_cyber_hero_lights(scene: &mut CityScene, shots: &CyberShots) {
     ];
     for (x, z, yaw) in cars {
         let base = Mat4::from_translation(Vec3::new(x, cyber_height(x, z) + 0.055, z)) * Mat4::from_rotation_y(yaw);
-        let nose = base.transform_point3(Vec3::new(0.0, 0.52, -2.50));
+        let nose = base.transform_point3(Vec3::new(0.0, 0.52, -2.30));
         let dir = base.transform_vector3(Vec3::new(0.0, -0.075, -1.0)).normalize();
-        push_hero_spot(scene, nose + dir * 0.28, dir, [0.62, 0.84, 1.0], 50.0, 15.0, 0.07, 0.24);
+        push_hero_spot(scene, nose + dir * 0.28, dir, [0.62, 0.85, 1.0], 6.0, 14.0, 0.16, 0.55);
     }
     eprintln!(
         "[cyber] hero shadowed spot lights: {} ({} streetlamp goosenecks, 2 under-viaduct, 2 intersection, 2 alley, 4 AV headlights; 16-tile atlas)",
@@ -4462,6 +5175,28 @@ fn cyber_particles(fx: &CyberFx, time: f32, out: &mut Vec<ParticleSprite>) {
                 let alpha = fade_in * fade_out * 0.40;
                 push_smoke(out, pos, size, [0.86, 0.82, 0.76], alpha, f, seed_base + i, 0.42, 0.35);
             }
+        } else if s.kind == 2 {
+            // Alley vent plume: dense billowing lit steam column rising into the warm/cyan lamp cones.
+            for i in 0..15u32 {
+                let life = 3.4 + 1.3 * hash01(i, seed_base);
+                let cyc = (time / life + i as f32 / 15.0 + s.phase).fract();
+                let f = cyc;
+                let fade_in = smoothstep(0.0, 0.12, f);
+                let fade_out = (1.0 - f).powf(1.05);
+                let sw = hash01(i + 5, seed_base) * std::f32::consts::TAU + time * 0.35 + f * 2.1;
+                let rise = f * (4.4 + 1.6 * life);
+                let rad = 0.16 + (0.45 + 1.35 * f) * (0.35 + 0.65 * hash01(i + 2, seed_base));
+                let sway = (0.16 + 0.55 * f) * hash01(i + 9, seed_base);
+                let pos = s.pos
+                    + Vec3::new(
+                        sw.cos() * rad * 0.48 + sway * 0.35,
+                        rise,
+                        sw.sin() * rad * 0.48 + 0.18 * f,
+                    );
+                let size = 0.72 + 3.25 * f;
+                let alpha = fade_in * fade_out * 0.72;
+                push_smoke(out, pos, size, [4.6, 3.9, 3.1], alpha, f, seed_base + i + 900, 0.55, 0.55);
+            }
         } else {
             // Street-grate steam: taller, wider, cooler grey-blue wisps blowing down the avenue.
             for i in 0..5u32 {
@@ -4892,27 +5627,37 @@ fn placeholder_cam(eye: Vec3, target: Vec3, fov_deg: f32) -> ShotCam {
 
 fn cyber_env(aerial: bool) -> Environment {
     let mut env = Environment::at_time(21.85);
-    // Track B3: moody light-polluted megalopolis skyglow + under-lit storm deck (never a black void).
-    // Street fog density is raised just enough for the Track B2 froxel fog to carve visible 3D lamp cones.
-    env.fog_density = if aerial { 0.00003 } else { 0.0022 };
-    env.cloud_coverage = 0.76;
+    // Track B3/B5: moody light-polluted megalopolis skyglow + under-lit storm deck (never a black void,
+    // never a milky overcast afternoon). Track B2 froxel fog carves visible 3D lamp cones at street level.
+    env.fog_density = if aerial { 0.00034 } else { 0.0022 };
+    env.cloud_coverage = if aerial { 0.86 } else { 0.76 };
     env.wind = Vec2::new(4.4, 1.7);
-    env.exposure_bias = if aerial { 1.85 } else { -0.45 };
-    env.horizon_glow_color = Vec3::new(0.16, 0.34, 0.44);
-    env.horizon_glow_intensity = if aerial { 0.36 } else { 0.28 };
+    // Brooding midnight aerial exposure (the old +1.85 bias turned the night city into milky daytime);
+    // street level keeps the calibrated -0.45 stop look.
+    env.exposure_bias = if aerial { -0.55 } else { -0.45 };
+    // Deep smoky teal-indigo horizon glow with subtle amber urban tint (not a bright daylight blue band).
+    env.horizon_glow_color = Vec3::new(0.10, 0.18, 0.23);
+    env.horizon_glow_intensity = if aerial { 0.14 } else { 0.26 };
     env.horizon_glow_falloff = 4.0;
     // Night: the sun is far below the horizon. Zero outer illuminance so the sky keeps a brooding
     // light-polluted urban glow rather than a grey twilight wash.
     env.sun_outer_illuminance = 0.0;
     env.celestial_sun_dir = Vec3::new(0.0, -1.0, 0.0);
-    // Keep moon subtle so wet asphalt reads as deep nocturnal obsidian rather than washed-out blue.
-    env.moon_illuminance *= if aerial { 0.42 } else { 0.32 };
-    // Deep indigo-teal smog zenith grading into glowing cyan-teal horizon haze.
+    // At night the key light IS the moon: scale both fields together (the old code only scaled the moon
+    // sky term, leaving the direct key light at full day-like strength). Aerial moon is cut hard so the
+    // towers read as deep charcoal-navy silhouettes with glowing windows and neon strips.
+    let moon_scale = if aerial { 0.62 } else { 0.42 };
+    env.moon_illuminance *= moon_scale;
+    // The neon city is lit by its own signage/lamps + skyglow; drop the direct moon key light so no
+    // moon cascades are redrawn every frame (local lamp shadows stay fully active in the 16-tile atlas).
+    env.sun_illuminance = Vec3::ZERO;
+    // Deep indigo-teal smog zenith grading into a smoky teal horizon haze.
     env.sky_zenith = Vec3::new(0.0007, 0.0018, 0.0042);
     env.sky_horizon = Vec3::new(0.0016, 0.0040, 0.0066);
     env.ground_ambient = Vec3::new(0.0006, 0.0016, 0.0028);
-    let fill = Vec3::new(0.22, 0.44, 0.78) * if aerial { 0.0040 } else { 0.0030 };
-    let smog_bounce = Vec3::new(0.95, 0.16, 0.58) * if aerial { 0.00045 } else { 0.0008 };
+    let fill = Vec3::new(0.22, 0.44, 0.78) * if aerial { 0.0135 } else { 0.0042 };
+    // Subtle warm amber urban bounce instead of the old magenta smog wash that tinted concrete walls pink.
+    let smog_bounce = Vec3::new(0.88, 0.48, 0.32) * if aerial { 0.00050 } else { 0.00055 };
     env.ambient_fill += fill + smog_bounce;
     for v in &mut env.ambient_cube {
         *v += fill + smog_bounce * 0.6;
@@ -4925,7 +5670,7 @@ fn cyber_weather(aerial: bool) -> WeatherState {
     if aerial {
         let mut w = WeatherState::from_params(0.10, 0.0, 0.90, 0.64, 0.0);
         w.fog_boost = 0.00002;
-        w.cloud_coverage_override = Some(0.76);
+        w.cloud_coverage_override = Some(0.86);
         w.wind_boost = Vec2::new(-1.25, -0.55);
         return w;
     }
@@ -5749,6 +6494,9 @@ fn fmt_passes(st: &FrameStats) -> String {
     let wanted = [
         pass_names::SHADOWS,
         pass_names::PREPASS,
+        pass_names::GTAO,
+        pass_names::CLUSTERS,
+        pass_names::ATMOSPHERE,
         pass_names::FORWARD,
         pass_names::SKY,
         pass_names::CLOUDS,
@@ -7336,6 +8084,13 @@ fn cyber_settings(render_scale: f32) -> RenderSettings {
     s.upscaler = Upscaler::Temporal;
     s.sharpen = 0.35;
     s.max_lights = 64;
+    // The photogrammetry PBR packs already carry their own grunge/joints/micro-relief at 1024 px; skipping
+    // the extra world-overlay (macro/dust/skirt) + fine detail texture fetches keeps the wet neon look crisp
+    // and saves significant forward shading bandwidth on the integrated GPU.
+    s.material.macro_variation = 0.0;
+    s.material.dust = 0.0;
+    s.material.skirt = 0.0;
+    s.material.detail = false;
     s.ssr = true;
     s.ssr_quality = Level::High;
     s.volumetric_fog_quality = Level::High;
@@ -7631,6 +8386,7 @@ fn run() -> Result<(), String> {
     let cyber_shots = cyber_shots(&cyber_scene)?;
     add_cyber_hero_signage(&mut cyber_scene, &cyber_shots);
     add_cyber_hero_lights(&mut cyber_scene, &cyber_shots);
+    add_cyber_alley_dressing(&mut renderer, &mut cyber_scene, &cyber_shots);
     dress_cyber_lobby(&mut renderer, &mut cyber_scene);
     let cyber_legs = cyber_walk_legs(&cyber_scene)?;
     let cyber_walk = verify_walkability(&cyber_scene, &cyber_legs, "cyber")?;
@@ -7640,7 +8396,8 @@ fn run() -> Result<(), String> {
         let mut e = cyber_env(false);
         e.fog_density = 0.0011;
         e.exposure_bias = 0.02;
-        e.moon_illuminance *= 1.4; // alley stays moody
+        e.moon_illuminance *= 1.45; // alley stays moody but readable
+        e.sun_illuminance = Vec3::ZERO;
         e
     };
     write_still(
