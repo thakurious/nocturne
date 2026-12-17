@@ -1194,6 +1194,16 @@ fn split_cyber_accent_panels(city: &mut SynthesizedCity) {
             continue;
         }
         let src_name = city.kit_meshes[ki].name.clone();
+        // Atlas-mapped sign blades, rooftop holo billboards, kiosks and vending screens also carry
+        // MatSlot(3) faces, but those UVs map the SignageAtlas graphics and must never be split off
+        // into dark concrete panels.
+        if src_name.starts_with("holo_billboard_")
+            || src_name.starts_with("neon_sign_blade_")
+            || src_name.starts_with("kiosk_")
+            || src_name.starts_with("vending_machine_")
+        {
+            continue;
+        }
         let src = &city.kit_meshes[ki].mesh;
         let mut neon = MeshData::default();
         let mut panel = MeshData::default();
@@ -1224,9 +1234,36 @@ fn split_cyber_accent_panels(city: &mut SynthesizedCity) {
             let n = cross.normalize_or_zero();
             let max_edge = e1.length().max(e2.length()).max((p2 - p1).length());
             let min_alt = if max_edge > 1e-5 { 2.0 * area / max_edge } else { 0.0 };
-            // Downward-facing wide strips are backlit awning undersides; compact faces wider than 2.2 m
-            // are roof gantry/fascia slabs. Long thin corner strips & narrow sign blades stay neon.
-            let is_panel = (n.y < -0.55 && min_alt > 0.28 && area > 0.25)
+            // A flat accent triangle with width AND height both over 0.35 m is a wide panel (e.g.
+            // projecting neon-fin faces, glass-elevator cab faces or sign boxes) and moves to weathered
+            // concrete. Only thin neon accent rails (one in-plane dimension <= 0.35 m) keep emitting.
+            let mut wide_2d = false;
+            for (a, b) in [(p0, p1), (p1, p2), (p2, p0)] {
+                let edge = b - a;
+                let el = edge.length();
+                if el <= 1e-5 {
+                    continue;
+                }
+                let u = edge / el;
+                let v = n.cross(u);
+                let (mut min_u, mut max_u, mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+                for p in [p0, p1, p2] {
+                    let pu = p.dot(u);
+                    let pv = p.dot(v);
+                    min_u = min_u.min(pu);
+                    max_u = max_u.max(pu);
+                    min_v = min_v.min(pv);
+                    max_v = max_v.max(pv);
+                }
+                if (max_u - min_u).min(max_v - min_v) > 0.35 {
+                    wide_2d = true;
+                    break;
+                }
+            }
+            // Downward-facing wide strips are backlit awning undersides; compact faces wider than
+            // 2.2 m are roof gantry/fascia slabs. Long thin corner strips & narrow sign blades stay neon.
+            let is_panel = wide_2d
+                || (n.y < -0.55 && min_alt > 0.28 && area > 0.25)
                 || (min_alt > 2.2 && area > 1.5)
                 || (area > 3.2 && min_alt > 1.5)
                 || area > 12.0;
@@ -1402,7 +1439,13 @@ fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> 
                 } else if atlas_kit && slot == MatSlot(3) && signage.sign_mat.is_some() {
                     // Track B4 2048x2048 graphic signage atlas mapped through SignageAtlasLayout UVs.
                     mat = signage.sign_mat.unwrap_or(palette_mats[3]);
-                    emissive = 1.75 + 0.55 * bright;
+                    // Rooftop hero billboards face the darker aerial exposure and mist, so they carry
+                    // a stronger HDR emissive boost than street-level blades and kiosk panels.
+                    emissive = if kit_name.starts_with("holo_billboard_") {
+                        3.55 + 0.55 * bright
+                    } else {
+                        1.75 + 0.55 * bright
+                    };
                     flags = InstanceFlags::UNLIT;
                     tint = [1.0, 1.0, 1.0, 1.0];
                 } else if slot == cyber_lit_rooms {
@@ -3977,7 +4020,8 @@ fn add_cyber_distant_skyline(renderer: &mut Renderer, scene: &mut CityScene) {
             let _ = &dot;
             beacons_red.merge_xf(&dot, &Mat4::from_translation(bl));
         }
-        // Sparse pinprick city lights scattered on the dark horizon basin around the tower ring.
+        // Sparse pinprick city lights scattered on the dark horizon basin outside the city so no
+        // oversized emissive block ever lands on the boulevard sidewalks or rooftops.
         if !far && rng.f32() < 0.95 {
             let n = 4 + (rng.next_u32() % 6) as usize;
             for _ in 0..n {
@@ -3985,11 +4029,20 @@ fn add_cyber_distant_skyline(renderer: &mut Renderer, scene: &mut CityScene) {
                 let aa = rng.range(0.0, std::f32::consts::TAU);
                 let gx = aa.cos() * rr;
                 let gz = aa.sin() * rr;
-                let gy = if rr < 780.0 { cyber_height(gx, gz) + 0.65 } else { 1.65 };
-                let hw0 = rng.range(0.9, 2.6);
-                let hh0 = rng.range(0.22, 0.60);
-                let dot = prims::box_(Vec3::new(hw0, hh0, hw0 * rng.range(0.8, 1.4)));
-                let dst = if rng.f32() < 0.58 { &mut *ground_amber } else { &mut *ground_cyan };
+                let hw0 = rng.range(0.9, 2.6) * 0.52;
+                let hh0 = rng.range(0.22, 0.60) * 0.42;
+                let depth_mul = rng.range(0.8, 1.4);
+                let use_amber = rng.f32() < 0.58;
+                if rr < 300.0 || (gx.abs() < 280.0 && gz.abs() < 280.0) {
+                    continue;
+                }
+                let gy = if rr < 780.0 {
+                    cyber_height(gx, gz) + hh0 + 0.05
+                } else {
+                    1.2 + hh0
+                };
+                let dot = prims::box_(Vec3::new(hw0, hh0, hw0 * depth_mul));
+                let dst = if use_amber { &mut *ground_amber } else { &mut *ground_cyan };
                 dst.merge_xf(&dot, &Mat4::from_translation(Vec3::new(gx, gy, gz)));
             }
         }
