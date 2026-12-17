@@ -264,6 +264,7 @@ fn test_renderer(gpu: &Gpu, w: u32, h: u32) -> Renderer {
     settings.bloom = false;
     settings.gtao_quality = Level::Off;
     settings.clouds_quality = Level::Off;
+    settings.volumetric_fog_quality = Level::Off; // water acceptance tests isolate the water pass
     settings.shadows.cascades = 0;
     settings.material.detail = false;
     settings.material.macro_variation = 0.0;
@@ -1108,6 +1109,7 @@ fn foam_debug_renderer(gpu: &Gpu, w: u32, h: u32) -> Renderer {
     settings.bloom = false;
     settings.gtao_quality = Level::Off;
     settings.clouds_quality = Level::Off;
+    settings.volumetric_fog_quality = Level::Off; // water acceptance tests isolate the water pass
     settings.shadows.cascades = 0;
     settings.material.detail = false;
     settings.material.macro_variation = 0.0;

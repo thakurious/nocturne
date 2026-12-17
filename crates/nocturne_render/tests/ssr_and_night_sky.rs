@@ -247,6 +247,8 @@ fn wet_puddle_mirrors_overhead_neon_emitter_via_ssr() {
     );
 
     assert!(ssr_stat.is_some(), "High preset must record the 'ssr' pass timing scope");
-    assert!(boost > 2.5, "wet puddle SSR reflection must boost magenta/cyan chroma > 2.5x vs dry floor: {dry_chroma:.2} -> {wet_chroma:.2} ({boost:.2}x)");
+    // Dielectric water Fresnel (F0 0.02..0.05) carries less reflection energy head-on than the old
+    // chrome-like fallback, so a wet-floor chroma boost >1.5x proves the coloured SSR reflection clearly.
+    assert!(boost > 1.5, "wet puddle SSR reflection must boost magenta/cyan chroma > 1.5x vs dry floor: {dry_chroma:.2} -> {wet_chroma:.2} ({boost:.2}x)");
     assert_eq!(gpu.errors(), 0);
 }

@@ -29,6 +29,7 @@ pub const FILES: &[(&str, &str)] = &[
     ("shadow_sampling.wgsl", include_str!("shaders/shadow_sampling.wgsl")),
     ("cloud_shadow.wgsl", include_str!("shaders/cloud_shadow.wgsl")),
     ("shadow_depth.wgsl", include_str!("shaders/shadow_depth.wgsl")),
+    ("shadow_clear.wgsl", include_str!("shaders/shadow_clear.wgsl")),
     ("local_lights.wgsl", include_str!("shaders/local_lights.wgsl")),
     ("ambient.wgsl", include_str!("shaders/ambient.wgsl")),
     ("material_textures.wgsl", include_str!("shaders/material_textures.wgsl")),
@@ -55,6 +56,8 @@ pub const FILES: &[(&str, &str)] = &[
     ("skinned_common.wgsl", include_str!("shaders/skinned_common.wgsl")),
     ("trail.wgsl", include_str!("shaders/trail.wgsl")),
     ("ssr.wgsl", include_str!("shaders/ssr.wgsl")),
+    ("hiz.wgsl", include_str!("shaders/hiz.wgsl")),
+    ("volumetric_fog.wgsl", include_str!("shaders/volumetric_fog.wgsl")),
 ];
 
 /// An entry shader plus the defines it is compiled with. The unit test compiles every variant with naga (no GPU).
@@ -84,8 +87,14 @@ pub const KERNEL_TRACK_SCROLL: &[(&str, &str)] = &[("KERNEL_TRACK_SCROLL", "")];
 pub const KERNEL_TRACK_STAMP: &[(&str, &str)] = &[("KERNEL_TRACK_STAMP", "")];
 pub const KERNEL_TRACK_DECAY: &[(&str, &str)] = &[("KERNEL_TRACK_DECAY", "")];
 pub const KERNEL_TRACK_BLIT: &[(&str, &str)] = &[("KERNEL_TRACK_BLIT", "")];
-pub const KERNEL_SSR_RAYMARCH: &[(&str, &str)] = &[("KERNEL_SSR_RAYMARCH", "")];
+pub const KERNEL_SSR_RAYMARCH: &[(&str, &str)] = &[("KERNEL_SSR_TRACE", "")];
 pub const KERNEL_SSR_COMPOSITE: &[(&str, &str)] = &[("KERNEL_SSR_COMPOSITE", "")];
+pub const KERNEL_SSR_TEMPORAL: &[(&str, &str)] = &[("KERNEL_SSR_TEMPORAL", "")];
+pub const KERNEL_HIZ_DEPTH: &[(&str, &str)] = &[("KERNEL_HIZ_DEPTH", "")];
+pub const KERNEL_HIZ_DOWN: &[(&str, &str)] = &[("KERNEL_HIZ_DOWN", "")];
+pub const KERNEL_VFOG_INJECT: &[(&str, &str)] = &[("KERNEL_VFOG_INJECT", "")];
+pub const KERNEL_VFOG_INTEGRATE: &[(&str, &str)] = &[("KERNEL_VFOG_INTEGRATE", "")];
+pub const KERNEL_VFOG_APPLY: &[(&str, &str)] = &[("KERNEL_VFOG_APPLY", "")];
 
 /// Registry of every shader variant the renderer builds. Passes reference these entries; new passes add theirs.
 pub const VARIANTS: &[Variant] = &[
@@ -101,6 +110,7 @@ pub const VARIANTS: &[Variant] = &[
     Variant { entry: "shadow_depth.wgsl", defines: &[("CUTOUT", "1")] }, // W4-W8
     Variant { entry: "shadow_depth.wgsl", defines: &[("SKINNED", "1"), ("SKINNED_SHADOW", "1")] }, // W7-1A
     Variant { entry: "shadow_depth.wgsl", defines: &[("SKINNED", "1"), ("SKINNED_SHADOW", "1"), ("CUTOUT", "1")] }, // W7-1A
+    Variant { entry: "shadow_clear.wgsl", defines: NO_DEFINES },
     Variant { entry: "forward.wgsl", defines: NO_DEFINES },
     Variant { entry: "forward.wgsl", defines: &[("FOLIAGE_CUTOUT", "1")] }, // W4-W8
     Variant { entry: "forward.wgsl", defines: &[("FOLIAGE_TWO_SIDED", "1")] }, // W4-W8
@@ -143,7 +153,13 @@ pub const VARIANTS: &[Variant] = &[
     Variant { entry: "tracks.wgsl", defines: KERNEL_TRACK_DECAY },
     Variant { entry: "tracks.wgsl", defines: KERNEL_TRACK_BLIT },
     Variant { entry: "ssr.wgsl", defines: KERNEL_SSR_RAYMARCH },
+    Variant { entry: "ssr.wgsl", defines: KERNEL_SSR_TEMPORAL },
     Variant { entry: "ssr.wgsl", defines: KERNEL_SSR_COMPOSITE },
+    Variant { entry: "hiz.wgsl", defines: KERNEL_HIZ_DEPTH },
+    Variant { entry: "hiz.wgsl", defines: KERNEL_HIZ_DOWN },
+    Variant { entry: "volumetric_fog.wgsl", defines: KERNEL_VFOG_INJECT },
+    Variant { entry: "volumetric_fog.wgsl", defines: KERNEL_VFOG_INTEGRATE },
+    Variant { entry: "volumetric_fog.wgsl", defines: KERNEL_VFOG_APPLY },
 ];
 
 /// Expanded WGSL with a map from output line (0-based) to (file, 1-based line).

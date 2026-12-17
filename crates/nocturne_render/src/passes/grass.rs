@@ -119,7 +119,7 @@ pub struct GrassPass {
     patch: Option<PatchTextures>,
     patch_bg_near: Option<wgpu::BindGroup>,
     patch_bg_far: Option<wgpu::BindGroup>,
-    patch_key: Option<(u32, u64, usize)>,
+    patch_key: Option<(u32, u64, usize, usize)>,
     last_uniform_near: Option<GrassUniforms>,
     last_uniform_far: Option<GrassUniforms>,
     /// Diagnostics (used by tests): times the static anchor buffers were rebuilt / patch textures uploaded / draws recorded.
@@ -216,6 +216,8 @@ fn make_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             tex(1, true),
             tex(2, true),
             tex(3, true),
+            // Toroidal ground-track map (R=depth, G=rim) for blade crushing in the vertex shader.
+            tex(4, true),
         ],
     })
 }
@@ -319,7 +321,7 @@ impl GrassPass {
     }
 
     /// Upload the three grass data textures only when the patch identity / size / revision changed.
-    fn ensure_patch(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, patch: &GrassPatchData, ptr_key: usize) -> bool {
+    fn ensure_patch(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, patch: &GrassPatchData, ptr_key: usize, track_view: &wgpu::TextureView, track_key: usize) -> bool {
         let size = patch.map_size;
         if size == 0 || !size.is_power_of_two() || size > 2048 || !patch.span_m.is_finite() || patch.span_m <= 0.0 {
             return false;
@@ -328,7 +330,7 @@ impl GrassPass {
         if patch.height_density.len() < n || patch.color_wind.len() < n || patch.tip_color.len() < n {
             return false;
         }
-        let key = (size, patch.revision, ptr_key);
+        let key = (size, patch.revision, ptr_key, track_key);
         if self.patch_key == Some(key) && self.patch_bg_near.is_some() && self.patch_bg_far.is_some() {
             return true;
         }
@@ -367,6 +369,7 @@ impl GrassPass {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&p.height_view) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&p.color_view) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&p.tip_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(track_view) },
                 ],
             }));
             self.patch_bg_far = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -377,6 +380,7 @@ impl GrassPass {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&p.height_view) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&p.color_view) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&p.tip_view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(track_view) },
                 ],
             }));
         }
@@ -388,7 +392,7 @@ impl GrassPass {
     /// Draw the grass field into the current HDR colour + reverse-Z depth + velocity targets.
     /// `grass_lighting_bg` is group 1 with binding 10 (`prepass_depth`) pointing at `targets.depth_copy`, so the
     /// live depth attachment written by this pass is never sampled in the same render pass.
-    pub fn record(&mut self, ctx: &mut PassCtx, enc: &mut wgpu::CommandEncoder, grass_lighting_bg: &wgpu::BindGroup) {
+    pub fn record(&mut self, ctx: &mut PassCtx, enc: &mut wgpu::CommandEncoder, grass_lighting_bg: &wgpu::BindGroup, track_view: &wgpu::TextureView) {
         let Some(grass) = ctx.frame.grass else { return };
         if !grass.radius_m.is_finite() || grass.radius_m <= 0.0 {
             return;
@@ -398,7 +402,8 @@ impl GrassPass {
         let grid_n = grass.grid_n.clamp(32, 320);
         self.ensure_anchors(ctx.device, grid_n, radius_m);
         let ptr_key = std::sync::Arc::as_ptr(grass.patch.as_ref().expect("patch present")) as usize;
-        if !self.ensure_patch(ctx.device, ctx.queue, patch, ptr_key) {
+        let track_key = track_view as *const wgpu::TextureView as usize;
+        if !self.ensure_patch(ctx.device, ctx.queue, patch, ptr_key, track_view, track_key) {
             return;
         }
         let center = if grass.center_xz[0].is_finite() && grass.center_xz[1].is_finite() { grass.center_xz } else { [0.0, 0.0] };

@@ -155,7 +155,48 @@ fn shadow_layer_tint(world_pos: vec3f, world_normal: vec3f) -> vec3f {
     return vec3f(1.0);
 }
 
-// Visibility of a shadow-casting lamp (spot light) at a surface point. `slot` = GpuLight.spot_params.y.
+// Local shadow atlas (passes/shadows.rs): 4x4 grid of 512x512 tiles in one 2048x2048 depth texture.
+const LOCAL_ATLAS_GRID: u32 = 4u;
+const LOCAL_TILE_RES: f32 = 512.0;
+
+// One comparison tap inside a local atlas tile. uv01 is tile-local [0,1]^2 (y down).
+fn local_shadow_tap(tile: u32, uv01: vec2f, ref_depth: f32, tile_scale: f32) -> f32 {
+    let ox = f32(tile % LOCAL_ATLAS_GRID) * tile_scale;
+    let oy = f32(tile / LOCAL_ATLAS_GRID) * tile_scale;
+    let uv_atlas = vec2f(ox, oy) + clamp(uv01, vec2f(0.0), vec2f(1.0)) * tile_scale;
+    return textureSampleCompareLevel(local_shadow_atlas, shadow_samp, uv_atlas, ref_depth);
+}
+
+// Clean 4-tap rotated PCF in tile space: the four comparison taps sample a hardware-bilinear depth
+// footprint around the receiver, rotated per world cell so hard shadow edges never band.
+fn local_pcf(tile: u32, uv01: vec2f, ref_depth: f32, tile_scale: f32, seed: vec2f) -> f32 {
+    let h = fract(52.9829189 * fract(dot(floor(seed), vec2f(0.06711056, 0.00583715))));
+    let ang = h * 1.5707963;
+    let cs = cos(ang);
+    let sn = sin(ang);
+    let r = 0.85 / LOCAL_TILE_RES;
+    let ox = vec2f(cs, sn) * r;
+    let oy = vec2f(-sn, cs) * r;
+    var sum = local_shadow_tap(tile, uv01 - ox - oy, ref_depth, tile_scale);
+    sum += local_shadow_tap(tile, uv01 + ox - oy, ref_depth, tile_scale);
+    sum += local_shadow_tap(tile, uv01 - ox + oy, ref_depth, tile_scale);
+    sum += local_shadow_tap(tile, uv01 + ox + oy, ref_depth, tile_scale);
+    return sum * 0.25;
+}
+
+// Convert a local tile clip position to a tile-local UV and check that it remains inside the tile margin.
+// Returns vec3(uv01.x, uv01.y, valid) in the tile-local frame.
+fn local_tile_uv(c: vec4f, margin: f32) -> vec3f {
+    if (c.w <= 0.0) {
+        return vec3f(0.0);
+    }
+    let ndc = c.xyz / c.w;
+    let uv01 = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let ok = all(uv01 >= vec2f(margin)) && all(uv01 <= vec2f(1.0 - margin)) && ndc.z > 0.0 && ndc.z < 1.0;
+    return vec3f(uv01, select(0.0, 1.0, ok));
+}
+
+// Visibility of a shadow-casting spot light at a surface point. `slot` = GpuLight.spot_params.y (base tile).
 //   ng: geometric normal, ldir: unit vector from the surface to the lamp.
 fn spot_shadow(slot: u32, world_pos: vec3f, ng: vec3f, ldir: vec3f) -> f32 {
     let sp = shadow.spot_params[slot];
@@ -171,15 +212,47 @@ fn spot_shadow(slot: u32, world_pos: vec3f, ng: vec3f, ldir: vec3f) -> f32 {
     if (c.w <= 0.0) {
         return 1.0;
     }
-    let ndc = c.xyz / c.w;
-    let uv01 = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    let margin = 2.0 * shadow.params.y / sp.y;
-    if (any(uv01 < vec2f(margin)) || any(uv01 > vec2f(1.0 - margin)) || ndc.z <= 0.0 || ndc.z >= 1.0) {
+    let tile_uv = local_tile_uv(c, 2.0 / LOCAL_TILE_RES);
+    if (tile_uv.z < 0.5) {
         return 1.0;
     }
     // World-space depth bias converted through the perspective depth slope k / z^2.
-    let ref_depth = ndc.z + (texel * 1.2 + 0.01) * sp.w / (c.w * c.w);
-    return pcf3(uv01 * sp.y, u32(sp.x), ref_depth);
+    let ref_depth = c.z / c.w + (texel * 1.2 + 0.01) * sp.w / (c.w * c.w);
+    return local_pcf(u32(sp.x), tile_uv.xy, ref_depth, sp.y, world_pos.xz * 9.0);
+}
+
+// Visibility of a shadow-casting point light (six atlas tiles starting at `base_slot`). Selects the cube face
+// whose axis dominates the direction from the light to the receiver, then runs the same 4-tap rotated PCF.
+fn point_shadow(base_slot: u32, light_pos: vec3f, world_pos: vec3f, ng: vec3f, ldir: vec3f) -> f32 {
+    let to_p = world_pos - light_pos;
+    let dist = max(length(to_p), 0.05);
+    let d = to_p / dist;
+    let ad = abs(d);
+    var face = 0u;
+    if (ad.x >= ad.y && ad.x >= ad.z) {
+        face = select(1u, 0u, d.x >= 0.0);
+    } else if (ad.y >= ad.z) {
+        face = select(3u, 2u, d.y >= 0.0);
+    } else {
+        face = select(5u, 4u, d.z >= 0.0);
+    }
+    let slot = base_slot + face;
+    if (slot >= 16u) {
+        return 1.0;
+    }
+    let sp = shadow.spot_params[slot];
+    if (sp.x < 0.0) {
+        return 1.0;
+    }
+    let texel = sp.z * dist;
+    let grazing = 1.0 - clamp(dot(ng, ldir), 0.0, 1.0);
+    let c = shadow.spot_view_proj[slot] * vec4f(world_pos + ng * texel * (1.0 + 2.2 * grazing), 1.0);
+    let tile_uv = local_tile_uv(c, 2.0 / LOCAL_TILE_RES);
+    if (tile_uv.z < 0.5) {
+        return 1.0;
+    }
+    let ref_depth = c.z / c.w + (texel * 1.2 + 0.01) * sp.w / (c.w * c.w);
+    return local_pcf(u32(sp.x), tile_uv.xy, ref_depth, sp.y, world_pos.xz * 9.0 + vec2f(f32(face) * 1.37, 0.0));
 }
 
 // ---------------------------------------------------------------------------------------------------------------

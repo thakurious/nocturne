@@ -11,8 +11,8 @@ struct ShadowData {
     texel: vec4f,                 // world size of one texel per cascade (m)
     depth_scale: vec4f,           // 1 / depth range per cascade (1/m)
     world: vec4f,                 // x world-layer texel (m), y world-layer 1 / depth range, z world layer texture index
-    spot_view_proj: array<mat4x4f, 4>, // world -> lamp clip (reverse-Z perspective) per lamp shadow slot
-    spot_params: array<vec4f, 4>,      // x texture layer (-1 = empty), y uv scale, z texel size at 1 m, w near*far/(far-near)
+    spot_view_proj: array<mat4x4f, 16>, // world -> local-atlas tile clip (reverse-Z perspective) per tile slot
+    spot_params: array<vec4f, 16>,      // x tile index (-1 = empty), y tile uv scale, z texel size at 1 m, w near*far/(far-near)
 }
 
 struct GpuLight {
@@ -56,3 +56,6 @@ var<private> LIGHT_WORLD: vec4f;
 // Probe irradiance (gi.rs): 6 faces side by side along x (64 probes each), near grid in y 0..8 and far grid in
 // y 8..16, 64 slices in z. Rgba16Float, klx.
 @group(1) @binding(11) var gi_probes: texture_3d<f32>;
+// Local shadow atlas (passes/shadows.rs): 4x4 grid of 512px tiles in one 2048x2048 depth texture.
+// (Grass's toroidal track map moved to the grass pass's private group 3 to stay within 16 sampled textures.)
+@group(1) @binding(12) var local_shadow_atlas: texture_depth_2d;

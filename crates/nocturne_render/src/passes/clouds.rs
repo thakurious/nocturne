@@ -312,7 +312,7 @@ impl CloudsPass {
         }
         self.ensure_target(ctx.device, ctx.targets.render_size, quality);
         let (steps, light_steps) = match quality {
-            crate::settings::Level::High => (28.0, 3.0),
+            crate::settings::Level::High | crate::settings::Level::Ultra => (28.0, 3.0),
             _ => (14.0, 2.0), // Medium: quarter-ish resolution + 14 primary / 2 light steps
         };
 

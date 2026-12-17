@@ -7,6 +7,7 @@ pub enum Level {
     Low = 1,
     Medium = 2,
     High = 3,
+    Ultra = 4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -368,6 +369,8 @@ impl RenderSettings {
                 upscaler: Upscaler::Temporal,
                 sharpen: 0.36,
                 drs_min_scale: 0.65,
+                volumetric_fog_quality: Level::High,
+                ssr_quality: Level::High,
                 ..base
             },
             // Ultra stays native (render_scale 1.0): no temporal reconstruction is needed at full resolution.
@@ -383,7 +386,7 @@ impl RenderSettings {
                 min_instance_px: 1.0,
                 contact_shadows: Level::High,
                 gi_quality: Level::Medium,
-                volumetric_fog_quality: Level::High,
+                volumetric_fog_quality: Level::Ultra,
                 ssr_quality: Level::High,
                 water_quality: Level::High, // W4-W1
                 drs_min_scale: 0.85,

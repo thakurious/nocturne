@@ -454,10 +454,15 @@ fn puddle_gnoise(p: vec2f) -> f32 {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 fn puddle_field(p: vec2f) -> f32 {
-    let warp = vec2f(puddle_gnoise(p * 0.19 + vec2f(3.1, 1.7)), puddle_gnoise(p * 0.19 + vec2f(7.7, 4.2))) * 2.2;
+    // Low-frequency warped basins shape wide organic shorelines; a medium-frequency octave breaks the
+    // rim into curved lobes and narrow bays while the fine octaves add shallow micro-indentation.
+    let warp = vec2f(puddle_gnoise(p * 0.17 + vec2f(3.1, 1.7)), puddle_gnoise(p * 0.17 + vec2f(7.7, 4.2))) * 2.7;
     let q = p + warp;
-    let n = puddle_gnoise(q * 0.33) * 0.62 + puddle_gnoise(q * 0.87) * 0.26 + puddle_gnoise(q * 2.3) * 0.11 + puddle_gnoise(q * 5.9) * 0.05;
-    return clamp(0.5 + n * 0.95, 0.0, 1.0);
+    let low = puddle_gnoise(q * 0.24);
+    let med = puddle_gnoise(q * 0.71 + vec2f(11.3, 5.7));
+    let fine = puddle_gnoise(q * 2.15 + vec2f(4.1, 9.2));
+    let n = low * 0.56 + med * 0.30 + fine * 0.12 + puddle_gnoise(q * 5.7) * 0.04;
+    return clamp(0.5 + n * 1.02, 0.0, 1.0);
 }
 
 // Concentric expanding raindrop ripple rings in tiled jittered cells + gentle wind capillary undulation.
@@ -531,23 +536,26 @@ fn eval_weather_tracks(o_in: MatOut, p: vec3f, ng: vec3f, ddx_p: vec3f, ddy_p: v
     let tr_amt = clamp((tr.depth + tr.rim) * 12.0, 0.0, 1.0);
     let trough = clamp(tr.depth / 0.10, 0.0, 1.0);
 
-    // ---- porous wetness: darkens porous surfaces and drops roughness into a wet sheen ----
-    // Cobbles/stone/wood go glossy (0.18), while porous terrain earth/turf stays rich damp soil (0.48).
+    // ---- porous wetness: darkens porous albedo and settles into damp granular roughness, never plastic ----
+    // Outside standing puddles, wet asphalt/stone keeps its granular micro-normal and lands in the
+    // 0.28..0.44 roughness band (varied by macro/micro grunge) so only a soft specular catch appears.
     let up = clamp(ng.y, 0.0, 1.0);
     if (wet > 0.001) {
         let porosity = (1.0 - o.metallic) * clamp(o.roughness, 0.2, 1.0);
         o.albedo *= mix(vec3f(1.0), vec3f(0.48), porosity * wet);
-        let wet_rough_floor = select(0.18, 0.48, is_ground);
-        o.roughness = mix(o.roughness, min(o.roughness, wet_rough_floor), wet * (0.65 + 0.35 * up));
+        let damp_base = select(0.25 + 0.06 * g_break, 0.29 + 0.06 * g_break, is_ground);
+        let damp_rough = clamp(damp_base + (g_macro - 0.5) * 0.05, 0.24, 0.38);
+        o.roughness = mix(o.roughness, min(o.roughness, damp_rough), wet * (0.60 + 0.38 * up));
     }
 
     // ---- organic domain-warped puddles on flat upward faces, gated OFF green vegetated ground ----
-    // Puddles pool crisply on cobbles, stone paths and plazas (mirror water with concentric raindrop ripples),
-    // while triplanar terrain only gathers occasional puddles in dead-flat bare-earth hollows and never on meadow turf.
+    // Standing puddles have crisp curved shorelines (low+medium frequency warped noise with a narrow
+    // anti-aliased edge). Inside: near-mirror roughness 0.03..0.07, flattened water-plane normal and
+    // subtle concentric raindrop ripples while raining. Outside: damp granular surface untouched.
     if (puddle_lvl > 0.001 && wet > 0.02) {
         let flat = select(smoothstep(0.86, 0.96, ng.y), smoothstep(0.97, 0.996, ng.y), is_ground);
         let n = puddle_field(p.xz) + (puddle_lvl - 0.6) * 0.55 + (wet - 0.6) * 0.25;
-        let soft = max(0.025, fwidth(n) * 1.5);
+        let soft = max(0.010, fwidth(n) * 0.85);
         let p_thresh = select(0.64, 0.84, is_ground);
         let field = smoothstep(p_thresh - soft, p_thresh + soft, n);
         let not_veg = 1.0 - 0.98 * pre_wet_veg;
@@ -556,12 +564,14 @@ fn eval_weather_tracks(o_in: MatOut, p: vec3f, ng: vec3f, ddx_p: vec3f, ddy_p: v
         // Tracks that sit inside puddles slightly deepen the pooled water look (still suppressed on meadow grass).
         let pd = max(puddle, trough * tr.mask * puddle_lvl * 0.85 * flat * not_veg);
         if (pd > 0.001) {
-            o.normal = normalize(mix(o.normal, normalize(ng), pd * 0.94));
+            o.normal = normalize(mix(o.normal, normalize(ng), pd * 0.97));
             if (rain > 0.001) {
                 let rg = puddle_ripple_gradient(p.xz, G.time.x, rain);
-                o.normal = normalize(o.normal + vec3f(rg.x, 0.0, rg.y) * (0.011 * pd));
+                let rg_c = clamp(rg, vec2f(-1.5), vec2f(1.5));
+                o.normal = normalize(o.normal + vec3f(rg_c.x, 0.0, rg_c.y) * (0.0032 * pd));
             }
-            o.roughness = mix(o.roughness, 0.03, pd);
+            let puddle_rough = mix(0.032, 0.068, smoothstep(0.15, 0.85, g_break));
+            o.roughness = mix(o.roughness, puddle_rough, pd);
             o.metallic = mix(o.metallic, 0.0, pd);
             o.albedo = mix(o.albedo, o.albedo * 0.68 + vec3f(0.004, 0.005, 0.007), pd * 0.88);
             o.ao = mix(o.ao, 1.0, pd * 0.35);

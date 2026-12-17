@@ -454,7 +454,7 @@ impl WaterPass {
             Level::Off => return,
             Level::Low => 12,
             Level::Medium => 24,
-            Level::High => 32,
+            Level::High | Level::Ultra => 32,
         };
 
         let rs = ctx.targets.render_size;

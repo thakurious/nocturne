@@ -33,8 +33,8 @@ struct ShaftShadowData {
     texel: vec4f,
     depth_scale: vec4f,
     world: vec4f,      // x world-layer texel (m), y 1/depth range, z world layer texture index
-    spot_view_proj: array<mat4x4f, 4>,
-    spot_params: array<vec4f, 4>,
+    spot_view_proj: array<mat4x4f, 16>,
+    spot_params: array<vec4f, 16>,
 }
 
 @group(0) @binding(0) var raw_out: texture_storage_2d<rgba16float, write>;

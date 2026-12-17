@@ -18,8 +18,8 @@
 #include "ambient.wgsl"
 #include "local_lights.wgsl"
 
-// Shared toroidal ground-track map (R=depth, G=rim), exposed on group 1 binding 12 for blade crushing.
-@group(1) @binding(12) var grass_tracks: texture_2d<f32>;
+// Shared toroidal ground-track map (R=depth, G=rim), on the grass pass's private group 3 for blade crushing.
+@group(3) @binding(4) var grass_tracks: texture_2d<f32>;
 
 struct GrassUniforms {
     center_radius: vec4f, // xy = ring toroidal centre XZ, z = ring radius_m, w = toroidal side S = 2 * radius_m

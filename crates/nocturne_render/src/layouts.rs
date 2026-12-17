@@ -63,7 +63,7 @@ impl BindLayouts {
                 float_tex(9, f, TextureViewDimension::D3),
                 depth_tex(10, f, TextureViewDimension::D2), // scene depth (prepass), for contact shadows
                 float_tex(11, f, TextureViewDimension::D3), // probe irradiance (gi.rs)
-                float_tex(12, vf, TextureViewDimension::D2), // toroidal ground-track map (grass crushing)
+                depth_tex(12, f, TextureViewDimension::D2), // local shadow atlas (4x4 tiles)
             ],
         });
         let material = device.create_bind_group_layout(&BindGroupLayoutDescriptor {

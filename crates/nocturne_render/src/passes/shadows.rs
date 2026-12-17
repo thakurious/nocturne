@@ -12,12 +12,16 @@
 //! light direction used for shadow maps is re-latched only when the true direction drifts by `DIR_LATCH_RAD`, so a
 //! slowly moving sun does not invalidate every layer every frame.
 //!
-//! **Lamp shadows.** Up to `SPOT_SLOTS` spot lights nearest the camera (those with `casts_shadow`) get their own
-//! perspective shadow map in further layers of the same array (drawn into a `SPOT_RES` corner of the layer). One
-//! lamp is refreshed per frame in rotation; a newly selected lamp is drawn immediately.
+//! **Local shadow atlas.** Up to `LOCAL_SHADOW_TILES` (16) local shadow tiles live in one 2048x2048 `Depth32Float`
+//! texture partitioned into a 4x4 grid of 512x512 tiles. Spot lights (with `casts_shadow`) occupy one tile; point
+//! lights occupy 6 contiguous tiles (cube faces +X,-X,+Y,-Y,+Z,-Z). Lights are ranked by camera distance/brightness
+//! with conservative frustum rejection; newly visible/changed tiles refresh immediately and steady-state tiles are
+//! refreshed in a staggered round-robin budget (`LOCAL_REFRESH_BUDGET` tiles/frame) so the pass stays cheap. Each
+//! refreshed tile is cleared in place with a depth-only fullscreen clear pipeline before its casters draw.
 //!
-//! Depth convention: reverse-Z orthographic (1 at the light-side plane, 0 at the far plane), cleared to 0, compared
-//! with `GreaterEqual`. Sampling is in shaders/shadow_sampling.wgsl.
+//! Depth convention: reverse-Z orthographic (1 at the light-side plane, 0 at the far plane) for cascades/world,
+//! reverse-Z perspective for local tiles, cleared to 0, compared with `GreaterEqual`. Sampling is in
+//! shaders/shadow_sampling.wgsl.
 //!
 //! Sources: docs/references/lighting-shadows-pbr.md sections 3.1 and 3.2 (stable cascades, bounding-sphere fit, texel
 //! snapping, optimised PCF); Blueprint Bin guides `shadow-maps--google-filament` (stabilisation by snapping to an even
@@ -30,10 +34,21 @@ use crate::types::InstanceFlags;
 use glam::{Mat4, Vec3, Vec4};
 
 pub const MAX_CASCADES: usize = 4;
-/// Spot lights that can cast shadows at once.
-pub const SPOT_SLOTS: usize = 4;
-/// Resolution of one lamp's shadow map (it is drawn into the top-left corner of a full-size layer).
-const SPOT_RES: u32 = 1024;
+/// Local shadow atlas capacity: a 4x4 grid of 512x512 tiles in one 2048x2048 depth texture.
+pub const LOCAL_SHADOW_TILES: usize = 16;
+/// Number of local shadow slots exposed to shaders (kept under the historical name; a spot uses 1 tile, a point
+/// light uses 6 contiguous cube-face tiles).
+pub const SPOT_SLOTS: usize = LOCAL_SHADOW_TILES;
+pub const LOCAL_ATLAS_GRID: u32 = 4;
+pub const LOCAL_TILE_RES: u32 = 512;
+pub const LOCAL_ATLAS_SIZE: u32 = LOCAL_TILE_RES * LOCAL_ATLAS_GRID;
+/// UV size of one atlas tile (512 / 2048).
+pub const LOCAL_TILE_SCALE: f32 = LOCAL_TILE_RES as f32 / LOCAL_ATLAS_SIZE as f32;
+/// Point lights allocate all six cube faces.
+pub const LOCAL_POINT_FACES: usize = 6;
+/// Staggered steady-state refresh cadence and per-frame tile budget.
+const LOCAL_REFRESH_PERIOD: u32 = 8;
+const LOCAL_REFRESH_BUDGET: u32 = 4;
 const SPOT_NEAR: f32 = 0.15;
 /// Array index of the world layer in the uniform's matrix array (the texture layer is `cascade_count`).
 pub const WORLD_SLOT: usize = MAX_CASCADES;
@@ -62,9 +77,9 @@ pub struct ShadowUniform {
     pub depth_scale: Vec4,
     /// x world-layer texel size (m), y world-layer 1 / depth range, z world layer texture index, w unused
     pub world: Vec4,
-    /// World -> lamp clip (reverse-Z perspective) per lamp slot.
+    /// World -> local-shadow-atlas tile clip (reverse-Z perspective) per tile slot.
     pub spot_view_proj: [Mat4; SPOT_SLOTS],
-    /// Per lamp slot: x texture layer (-1 = slot empty), y uv scale (map size / layer size),
+    /// Per tile slot: x tile index in the atlas (-1 = slot empty), y tile uv scale (tile / atlas),
     /// z texel size at 1 m from the lamp (m), w depth derivative factor near*far/(far-near).
     pub spot_params: [Vec4; SPOT_SLOTS],
 }
@@ -76,18 +91,68 @@ pub fn spot_projection(half_angle: f32, near: f32, far: f32) -> Mat4 {
     Mat4::from_cols(Vec4::new(f, 0.0, 0.0, 0.0), Vec4::new(0.0, f, 0.0, 0.0), Vec4::new(0.0, 0.0, a, -1.0), Vec4::new(0.0, 0.0, b, 0.0))
 }
 
-#[derive(Clone, Copy, Default)]
-struct SpotSlot {
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct TileKey {
     /// Quantised lamp position: identifies the lamp across frames.
-    key: Option<[i32; 3]>,
+    pos: [i32; 3],
+    /// 0 = spot (or point +X face), 1..=5 = remaining point cube faces.
+    face: u8,
+}
+
+#[derive(Clone, Copy, Default)]
+struct LocalTileSlot {
+    key: Option<TileKey>,
     light_index: usize,
     view_proj: Mat4,
     params: Vec4,
     drawn: bool,
+    last_frame: u32,
+}
+
+#[derive(Clone, Copy)]
+struct SelectedLocal {
+    light_index: usize,
+    base_tile: u32,
 }
 
 fn light_key(l: &crate::types::Light) -> [i32; 3] {
     [(l.pos.x * 8.0).round() as i32, (l.pos.y * 8.0).round() as i32, (l.pos.z * 8.0).round() as i32]
+}
+
+/// Cube-face direction and up vector matching the atlas tile face order (+X,-X,+Y,-Y,+Z,-Z).
+fn point_face_basis(face: u8) -> (Vec3, Vec3) {
+    match face {
+        0 => (Vec3::X, Vec3::Y),
+        1 => (Vec3::NEG_X, Vec3::Y),
+        2 => (Vec3::Y, Vec3::Z),
+        3 => (Vec3::NEG_Y, Vec3::Z),
+        4 => (Vec3::Z, Vec3::Y),
+        _ => (Vec3::NEG_Z, Vec3::Y),
+    }
+}
+
+/// Reverse-Z perspective matrix and texel size at 1 m for local tile `face` of `l`.
+fn local_tile_projection(l: &crate::types::Light, face: u8) -> Option<(Mat4, f32)> {
+    let near = SPOT_NEAR;
+    let far = l.radius.max(near * 4.0);
+    match l.kind {
+        crate::types::LightKind::Spot { dir, outer, .. } => {
+            let d = dir.normalize_or_zero();
+            if d == Vec3::ZERO {
+                return None;
+            }
+            let up = if d.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+            let half = (outer + 0.04).clamp(0.1, 1.4);
+            let vp = spot_projection(half, near, far) * crate::math::look_at_rh(l.pos, l.pos + d, up);
+            Some((vp, 2.0 * half.tan() / LOCAL_TILE_RES as f32))
+        }
+        crate::types::LightKind::Point => {
+            let (d, up) = point_face_basis(face);
+            let half = std::f32::consts::FRAC_PI_4;
+            let vp = spot_projection(half, near, far) * crate::math::look_at_rh(l.pos, l.pos + d, up);
+            Some((vp, 2.0 * half.tan() / LOCAL_TILE_RES as f32))
+        }
+    }
 }
 
 /// True when `Renderer::reset_history()` was called before this frame: the globals builder copies the
@@ -169,9 +234,15 @@ pub fn fit_layer(to_light: Vec3, center: Vec3, radius: f32, size: u32) -> (Mat4,
 
 pub struct ShadowPass {
     pub map: wgpu::Texture,
-    /// D2Array view over every layer, for sampling (group 1).
+    /// D2Array view over every key-light cascade/world layer, for sampling (group 1 binding 0).
     pub map_view: wgpu::TextureView,
     layer_views: Vec<wgpu::TextureView>,
+    /// Single 2048x2048 local shadow atlas (4x4 tiles of 512px), sampled through group 1 binding 13.
+    _local_atlas: wgpu::Texture,
+    pub local_atlas_view: wgpu::TextureView,
+    /// Depth-only fullscreen pipeline that writes reverse-Z clear value 0 into one atlas tile.
+    clear_pipeline: wgpu::RenderPipeline,
+    atlas_cleared: bool,
     pub sampler: wgpu::Sampler,
     pub uniform: wgpu::Buffer,
     /// Indexed by `MaterialVariant`: opaque, cut-out, two-sided, cut-out two-sided.
@@ -180,7 +251,7 @@ pub struct ShadowPass {
     skin_layout: wgpu::BindGroupLayout,
     /// W7-1A: SKINNED pipeline variants.
     skinned_pipelines: [wgpu::RenderPipeline; 4],
-    /// W7-1A: layers redrawn this frame (so skinned casters draw into exactly those).
+    /// W7-1A: layers/tiles redrawn this frame (so skinned casters draw into exactly those).
     refreshed: [bool; MAX_CASCADES + 1 + SPOT_SLOTS],
     layer_buf: wgpu::Buffer,
     layer_bgs: Vec<wgpu::BindGroup>,
@@ -190,18 +261,35 @@ pub struct ShadowPass {
     size: u32,
     count: usize,
     latched_dir: Vec3,
-    /// Layers drawn this frame (stats).
+    /// Layers/tiles drawn this frame (stats).
     pub layers_drawn: u32,
-    spots: [SpotSlot; SPOT_SLOTS],
-    /// (index into `frame.lights`, lamp slot) for the lamps that cast shadows this frame. Filled by `select_spots`.
+    local_tiles: [LocalTileSlot; LOCAL_SHADOW_TILES],
+    selected: Vec<SelectedLocal>,
+    /// (index into `frame.lights`, base tile slot) for the lamps that cast shadows this frame. Filled by `select_spots`.
     pub spot_assign: Vec<(usize, u32)>,
     spot_scratch: Vec<(f32, usize)>,
-    spot_cursor: u32,
+    tile_cursor: u32,
     /// Last unjittered camera view-projection seen in `prepare`, used to detect `reset_history()` camera cuts.
     last_view_proj_nj: Option<Mat4>,
 }
 
 const LAYER_STRIDE: u64 = 256;
+
+fn make_local_atlas(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureView) {
+    let map = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("local shadow atlas"),
+        size: wgpu::Extent3d { width: LOCAL_ATLAS_SIZE, height: LOCAL_ATLAS_SIZE, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2),
+    });
+    let view = map.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2), ..Default::default() });
+    (map, view)
+}
 
 fn make_map(device: &wgpu::Device, size: u32, layers: u32) -> (wgpu::Texture, wgpu::TextureView, Vec<wgpu::TextureView>) {
     let map = device.create_texture(&wgpu::TextureDescriptor {
@@ -232,6 +320,30 @@ fn make_map(device: &wgpu::Device, size: u32, layers: u32) -> (wgpu::Texture, wg
 impl ShadowPass {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, layouts: &BindLayouts) -> Self {
         let (map, map_view, layer_views) = make_map(device, 1, 1);
+        let (local_atlas, local_atlas_view) = make_local_atlas(device);
+        let clear_module = crate::shader::module(device, "shadow_clear.wgsl", crate::shader::NO_DEFINES);
+        let clear_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow tile clear layout"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let clear_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow tile clear"),
+            layout: Some(&clear_pl),
+            vertex: wgpu::VertexState { module: &clear_module, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(fragment_state(&clear_module, "fs_main", &[])),
+            multiview_mask: None,
+            cache: None,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("shadow comparison sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -381,6 +493,10 @@ impl ShadowPass {
             map,
             map_view,
             layer_views,
+            _local_atlas: local_atlas,
+            local_atlas_view,
+            clear_pipeline,
+            atlas_cleared: false,
             sampler,
             uniform,
             pipelines,
@@ -395,65 +511,79 @@ impl ShadowPass {
             count: 0,
             latched_dir: Vec3::ZERO,
             layers_drawn: 0,
-            spots: [SpotSlot::default(); SPOT_SLOTS],
+            local_tiles: [LocalTileSlot::default(); LOCAL_SHADOW_TILES],
+            selected: Vec::new(),
             spot_assign: Vec::new(),
             spot_scratch: Vec::new(),
-            spot_cursor: 0,
+            tile_cursor: 0,
             last_view_proj_nj: None,
         }
     }
 
-    /// Choose which lamps cast shadows this frame (call before the lights are packed for the GPU). Lamps already
-    /// holding a slot keep it while they stay among the nearest, so shadows do not hop between lamps.
+    /// Choose which local lamps cast shadows this frame (call before the lights are packed for the GPU). Spot
+    /// lights cost one tile and point lights cost six contiguous cube-face tiles; both compete for the 16-tile
+    /// atlas ranked by brightness and proximity to the camera focus, with conservative camera-frustum rejection.
     pub fn select_spots(&mut self, frame: &crate::types::RenderFrame, settings: &crate::settings::RenderSettings) {
         self.spot_assign.clear();
+        self.selected.clear();
         if settings.shadows.cascades == 0 {
-            for s in &mut self.spots {
-                s.key = None;
+            for tile in &mut self.local_tiles {
+                tile.key = None;
+                tile.drawn = false;
             }
             return;
         }
         let cam = frame.camera.pos;
+        let fwd = frame.camera.forward();
+        let right = frame.camera.right();
+        let up = frame.camera.up();
+        let ty = (frame.camera.fov_y * 0.5).tan().max(0.01);
+        let tx = ty * 1.78;
+        let focus = cam + fwd * 8.0;
         self.spot_scratch.clear();
         for (i, l) in frame.lights.iter().enumerate() {
-            let is_spot = matches!(l.kind, crate::types::LightKind::Spot { .. });
-            if l.casts_shadow && is_spot && l.intensity > 0.0 && l.radius > 0.5 {
-                // Rank by how much this lamp lights the space just ahead of the camera: bright, close lamps first.
-                let focus = cam + frame.camera.forward() * 8.0;
-                let d2 = (l.pos - focus).length_squared().max(4.0);
-                let reach = if (l.pos - cam).length() < l.radius * 1.6 { 1.0 } else { 0.15 };
-                self.spot_scratch.push((-(l.intensity * reach / d2), i));
-            }
-        }
-        self.spot_scratch.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        self.spot_scratch.truncate(SPOT_SLOTS);
-        // Free slots whose lamp is no longer selected; keep the rest where they are.
-        let mut taken = [false; SPOT_SLOTS];
-        let mut placed = [false; SPOT_SLOTS];
-        for (si, slot) in self.spots.iter_mut().enumerate() {
-            let hit = slot.key.and_then(|k| self.spot_scratch.iter().position(|&(_, li)| light_key(&frame.lights[li]) == k));
-            match hit {
-                Some(n) => {
-                    slot.light_index = self.spot_scratch[n].1;
-                    taken[si] = true;
-                    placed[n] = true;
-                }
-                None => slot.key = None,
-            }
-        }
-        for (n, &(_, li)) in self.spot_scratch.iter().enumerate() {
-            if placed[n] {
+            if !l.casts_shadow || !l.intensity.is_finite() || l.intensity <= 0.0 || !l.radius.is_finite() || l.radius <= 0.5 || !l.pos.is_finite() {
                 continue;
             }
-            if let Some(si) = taken.iter().position(|t| !t) {
-                taken[si] = true;
-                self.spots[si] = SpotSlot { key: Some(light_key(&frame.lights[li])), light_index: li, drawn: false, ..Default::default() };
+            let is_spot = matches!(l.kind, crate::types::LightKind::Spot { .. });
+            let is_point = matches!(l.kind, crate::types::LightKind::Point);
+            if !is_spot && !is_point {
+                continue;
             }
+            // Conservative sphere-vs-view-frustum rejection (approximate aspect for a priority heuristic only).
+            let rel = l.pos - cam;
+            let z = rel.dot(fwd);
+            let x = rel.dot(right);
+            let y = rel.dot(up);
+            let r = l.radius;
+            let margin = r * 1.5;
+            if z + r <= 0.0 || x - z * tx > margin || -x - z * tx > margin || y - z * ty > margin || -y - z * ty > margin {
+                continue;
+            }
+            // Rank by how much this lamp lights the space just ahead of the camera: bright, close lamps first.
+            let d2 = (l.pos - focus).length_squared().max(4.0);
+            let reach = if (l.pos - cam).length() < l.radius * 1.6 { 1.0 } else { 0.15 };
+            // A point light consumes six tiles, so prefer a spot unless the point is a bit brighter/clearer.
+            let cost_weight = if is_point { 0.75 } else { 1.0 };
+            self.spot_scratch.push((-(l.intensity * reach * cost_weight / d2), i));
         }
-        for (si, slot) in self.spots.iter().enumerate() {
-            if slot.key.is_some() {
-                self.spot_assign.push((slot.light_index, si as u32));
+        self.spot_scratch.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+
+        // Deterministic contiguous tile allocation: stable light ordering keeps tile bases stable across frames.
+        let mut used_tiles = 0u32;
+        for &(_, li) in &self.spot_scratch {
+            let l = &frame.lights[li];
+            let cost = match l.kind {
+                crate::types::LightKind::Point => LOCAL_POINT_FACES as u32,
+                _ => 1,
+            };
+            if used_tiles + cost > LOCAL_SHADOW_TILES as u32 {
+                continue;
             }
+            let base = used_tiles;
+            used_tiles += cost;
+            self.selected.push(SelectedLocal { light_index: li, base_tile: base });
+            self.spot_assign.push((li, base));
         }
     }
 
@@ -492,8 +622,8 @@ impl ShadowPass {
             for l in &mut self.layers {
                 l.valid = false;
             }
-            for s in &mut self.spots {
-                s.drawn = false;
+            for t in &mut self.local_tiles {
+                t.drawn = false;
             }
         }
         if count == 0 {
@@ -506,7 +636,7 @@ impl ShadowPass {
         let key_on = lit && key != Vec3::ZERO;
         let size = st.size.clamp(256, 4096);
         if size != self.size || count != self.count {
-            let (m, v, lv) = make_map(ctx.device, size, (count + 1 + SPOT_SLOTS) as u32);
+            let (m, v, lv) = make_map(ctx.device, size, (count + 1) as u32);
             self.map = m;
             self.map_view = v;
             self.layer_views = lv;
@@ -515,8 +645,8 @@ impl ShadowPass {
             for l in &mut self.layers {
                 l.valid = false;
             }
-            for s in &mut self.spots {
-                s.drawn = false;
+            for t in &mut self.local_tiles {
+                t.drawn = false;
             }
         }
         self.cascade_batches.resize_with(count + 1 + SPOT_SLOTS, Vec::new);
@@ -602,38 +732,93 @@ impl ShadowPass {
             }
         }
 
-        // ---- lamp shadows: refresh one slot per frame in rotation, plus any slot that has never been drawn
-        let layer_scale = SPOT_RES.min(size) as f32 / size as f32;
-        self.spot_cursor = (self.spot_cursor + 1) % SPOT_SLOTS as u32;
-        for si in 0..SPOT_SLOTS {
-            let slot = self.spots[si];
-            let Some(_) = slot.key else { continue };
-            let Some(l) = ctx.frame.lights.get(slot.light_index) else { continue };
-            let crate::types::LightKind::Spot { dir, outer, .. } = l.kind else { continue };
-            if slot.drawn && self.spot_cursor as usize != si && !skin_force {
+        // ---- local shadow atlas tiles: spots use one tile, points use six contiguous cube-face tiles.
+        let mut expected: [Option<(TileKey, usize)>; LOCAL_SHADOW_TILES] = [None; LOCAL_SHADOW_TILES];
+        for sel in &self.selected {
+            let Some(l) = ctx.frame.lights.get(sel.light_index) else { continue };
+            let key_pos = light_key(l);
+            match l.kind {
+                crate::types::LightKind::Spot { .. } => {
+                    if let Some(slot) = expected.get_mut(sel.base_tile as usize) {
+                        *slot = Some((TileKey { pos: key_pos, face: 0 }, sel.light_index));
+                    }
+                }
+                crate::types::LightKind::Point => {
+                    for face in 0..LOCAL_POINT_FACES {
+                        if let Some(slot) = expected.get_mut(sel.base_tile as usize + face) {
+                            *slot = Some((TileKey { pos: key_pos, face: face as u8 }, sel.light_index));
+                        }
+                    }
+                }
+            }
+        }
+        for (ti, tile) in self.local_tiles.iter_mut().enumerate() {
+            match expected[ti] {
+                Some((key, light_index)) => {
+                    if tile.key != Some(key) || tile.light_index != light_index {
+                        tile.key = Some(key);
+                        tile.light_index = light_index;
+                        tile.drawn = false;
+                        tile.last_frame = 0;
+                    }
+                }
+                None => {
+                    tile.key = None;
+                    tile.drawn = false;
+                }
+            }
+        }
+
+        // Immediate refresh for newly selected/changed tiles (and every tile while skinned casters animate);
+        // steady-state tiles refresh round-robin within a small per-frame budget.
+        let mut to_refresh = [false; LOCAL_SHADOW_TILES];
+        for (ti, tile) in self.local_tiles.iter().enumerate() {
+            if tile.key.is_some() && (!tile.drawn || skin_force) {
+                to_refresh[ti] = true;
+            }
+        }
+        let mut budget = LOCAL_REFRESH_BUDGET;
+        let start = self.tile_cursor as usize % LOCAL_SHADOW_TILES;
+        for off in 0..LOCAL_SHADOW_TILES {
+            if budget == 0 {
+                break;
+            }
+            let ti = (start + off) % LOCAL_SHADOW_TILES;
+            let tile = &self.local_tiles[ti];
+            if to_refresh[ti] || tile.key.is_none() {
                 continue;
             }
-            let d = dir.normalize_or_zero();
-            let up = if d.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
-            let half = (outer + 0.04).clamp(0.1, 1.4);
+            if frame_no.wrapping_sub(tile.last_frame) >= LOCAL_REFRESH_PERIOD {
+                to_refresh[ti] = true;
+                budget -= 1;
+            }
+        }
+        self.tile_cursor = (self.tile_cursor + 1) % LOCAL_SHADOW_TILES as u32;
+        for ti in 0..LOCAL_SHADOW_TILES {
+            if !to_refresh[ti] {
+                continue;
+            }
+            let tile = self.local_tiles[ti];
+            let Some(key) = tile.key else { continue };
+            let Some(l) = ctx.frame.lights.get(tile.light_index) else { continue };
+            let Some((vp, texel_at_1m)) = local_tile_projection(l, key.face) else { continue };
             let far = l.radius.max(SPOT_NEAR * 4.0);
-            let vp = spot_projection(half, SPOT_NEAR, far) * crate::math::look_at_rh(l.pos, l.pos + d, up);
-            let tex_layer = (count + 1 + si) as f32;
-            let texel_at_1m = 2.0 * half.tan() / SPOT_RES.min(size) as f32;
-            self.spots[si].view_proj = vp;
-            self.spots[si].params = Vec4::new(tex_layer, layer_scale, texel_at_1m, SPOT_NEAR * far / (far - SPOT_NEAR));
-            self.spots[si].drawn = true;
-            ctx.cull.cull_sort_batch(ctx.frame.instances, ctx.pool, &caster_view(Frustum::from_view_proj(&vp), 0.6), &mut self.cascade_batches[count + 1 + si]);
-            ctx.queue.write_buffer(&self.layer_buf, (count + 1 + si) as u64 * LAYER_STRIDE, bytemuck::bytes_of(&vp));
-            self.refreshed[count + 1 + si] = true;
+            let params = Vec4::new(ti as f32, LOCAL_TILE_SCALE, texel_at_1m, SPOT_NEAR * far / (far - SPOT_NEAR));
+            self.local_tiles[ti].view_proj = vp;
+            self.local_tiles[ti].params = params;
+            self.local_tiles[ti].drawn = true;
+            self.local_tiles[ti].last_frame = frame_no;
+            ctx.cull.cull_sort_batch(ctx.frame.instances, ctx.pool, &caster_view(Frustum::from_view_proj(&vp), 0.6), &mut self.cascade_batches[count + 1 + ti]);
+            ctx.queue.write_buffer(&self.layer_buf, (count + 1 + ti) as u64 * LAYER_STRIDE, bytemuck::bytes_of(&vp));
+            self.refreshed[count + 1 + ti] = true;
             self.layers_drawn += 1;
         }
 
         let mut u = Self::off_uniform();
-        for si in 0..SPOT_SLOTS {
-            if self.spots[si].key.is_some() && self.spots[si].drawn {
-                u.spot_view_proj[si] = self.spots[si].view_proj;
-                u.spot_params[si] = self.spots[si].params;
+        for ti in 0..LOCAL_SHADOW_TILES {
+            if self.local_tiles[ti].key.is_some() && self.local_tiles[ti].drawn {
+                u.spot_view_proj[ti] = self.local_tiles[ti].view_proj;
+                u.spot_params[ti] = self.local_tiles[ti].params;
             }
         }
         if !key_on {
@@ -659,15 +844,21 @@ impl ShadowPass {
         ctx.queue.write_buffer(&self.layer_buf, count as u64 * LAYER_STRIDE, bytemuck::bytes_of(&w.view_proj));
     }
 
-    /// Frame step 2 (GPU): redraw the layers that were refreshed this frame (including skinned casters).
+    /// Frame step 2 (GPU): redraw the cascade/world layers and local atlas tiles refreshed this frame
+    /// (including skinned casters).
     pub fn record(&mut self, ctx: &mut PassCtx, enc: &mut wgpu::CommandEncoder) {
-        for i in 0..self.cascade_batches.len() {
+        let count = self.count;
+        // ---- key-light near cascades + world layer (Depth32Float array, cleared whole layer)
+        for i in 0..=count {
+            if i >= self.cascade_batches.len() || i >= self.layer_views.len() {
+                continue;
+            }
             let batches = &self.cascade_batches[i];
             let has_regular = !batches.is_empty();
             let has_skin = ctx.skinning.active
                 && ctx.skinning.cast_shadow_any
                 && self.refreshed.get(i).copied().unwrap_or(false);
-            if (!has_regular && !has_skin) || i >= self.layer_views.len() {
+            if !has_regular && !has_skin {
                 continue;
             }
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -682,11 +873,6 @@ impl ShadowPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if i > self.count {
-                // Lamp layer: only the top-left SPOT_RES square is used.
-                let r = SPOT_RES.min(self.size) as f32;
-                pass.set_viewport(0.0, 0.0, r, r, 0.0, 1.0);
-            }
             pass.set_bind_group(0, ctx.frame_bg, &[]);
             pass.set_bind_group(3, &self.layer_bgs[i], &[]);
             if has_regular {
@@ -712,6 +898,106 @@ impl ShadowPass {
                             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                                 buffer: &self.layer_buf,
                                 offset: i as u64 * LAYER_STRIDE,
+                                size: wgpu::BufferSize::new(64),
+                            }),
+                        },
+                        wgpu::BindGroupEntry { binding: 1, resource: ctx.skinning.instance_buffer().as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: ctx.skinning.bone_curr_buffer().as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: ctx.skinning.bone_prev_buffer().as_entire_binding() },
+                    ],
+                });
+                pass.set_bind_group(3, &skin_bg, &[]);
+                for variant in MaterialVariant::ALL {
+                    if !ctx.skinning.has_variant(variant) {
+                        continue;
+                    }
+                    pass.set_pipeline(&self.skinned_pipelines[variant as usize]);
+                    if variant.is_cutout() {
+                        pass.set_bind_group(2, ctx.material_bg, &[]);
+                    }
+                    draw_skinned(&mut pass, ctx.skinning, variant, true, &mut ctx.counters);
+                }
+            }
+        }
+
+        // ---- local shadow atlas tiles (one 2048x2048 depth texture, 4x4 grid of 512px tiles)
+        let base = count + 1;
+        let any_tile = (0..LOCAL_SHADOW_TILES).any(|ti| self.refreshed.get(base + ti).copied().unwrap_or(false));
+        if !any_tile {
+            return;
+        }
+        if !self.atlas_cleared {
+            // Reverse-Z clear: an empty pass clears the whole atlas once before the first tile update.
+            let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("local shadow atlas initial clear"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.local_atlas_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            self.atlas_cleared = true;
+        }
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("local shadow atlas"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.local_atlas_view,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        for ti in 0..LOCAL_SHADOW_TILES {
+            if !self.refreshed.get(base + ti).copied().unwrap_or(false) {
+                continue;
+            }
+            let col = ti as u32 % LOCAL_ATLAS_GRID;
+            let row = ti as u32 / LOCAL_ATLAS_GRID;
+            let x = col * LOCAL_TILE_RES;
+            let y = row * LOCAL_TILE_RES;
+            pass.set_viewport(x as f32, y as f32, LOCAL_TILE_RES as f32, LOCAL_TILE_RES as f32, 0.0, 1.0);
+            pass.set_scissor_rect(x, y, LOCAL_TILE_RES, LOCAL_TILE_RES);
+            // Clear only this tile to reverse-Z 0 before drawing its casters.
+            pass.set_pipeline(&self.clear_pipeline);
+            pass.draw(0..3, 0..1);
+            let batches = &self.cascade_batches[base + ti];
+            let has_regular = !batches.is_empty();
+            let has_skin = ctx.skinning.active && ctx.skinning.cast_shadow_any;
+            if !has_regular && !has_skin {
+                continue;
+            }
+            pass.set_bind_group(0, ctx.frame_bg, &[]);
+            pass.set_bind_group(3, &self.layer_bgs[base + ti], &[]);
+            if has_regular {
+                for variant in MaterialVariant::ALL {
+                    let slice = batches_for_variant(batches, variant);
+                    if slice.is_empty() {
+                        continue;
+                    }
+                    pass.set_pipeline(&self.pipelines[variant as usize]);
+                    if variant.is_cutout() {
+                        pass.set_bind_group(2, ctx.material_bg, &[]);
+                    }
+                    draw_batches(&mut pass, ctx.pool, slice, &mut ctx.counters);
+                }
+            }
+            if has_skin {
+                let skin_bg = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("shadow skinned tile"),
+                    layout: &self.skin_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.layer_buf,
+                                offset: (base + ti) as u64 * LAYER_STRIDE,
                                 size: wgpu::BufferSize::new(64),
                             }),
                         },
@@ -835,6 +1121,39 @@ mod tests {
         }
         let w = &layers[WORLD_SLOT];
         assert!(world_layer_due(w.valid, w.last_frame, 101, w.center, w.radius, w.center, w.radius), "reset must refresh world shadows");
+    }
+
+    #[test]
+    fn local_shadow_atlas_geometry_and_point_faces_are_consistent() {
+        assert_eq!(LOCAL_ATLAS_SIZE, 2048);
+        assert_eq!(LOCAL_SHADOW_TILES, LOCAL_ATLAS_GRID as usize * LOCAL_ATLAS_GRID as usize);
+        assert!((LOCAL_TILE_SCALE - 0.25).abs() < 1e-6);
+        let l = crate::types::Light::point(Vec3::new(2.0, 3.0, -4.0), [1.0; 3], 1.0, 12.0);
+        let mut dirs = Vec::new();
+        for face in 0..LOCAL_POINT_FACES as u8 {
+            let (d, up) = point_face_basis(face);
+            assert!((d.length() - 1.0).abs() < 1e-6 && d.dot(up).abs() < 1e-6);
+            dirs.push(d);
+            let (vp, texel) = local_tile_projection(&l, face).expect("point face projection");
+            assert!(texel > 0.0 && texel.is_finite());
+            // A point along the face axis 5 m from the light lands in the tile centre and stays reverse-Z.
+            let p = vp.project_point3(l.pos + d * 5.0);
+            assert!(p.x.abs() < 1e-3 && p.y.abs() < 1e-3, "face {face} centre {:?}", p);
+            assert!(p.z > 0.0 && p.z < 1.0, "face {face} depth {}", p.z);
+            let near = vp.project_point3(l.pos + d * SPOT_NEAR).z;
+            assert!(near > p.z, "reverse-Z: nearer to the lamp has larger depth");
+        }
+        // Six faces point in six distinct axis directions (+X, -X, +Y, -Y, +Z, -Z).
+        for i in 0..dirs.len() {
+            for j in 0..dirs.len() {
+                if i != j {
+                    assert!((dirs[i] - dirs[j]).length() > 1.0, "faces {i}/{j} duplicate a direction");
+                }
+            }
+        }
+        let mut spot = crate::types::Light::spot(Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0), 0.3, 0.7, [1.0; 3], 1.0, 10.0);
+        spot.casts_shadow = true;
+        assert!(local_tile_projection(&spot, 0).is_some());
     }
 
     #[test]

@@ -12,7 +12,7 @@ use crate::culling::{CullContext, CullView, DrawBatch};
 use crate::globals::{GlobalsGpu, GlobalsInput, HistoryMatrices};
 use crate::gpu::Gpu;
 use crate::layouts::BindLayouts;
-use crate::passes::{self, clouds::CloudsPass, clusters::ClusterPass, decals::DecalsPass, forward::ForwardPass, grass::GrassPass, gtao::GtaoPass, impostor::ImpostorPass, particles::ParticlesPass, post::PostPass, prepass::PrepassPass, shafts::ShaftsPass, shadows::ShadowPass, sky::SkyPass, ssr::SsrPass, taa::TaaPass, tracks::TracksPass, trails::TrailPass, ui::UiPass, water::WaterPass, weather::WeatherPass, Counters, PassCtx, PrepareCtx};
+use crate::passes::{self, clouds::CloudsPass, clusters::ClusterPass, decals::DecalsPass, forward::ForwardPass, grass::GrassPass, gtao::GtaoPass, impostor::ImpostorPass, particles::ParticlesPass, post::PostPass, prepass::PrepassPass, shafts::ShaftsPass, shadows::ShadowPass, sky::SkyPass, ssr::SsrPass, taa::TaaPass, tracks::TracksPass, trails::TrailPass, ui::UiPass, volumetric_fog::VolumetricFogPass, water::WaterPass, weather::WeatherPass, Counters, PassCtx, PrepareCtx};
 use crate::weather::{GroundTrackStamp, WeatherState, MAX_SHELTER_BOXES};
 use crate::resources::{MaterialTable, MeshPool};
 use crate::skinning::{SkinnedGpu, SkinnedInstance, SkinnedMeshData, SkinnedMeshId, TrailRibbon};
@@ -88,6 +88,7 @@ pub struct Renderer {
     lighting_focus: Option<glam::Vec3>,
     clouds: CloudsPass,    // [8]
     shafts: ShaftsPass,    // [8b] wave 6: half-res volumetric sun light shafts after clouds, before TAA
+    volumetric_fog: VolumetricFogPass, // [8b2] 3D volumetric froxel fog after clouds/shafts, before Hi-Z/SSR
     taa: TaaPass,          // [9] moved up: resolve now runs BEFORE transparents (docs/WAVE3.md section 7)
     decals: DecalsPass,    // [10a]
     particles: ParticlesPass, // [10b]
@@ -157,6 +158,7 @@ impl Renderer {
         clouds.resize(&device, targets.render_size); // match the real initial size (not just a later rescale)
         let mut shafts = ShaftsPass::new(&device, &layouts);
         shafts.resize(&device, targets.render_size);
+        let volumetric_fog = VolumetricFogPass::new(&device, &layouts);
         let decals = DecalsPass::new(&device, &layouts);
         let particles = ParticlesPass::new(&device, &layouts);
         let weather_pass = WeatherPass::new(&device, &layouts);
@@ -201,6 +203,7 @@ impl Renderer {
             lighting_focus: None,
             clouds,
             shafts,
+            volumetric_fog,
             decals,
             particles,
             weather_pass,
@@ -270,7 +273,7 @@ impl Renderer {
                 e(9, R::TextureView(&self.sky.aerial)),
                 e(10, R::TextureView(depth)),
                 e(11, R::TextureView(&self.gi.view)),
-                e(12, R::TextureView(self.tracks.track_view())),
+                e(12, R::TextureView(&self.shadows.local_atlas_view)),
             ],
         })
     }
@@ -428,6 +431,8 @@ impl Renderer {
         self.exposure.reset();
         self.post.reset_metering();
         self.taa.reset();
+        self.ssr.reset();
+        self.volumetric_fog.reset();
         self.history = None;
     }
 
@@ -445,6 +450,10 @@ impl Renderer {
     }
     pub fn output_size(&self) -> (u32, u32) {
         self.output_size
+    }
+    /// Shared reverse-Z Hi-Z depth pyramid (built each frame when SSR is enabled).
+    pub fn hiz(&self) -> &crate::passes::hiz::HiZPyramid {
+        self.ssr.hiz()
     }
     pub fn render_size(&self) -> (u32, u32) {
         self.targets.render_size
@@ -566,7 +575,7 @@ impl Renderer {
         let total = self.timer.last_gpu_total?;
         let mut pixel = 0.0;
         for (n, ms) in &self.timer.last_gpu {
-            let scales = matches!(*n, pass_names::PREPASS | pass_names::GTAO | pass_names::FORWARD | pass_names::GRASS | pass_names::IMPOSTORS | pass_names::SKY | pass_names::CLOUDS | pass_names::SSR | pass_names::TRANSPARENT)
+            let scales = matches!(*n, pass_names::PREPASS | pass_names::GTAO | pass_names::FORWARD | pass_names::GRASS | pass_names::IMPOSTORS | pass_names::SKY | pass_names::CLOUDS | pass_names::HIZ | pass_names::SSR | pass_names::TRANSPARENT)
                 || (*n == pass_names::TAA && s.upscaler == crate::settings::Upscaler::Spatial);
             if scales {
                 pixel += *ms;
@@ -580,6 +589,7 @@ impl Renderer {
         self.gtao.resize(&self.device, self.targets.render_size);
         self.clouds.resize(&self.device, self.targets.render_size);
         self.shafts.resize(&self.device, self.targets.render_size);
+        self.ssr.reset_targets();
         self.history = None;
     }
 
@@ -806,7 +816,7 @@ impl Renderer {
             // [7a] GPU toroidal Bézier grass (wave 5): after opaque forward, writes HDR + depth + velocity.
             if let Some(gbg) = grass_lighting_bg.as_ref() {
                 let s = self.timer.begin(&mut enc, pass_names::GRASS);
-                self.grass.record(&mut ctx, &mut enc, gbg);
+                self.grass.record(&mut ctx, &mut enc, gbg, self.tracks.track_view());
                 self.timer.end(&mut enc, s);
             }
             // [7a2] Hemisphere octahedral impostors (wave 5): after grass and before water/sky/TAA.
@@ -834,6 +844,19 @@ impl Renderer {
                     let s = self.timer.begin(&mut enc, pass_names::SHAFTS);
                     self.shafts.record(&mut ctx, &mut enc, &self.shadows.map_view, &self.shadows.uniform);
                     self.timer.end(&mut enc, s);
+                    // [8b2] 3D volumetric froxel fog (3D local light cones/shadows in rain/mist) before Hi-Z/SSR.
+                    let s = self.timer.begin(&mut enc, pass_names::VOLUMETRIC_FOG);
+                    self.volumetric_fog.record(
+                        &mut ctx,
+                        &mut enc,
+                        &self.shadows.map_view,
+                        &self.shadows.local_atlas_view,
+                        &self.shadows.sampler,
+                        &self.shadows.uniform,
+                        &self.clusters.light_buffer,
+                        &self.clusters.cluster_buffer,
+                    );
+                    self.timer.end(&mut enc, s);
                 }
             }
             // [8c] wave 7 W7-1A: additive/emissive ribbon trails into HDR scene colour before TAA/bloom.
@@ -842,10 +865,13 @@ impl Renderer {
                 self.trails.record(&mut ctx, &mut enc);
                 self.timer.end(&mut enc, s);
             }
-            // [8d] W8-4A screen-space reflections: copy scene_color, half-res raymarch against depth +
-            // forward normal/roughness, additive composite into scene_color; runs right before TAA so the
-            // resolved reflections are temporally filtered and fed to bloom/post.
+            // [8d] W9-B1 reverse-Z Hi-Z screen-space reflections: build the shared depth pyramid, copy
+            // scene_color, trace at full render resolution through Hi-Z, temporally reproject with the
+            // velocity buffer, and additive-composite with a roughness-adaptive filter right before TAA.
             if debug_scene && settings.ssr_quality != crate::settings::Level::Off {
+                let s = self.timer.begin(&mut enc, pass_names::HIZ);
+                self.ssr.record_hiz(&mut ctx, &mut enc);
+                self.timer.end(&mut enc, s);
                 let s = self.timer.begin(&mut enc, pass_names::SSR);
                 self.ssr.record(&mut ctx, &mut enc);
                 self.timer.end(&mut enc, s);
@@ -1180,6 +1206,7 @@ mod tests {
         settings.post.tonemapper = Tonemapper::Neutral;
         settings.contact_shadows = Level::Off;
         settings.gtao_quality = Level::Off;
+        settings.volumetric_fog_quality = Level::Off;
         settings.shadows.cascades = 0;
         settings.debug_view = debug_view;
         settings

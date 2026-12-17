@@ -31,11 +31,13 @@ pub mod pass_names {
     pub const SKY: &str = "sky_fog";
     pub const CLOUDS: &str = "clouds";
     pub const SHAFTS: &str = "shafts";
+    pub const VOLUMETRIC_FOG: &str = "volumetric_fog";
     pub const TRANSPARENT: &str = "transparent";
     pub const WEATHER: &str = "weather";
     pub const TRACKS: &str = "tracks";
     pub const TRAILS: &str = "trails"; // W7-1A blade/claw ribbon trails
-    pub const SSR: &str = "ssr"; // W8-4A screen-space reflections
+    pub const HIZ: &str = "hiz"; // W9-B1 reverse-Z Hi-Z depth pyramid
+    pub const SSR: &str = "ssr"; // W8-4A/W9-B1 Hi-Z screen-space reflections
     pub const TAA: &str = "taa";
     pub const BLOOM: &str = "bloom_meter";
     pub const POST: &str = "post";

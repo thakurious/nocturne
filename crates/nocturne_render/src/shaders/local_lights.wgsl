@@ -23,7 +23,11 @@ fn eval_one_light(l: GpuLight, world_pos: vec3f, n: vec3f, v: vec3f, s: Surface)
     }
     if (atten <= 0.0) { return vec3f(0.0); }
     if (l.spot_params.y >= 0.0) {
-        atten = atten * spot_shadow(u32(l.spot_params.y), world_pos, s.ng, ldir);
+        if (l.color_kind.w > 0.5) {
+            atten = atten * spot_shadow(u32(l.spot_params.y), world_pos, s.ng, ldir);
+        } else {
+            atten = atten * point_shadow(u32(l.spot_params.y), l.pos_radius.xyz, world_pos, s.ng, ldir);
+        }
         if (atten <= 0.0) { return vec3f(0.0); }
     }
     return brdf_cos(n, v, ldir, s) * l.color_kind.xyz * atten;

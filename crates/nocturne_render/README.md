@@ -110,7 +110,7 @@ Group 1 (`shaders/lighting_bindings.wgsl`, fragment):
 ```wgsl
 @group(1) @binding(0) var shadow_map: texture_depth_2d_array;     // passes/shadows.rs   (stub 1x1x1)
 @group(1) @binding(1) var shadow_samp: sampler_comparison;        // GreaterEqual (reverse-Z)
-@group(1) @binding(2) var<uniform> shadow: ShadowData;            // view_proj[4], splits, params(x cascades, y texel, z bias, w normal bias)
+@group(1) @binding(2) var<uniform> shadow: ShadowData;            // cascades/world maps + 16 local-atlas tile matrices/params
 @group(1) @binding(3) var<storage, read> light_buf: LightBuffer;  // passes/clusters.rs: count + array<GpuLight> (cap 256 buffer, 64 used)
 @group(1) @binding(4) var<storage, read> clusters: ClusterBuffer; // dims + data: array<u32>  (stub)
 @group(1) @binding(5) var ao_tex: texture_2d<f32>;                // passes/gtao.rs R8Unorm, render res (stub 1x1 white)
@@ -120,8 +120,10 @@ Group 1 (`shaders/lighting_bindings.wgsl`, fragment):
 @group(1) @binding(9) var aerial_lut: texture_3d<f32>;
 @group(1) @binding(10) var prepass_depth: texture_depth_2d;
 @group(1) @binding(11) var gi_probes: texture_3d<f32>;
-@group(1) @binding(12) var grass_tracks: texture_2d<f32>;          // W6-4 toroidal track map (vertex+fragment for grass crushing)
+@group(1) @binding(12) var local_shadow_atlas: texture_depth_2d;  // W9-B2 2048x2048 4x4 tile local shadow atlas
 ```
+Grass's toroidal track map moved to the grass pass's private group 3 binding 4 so sampled textures per
+fragment stage stay within the 16-texture limit.
 Group 2 (`shaders/material_textures.wgsl`): `tex_albedo` (Bc7 sRGB or Rgba8UnormSrgb), `tex_normal` (Bc5 or Rgba8, xy only), `tex_orm` (Bc7 or Rgba8) as
 `texture_2d_array<f32>` at bindings 0-2, `mat_samp` at 3 (trilinear, anisotropy and mip clamp from `RenderSettings::anisotropy` / `texture_detail`),
 `MK: MatKnobs` uniform at 4 (`RenderSettings::material`: detail, macro variation, dust, skirt, ablation bits; 64 B written every frame),
@@ -173,7 +175,7 @@ Output: whatever format the caller passes (offscreen = `Rgba8UnormSrgb`). Post/U
 2. `shadows.prepare` (CPU: cascade fit + per-cascade cull appended to the shared arena) then `shadows.record`
 3. `prepass.record`   4. `gtao.record`   5. `clusters.record` (GPU part)   6. `sky.update_luts`
 7. `forward.record` (depth-EQUAL against the prepass; depth is bit-identical because both use `instance_position` + `@invariant`)
-8. `sky.record` (sky where depth==0, fog over geometry) then `clouds.record` (depth early-out) then `shafts.record` (volumetric sun shafts, additive HDR)   8c. `trails.record` (W7-1A ribbons)   8d. `ssr.record` (W8-4A screen-space reflections: half-res compute raymarch + additive composite into `hdr[0]`, before TAA; skipped at `ssr_quality == Off` or non-Lit debug views)
+8. `sky.record` (sky where depth==0, fog over geometry) then `clouds.record` (depth early-out) then `shafts.record` (volumetric sun shafts, additive HDR) then `volumetric_fog.record` (W9-B2 3D froxel fog inject + integrate + fullscreen apply into `hdr[0]`, timed as `volumetric_fog`; after clouds/shafts and before Hi-Z/SSR)   8c. `trails.record` (W7-1A ribbons)   8d. `ssr.record_hiz` (W9-B1 reverse-Z Hi-Z depth pyramid, timed as `hiz`) then `ssr.record` (full-res Hi-Z trace + temporal reprojection + clamped replace composite into `hdr[0]`, timed as `ssr`; before TAA; skipped at `ssr_quality == Off` or non-Lit debug views)
 9. transparents after TAA: decals, particles (lines + sprites), weather precipitation (skipped when dry)   10. `taa.record` runs immediately before transparents (the resolve reads `hdr[0]` including SSR)   11. `post.record` -> target   12. `ui.record` on the target at output resolution
 Sky/clouds/shafts/particles are skipped for non-Lit debug views. Shafts are also skipped when `volumetric_fog_quality == Off`, at night (`G.exposure.w <= 0.02`), when the sun is below the horizon (`G.celestial_sun.y <= 0.01`) or when shadows are disabled. Every pass is wrapped by `timer.begin/end` (CPU encode time + GPU timestamp pair), stable names in `timing::pass_names`.
 
@@ -201,7 +203,7 @@ TODO(post engineer): AgX/tuned display transform; the current curve is neutral-i
 ## 7. RenderSettings (settings.rs) and what each preset does
 `render_scale, shadows{size,cascades,distance}, gtao_quality, taa, bloom, clouds_quality, fog_quality, ssr, sharpen, max_lights, grass_density, vsync,
 viewmodel_fov_deg, debug_view, lod_bias, parallax_quality(0/1/2), anisotropy, texture_detail, contact_shadows, gi_quality, volumetric_fog_quality, ssr_quality`.
-Consumed today: render_scale, max_lights, viewmodel_fov_deg, debug_view, lod_bias, parallax_quality, anisotropy, texture_detail, taa (jitter gate), fog_quality (fog on/off), volumetric_fog_quality (half-res sun shafts: Off / Low 12 / Medium 16 / High 24 steps),
+Consumed today: render_scale, max_lights, viewmodel_fov_deg, debug_view, lod_bias, parallax_quality, anisotropy, texture_detail, taa (jitter gate), fog_quality (fog on/off), volumetric_fog_quality (half-res sun shafts + 3D froxel fog: Off / Low 96x54x32 / Medium 128x72x48 / High 160x90x64 / Ultra 160x90x96),
 vsync (by the app). Present but unused (their passes come later): shadows.*, gtao_quality, bloom, clouds_quality, ssr*, sharpen, grass_density, contact_shadows, gi_quality.
 
 | | Low | Medium | High | Ultra |
@@ -210,7 +212,7 @@ vsync (by the app). Present but unused (their passes come later): shadows.*, gta
 | sharpen / drs_min_scale | 0.5 / 0.60 | 0.38 / 0.60 | 0.36 / 0.65 | 0.20 / 0.85 |
 | lod_bias / parallax / aniso / texture_detail | 0.6 / off / 4x / -1 mip | 0.85 / offset / 8x / full | 1.0 / POM / 16x / full | 1.4 / POM / 16x / full |
 | shadows | 1024 x2 @80 m | 2048 x3 @110 | 2048 x4 @150 | 4096 x4 @220 |
-| gtao, contact, gi, vol fog, ssr | off | low, off, off, low, off | medium, low, low, medium, low | high, high, medium, high, high |
+| gtao, contact, gi, vol fog, ssr | off | low, off, off, low, off | medium, low, low, high, low | high, high, medium, ultra, high |
 
 Debug views (keys 0-8 in the game): lit, albedo, normals (shading), roughness, metallic, depth, velocity, ao, batch id.
 
@@ -638,3 +640,105 @@ identical constants (`g = 0.75 / -0.25`, back weight `0.35`, `powder(sigma_t * 0
   magenta/cyan neon signs with >2.5x chroma boost vs dry matte floor, `ssr` pass recorded, 0 wgpu errors).
 - **Measured GPU cost:** `ssr` pass = 0.52 ms average at 1920x1200 High (1536x960 render resolution) on the
   Intel LNL integrated GPU (budget < 0.8 ms), 0 wgpu validation errors.
+
+## W9-B1: Reverse-Z Hi-Z depth pyramid + crisp roughness-gated Hi-Z SSR + environment fallback
+
+- **Shared Hi-Z pyramid (`src/passes/hiz.rs`, `src/shaders/hiz.wgsl`, registered in `shader.rs`):**
+  `passes::hiz::HiZPyramid` builds an `R32Float` mip chain (mip 0 full-res copy of reverse-Z scene depth,
+  then conservative 2x2 MAX reductions; 6–8 mips down to at most 16x16) each frame when SSR is enabled.
+  Hardware floor mip dimensions are matched (`mip_sizes_for`), and odd-dimension extra border texels are
+  folded into the last coarse cell so no near occluder is dropped. Exposed through `HiZPyramid::{record,
+  view, texture, mip_sizes, mip_count, generation}` and `Renderer::hiz()` for future occlusion / volumetric
+  fog / contact-shadow reuse. Timed as `hiz` (`pass_names::HIZ`).
+- **Hi-Z SSR (`src/passes/ssr.rs`, `src/shaders/ssr.wgsl`):**
+  `cs_ssr_trace` runs at full render resolution: rays start at mip 0 and step up on clear cells / descend on
+  intersections with affine reverse-Z screen depth, exact reverse-Z thickness in linear camera metres,
+  backface and self-hit rejection, HDR soft-knee clamp, and iteration caps of 20/28/40/56 (High uses 40 at
+  its 0.80 temporal-upscale render scale; native-scale Ultra uses 56). Roughness is hard-cut above 0.32 and
+  low-gloss damp pixels get a short budget. Hits replace forward ambient specular using the analytic DFG
+  estimate (no double counting); misses write zero delta (W9-B2 polish: forward's true ambient specular is
+  left untouched — see the W9-B2 correction below). `cs_ssr_temporal` reprojects via the velocity buffer with 5-tap
+  neighbourhood clamping into a ping-pong `Rgba16Float` history (exposure-ratio rescaled, reset on camera
+  cuts/resizes). The composite pass replaces `hdr[0]` from the pre-SSR `ssr_src` copy with a clamped
+  `scene + delta` result and a roughness-adaptive 3x3 normal/depth-aware bilateral filter: 0 blur for mirror
+  puddles (`roughness < 0.08`), narrow blur scaling with roughness on damp surfaces (`c.a > 0.01`), and
+  strict cutoff above 0.32. Bind groups are cached by target view identity / generation.
+- **Sharp puddle vs damp asphalt (`src/shaders/material_textures.wgsl` `eval_weather_tracks`):** puddle mask
+  uses low+medium frequency warped gradient fBm with a narrow anti-aliased shoreline; inside puddles
+  roughness is 0.032–0.068 with flattened water-plane normal and subtle concentric rain ripples; outside,
+  damp porous albedo keeps granular normals and settles to ~0.28–0.44 roughness (never plastic mirror).
+- **Tests (`tests/hiz_ssr.rs`):** odd-resolution Hi-Z chain verified texel-exact against the CPU maximum
+  reduction (321x201); night wet-street calibration capture + puddle/damp split capture written to
+  `/data/nocturne-scratch/w9-city-b1/ssr_calibration_night.png` and `ssr_calibration_split.png` asserting 0
+  wgpu errors, chroma/edge contrast and no confetti/dark voids; measured High preset (1536x960 render)
+  `hiz` ~0.21 ms + `ssr` ~1.2 ms = ~1.4 ms total (budget <= 1.8 ms) on Intel LNL.
+
+## W9-B2: SSR visual polish + 16-tile local shadow atlas + 3D volumetric froxel fog
+
+### Part A — Hi-Z SSR calibration fixes (`src/shaders/ssr.wgsl`, `tests/hiz_ssr.rs`)
+
+- **Dielectric water Fresnel:** `f0 = mix(0.02, 0.05, gloss)` replaces the old `mix(0.04, 0.30, gloss)` chrome
+  metal reflectance; Schlick grazing still rises naturally to 1.0 on shallow puddles without silver overhead rims.
+- **No miss fallback:** the boosted `ambient_est * 1.10 + cube_r * 0.30 + glow` silver fallback is removed. SSR
+  misses (`!hit`) write `vec3f(0.0)` delta, leaving `forward.wgsl`'s true ambient specular untouched at screen borders.
+- **No shoreline white rim:** the smooth roughness weight ramp reaches 0 well before `rough_cut` (`1 - smoothstep(0.06, 0.24, rough)`),
+  so damp-to-puddle borders fade cleanly without a 1 px bright outline.
+- **Conservative ambient-specular subtraction:** hit pixels replace at most
+  `min(ambient_est * fresnel * replace_w, scene_px * 0.45) * hit_fade`, so dark reflections dim only the specular
+  lobe and never crush the diffuse asphalt beneath to black. Calibration PNG:
+  `/data/nocturne-scratch/w9-city-b1/ssr_calibration_night.png` (zero silver edges, zero white outlines, zero black blocks).
+
+### Part B — 16-tile local shadow atlas (`src/passes/shadows.rs`, `shaders/shadow_sampling.wgsl`, `shaders/shadow_clear.wgsl`)
+
+- **Layout:** one `2048x2048` `Depth32Float` atlas partitioned into a `4x4` grid of `512x512` tiles, reverse-Z
+  (clear `0.0`, compare `GreaterEqual`). Spot lights with `casts_shadow` allocate 1 tile; point lights allocate
+  six contiguous cube-face tiles (`+X,-X,+Y,-Y,+Z,-Z`) for braziers/streetlights. Up to 16 spot or mixed
+  spot/point shadow casters coexist (e.g. 6 spots + 1 point brazier = 12 tiles).
+- **Selection & budget:** lights are ranked by intensity/proximity to the camera focus with conservative
+  camera-frustum sphere rejection. Newly selected/changed tiles refresh immediately; steady-state tiles refresh
+  round-robin at `LOCAL_REFRESH_BUDGET = 4` tiles/frame with `LOCAL_REFRESH_PERIOD = 8` (skinned casters force refresh).
+  Each refreshed tile is cleared in place with the depth-only `shadow_clear.wgsl` fullscreen pipeline writing
+  reverse-Z `0.0` inside its viewport/scissor rect, then draws its frustum-culled shadow batches.
+- **Sampling:** `shadow_sampling.wgsl` maps tile-local UVs through origin `(tile % 4, tile / 4) * tile_scale`
+  and runs a clean 4-tap rotated comparison PCF with distance-proportional normal bias and perspective depth-slope
+  bias. `spot_shadow` and `point_shadow` share the same `local_pcf`; `local_lights.wgsl` dispatches by light kind.
+  The atlas is exposed on lighting group 1 binding 12 as `texture_depth_2d` (grass track map moved to grass's
+  private group 3 binding 4 to stay within 16 sampled textures per stage). `SPOT_SLOTS` remains exported and all
+  existing shadow tests/callers stay compatible.
+- **Measured:** `shadows` pass 0.144 ms median at 1920x1200 High (1536x960 render) on Intel LNL (budget <= 0.6 ms),
+  and `volumetric_shadows` proves zero light bleed through a solid wall (signed mean channel delta < 0.001/255).
+
+### Part C — 3D volumetric froxel fog (`src/passes/volumetric_fog.rs`, `shaders/volumetric_fog.wgsl`)
+
+- **Quality grid:** driven by `RenderSettings::volumetric_fog_quality` (`Level::{Off, Low, Medium, High, Ultra}`);
+  frustum-aligned 3D `Rgba16Float` froxels at `96x54x32`, `128x72x48`, `160x90x64`, `160x90x96`, exponentially
+  spaced `0.5 m .. 110 m`. `QualityPreset::High` now selects `Level::High` and `Ultra` selects `Level::Ultra`.
+- **Pass 1 `cs_froxel_inject`:** per froxel, Halton(2,3,5) temporal-jittered world sample; density from
+  `Environment::fog_density` + weather mist/rain boost, exponential height falloff `exp(-y/38)` and gentle
+  drifting 3D value-noise wisps; in-scatter from the key sun/moon (HG phase `g = 0.45`, CSM cascade + world shadow
+  map), clustered local spot/point lights (cluster buffer + 16-tile local atlas shadow lookup so lamps carve true
+  3D cones and pillars/walls cut dark shadow wedges in air), and subtle ambient sky/urban fill (day-scaled).
+  Temporal reprojection with `prev_view_proj` blends 85% history / 15% current and resets out-of-frustum, on
+  camera cuts / `reset_history()` and on grid changes.
+- **Pass 2 `cs_froxel_integrate`:** one thread per `(x, y)` column integrates front-to-back over depth slices
+  with exact exponential slice thickness and Beer-Lambert transmittance, storing pre-exposed in-scattered
+  radiance (rgb) and transmittance (a) into a 3D volume.
+- **Pass 3 `fs_main` apply:** fullscreen trilinear lookup at `(uv, log_slice(view_depth))`, thresholded by scene
+  depth (sky uses far depth), blending `scene * T + in_scatter` with `Src = One, Dst = SrcAlpha` directly into
+  `hdr[0]` right after clouds/shafts and **before Hi-Z/SSR**, so wet puddles reflect the glowing fog cones too.
+  Timed under `pass_names::VOLUMETRIC_FOG = "volumetric_fog"`; Off skips with zero GPU work. Bind groups are cached
+  by resource view identity + internal volume generation; zero `unsafe`.
+- **Measured:** `volumetric_fog` 1.055 ms median at 1920x1200 High (1536x960 render) on Intel LNL (budget <= 1.4 ms).
+
+### Part D — Automated GPU calibration (`tests/volumetric_shadows.rs`)
+
+- Night rainy alley calibration scene: wet puddle road, concrete alley walls, 3 opaque shadow-blocking pillars,
+  6 shadowed overhead cyan/amber/magenta spot streetlamps, 1 shadowed point brazier, and rain mist. Captures
+  `/data/nocturne-scratch/w9-city-b2/volumetric_cones_and_shadows.png` and `shadow_leak_check.png`.
+- Assertions: 0 wgpu validation errors; cone brightness under a lamp axis is measurably above fog-off and dark
+  ambient air outside cones; LocalOnly pillar-shadow ground luminance is `< 0.15` of the lit side (measured 0.0);
+  solid-wall leak frame has signed mean channel delta `< 0.08 / 255` (measured < 0.001) and max channel diff <= 8
+  (dither noise only); 1920x1200 High timing scopes exist for `shadows`, `volumetric_fog`, `hiz`, `ssr` with median
+  budgets enforced. Verified full suite: 119 unit + 7 foliage + 5 headless + 3 hiz_ssr + 3 interior + 4 shader_stdlib
+  + 5 skinning + 2 ssr_and_night_sky + 3 volumetric_shadows + 31 water + 7 weather_tracks = 189 passed, 1 ignored
+  doc-test, 0 warnings, 0 unsafe.
