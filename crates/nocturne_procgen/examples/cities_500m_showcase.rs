@@ -13,12 +13,12 @@
 //! Writes 8 x 1920x1200 PNGs and 2 x 8.0 s 960x600 30 fps H.264 MP4s to `/data/nocturne-scratch/w7-cities/`.
 
 use glam::{Mat4, Quat, Vec2, Vec3, Vec3Swizzles};
-use nocturne_asset::{build_lods, load_glb_file, model_bounds, LodSettings};
+use nocturne_asset::{build_lods, load_glb_file, load_pbr_pack, load_png_file, model_bounds, LodSettings};
 use nocturne_core::{Aabb, Heightfield, MeshData, Obb, Rng, SurfaceKind, TextureData, TextureKind};
 use nocturne_physics::{CharacterController, CharacterState, PhysicsWorld};
 use nocturne_procgen::grammar::{
-    cyberpunk_metropolis_500m, fantasy_kingdom_500m, synthesize_city, EnterableInterior, MatSlot, SiteBlueprint,
-    SynthesizedCity, WaypointKind,
+    cyberpunk_metropolis_500m, fantasy_kingdom_500m, synthesize_city, EnterableInterior, MatSlot,
+    SignageAtlasLayout, SiteBlueprint, SynthesizedCity, WaypointKind,
 };
 use nocturne_procgen::interior::ColliderBox;
 use nocturne_procgen::meshkit::{prims, MeshExt};
@@ -27,19 +27,40 @@ use nocturne_procgen::texgen::{materials, TextureSet};
 use nocturne_render::*;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Instant;
 
-const OUT_DIR: &str = "/data/nocturne-scratch/w7-cities";
+const DEFAULT_OUT_DIR: &str = "/data/nocturne-scratch/w7-cities";
+const CYBER_PBR_ROOT: &str = "/data/nocturne-scratch/w9-city-b4/pbr";
+const SIGNAGE_DIR: &str = "/data/nocturne-scratch/w9-city-b4/signage";
 const PNG_W: u32 = 1920;
 const PNG_H: u32 = 1200;
-const VID_W: u32 = 960;
-const VID_H: u32 = 600;
+const VID_W: u32 = 1280;
+const VID_H: u32 = 800;
 const VID_FRAMES: usize = 240;
 const VID_FPS: usize = 30;
 
 const CYBER_SEED: u64 = 0xC1BE_2026;
 const FANTASY_SEED: u64 = 0xFA47_2026;
+
+// The scene is pre-exposed at night (~47x). Unlit colours are authored as relative HDR radiance in 0..6 and
+// scaled here so saturated neon stays saturated under AgX instead of clipping to solid white blocks.
+const CYBER_UNLIT_SCALE: f32 = 0.024;
+// Material emissive multiplier paired with atlas emissive albedo; instance emissive supplies the 1.8..2.4 boost.
+const CYBER_SIGN_EMISSIVE: f32 = 0.032;
+const CYBER_SIGN_TRIM_EMISSIVE: f32 = 0.0030;
+
+static OUT_DIR_OVERRIDE: OnceLock<String> = OnceLock::new();
+
+fn out_dir() -> &'static str {
+    OUT_DIR_OVERRIDE.get().map(|s| s.as_str()).unwrap_or(DEFAULT_OUT_DIR)
+}
+
+fn set_out_dir(path: &str) {
+    let _ = OUT_DIR_OVERRIDE.set(path.to_string());
+}
 
 // ------------------------------------------------------------------------------------------------
 // Terrain height functions (deterministic, gently undulating for clean street/curb/step contact)
@@ -350,6 +371,262 @@ struct CityScene {
     particles: Vec<ParticleSprite>,
     frame_count: u64,
     hero_props_loaded: Vec<String>,
+    cyber_sign_mat: Option<MaterialId>,
+    cyber_marking_mat: Option<MaterialId>,
+    sign_cards: Vec<MeshId>,
+}
+
+// ------------------------------------------------------------------------------------------------
+// Track B4 assets: CC0 photogrammetry PBR packs + 2048x2048 graphic signage / street-marking atlases
+// ------------------------------------------------------------------------------------------------
+
+struct TexTriple {
+    albedo: TextureData,
+    normal: TextureData,
+    orm: TextureData,
+}
+
+struct CyberPbr {
+    asphalt: TexTriple,
+    sidewalk: TexTriple,
+    concrete_wall: TexTriple,
+    dark_metal: TexTriple,
+}
+
+struct SignageAssets {
+    layout: SignageAtlasLayout,
+    sign_mat: Option<MaterialId>,
+    marking_mat: Option<MaterialId>,
+}
+
+fn fallback_blueprint(site: &SiteBlueprint, name: &str, label: &str) -> MaterialBlueprint {
+    site.material_palette
+        .iter()
+        .find(|b| b.name == name)
+        .cloned()
+        .unwrap_or_else(|| {
+            eprintln!("[cyber:pbr] warning: palette blueprint '{name}' missing for {label}; using generic");
+            MaterialBlueprint {
+                name: name.into(),
+                base_color: [0.5, 0.52, 0.58],
+                roughness: 0.7,
+                metallic: 0.05,
+                emissive_strength: 0.0,
+                pattern: PatternLayer::WeatheredConcrete { panel_cols: 4, panel_rows: 3, joint_depth: 0.8, grime: 0.7, bolts: true },
+                wear: vec![WearLayer::MicroRoughness { amplitude: 0.06 }],
+                seed: 0x0B5_0001,
+            }
+        })
+}
+
+fn load_pack_or_fallback(root: &str, slot: &str, bp: &MaterialBlueprint, res: u32) -> TexTriple {
+    let dir = Path::new(root).join(slot);
+    match load_pbr_pack(&dir, res) {
+        Ok(pack) => {
+            eprintln!(
+                "[cyber:pbr] loaded {slot} from {} ({}x{}, albedo {:?}, packed {:?})",
+                dir.display(),
+                pack.resolution,
+                pack.resolution,
+                pack.albedo_file,
+                pack.packed_file
+            );
+            TexTriple { albedo: pack.albedo, normal: pack.normal, orm: pack.orm }
+        }
+        Err(e) => {
+            eprintln!("[cyber:pbr] {slot}: pack unavailable ({e}); using procedural fallback '{}'", bp.name);
+            let set: TextureSet = synthesize_material(bp, res as usize).to_texture_set();
+            TexTriple { albedo: set.albedo, normal: set.normal, orm: set.orm }
+        }
+    }
+}
+
+fn load_cyber_pbr(site: &SiteBlueprint) -> CyberPbr {
+    let asphalt_bp = fallback_blueprint(site, "cyber_wet_asphalt", "asphalt");
+    let sidewalk_bp = fallback_blueprint(site, "cyber_sidewalk_concrete", "sidewalk");
+    let concrete_bp = fallback_blueprint(site, "cyber_concrete_dark", "concrete_wall");
+    let metal_bp = fallback_blueprint(site, "cyber_dark_metal", "dark_metal");
+    CyberPbr {
+        asphalt: load_pack_or_fallback(CYBER_PBR_ROOT, "asphalt", &asphalt_bp, 1024),
+        sidewalk: load_pack_or_fallback(CYBER_PBR_ROOT, "sidewalk", &sidewalk_bp, 1024),
+        concrete_wall: load_pack_or_fallback(CYBER_PBR_ROOT, "concrete_wall", &concrete_bp, 1024),
+        dark_metal: load_pack_or_fallback(CYBER_PBR_ROOT, "dark_metal", &metal_bp, 1024),
+    }
+}
+
+fn load_signage_assets(renderer: &mut Renderer) -> SignageAssets {
+    let layout = SignageAtlasLayout::grid(4, 4, [1.0, 1.0, 1.0]);
+    let root = Path::new(SIGNAGE_DIR);
+    let sign_albedo = load_png_file(&root.join("cyber_signage_albedo.png"), true);
+    let sign_emissive = load_png_file(&root.join("cyber_signage_emissive.png"), true);
+    let sign_orm = load_png_file(&root.join("cyber_signage_orm.png"), false);
+    let mut sign_mat = None;
+    if let (Ok(mut albedo), Ok(emissive), Ok(orm)) = (sign_albedo, sign_emissive, sign_orm) {
+        // The engine forwards material albedo into the UNLIT emissive path, so fold the baked backing detail
+        // from the albedo atlas into the emissive atlas (tube cores remain saturated, housing keeps surface detail).
+        let n = albedo.pixels.len().min(emissive.pixels.len());
+        for i in (0..n).step_by(4) {
+            for c in 0..3 {
+                let a = albedo.pixels[i + c] as f32;
+                let e = emissive.pixels[i + c] as f32;
+                albedo.pixels[i + c] = (e.max(a * 0.30)).round().clamp(0.0, 255.0) as u8;
+            }
+            albedo.pixels[i + 3] = 255;
+        }
+        albedo.kind = TextureKind::Srgb;
+        let desc = ImportedMaterialDesc {
+            albedo: Some(&albedo),
+            normal: None,
+            orm: Some(&orm),
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            roughness: 1.0,
+            metallic: 0.0,
+            emissive: [CYBER_SIGN_EMISSIVE; 3],
+            alpha_cutoff: None,
+            double_sided: false,
+        };
+        sign_mat = Some(renderer.create_imported_material(&desc));
+        eprintln!("[cyber:signage] loaded 2048x2048 graphic signage atlas (albedo+emissive+orm) as hero material");
+    } else {
+        eprintln!("[cyber:signage] signage atlas unavailable; falling back to solid neon materials");
+    }
+    let mut marking_mat = None;
+    let mark_albedo = load_png_file(&root.join("street_markings_albedo.png"), true);
+    let mark_orm = load_png_file(&root.join("street_markings_orm.png"), false);
+    if let (Ok(albedo), Ok(orm)) = (mark_albedo, mark_orm) {
+        let desc = ImportedMaterialDesc {
+            albedo: Some(&albedo),
+            normal: None,
+            orm: Some(&orm),
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            roughness: 0.88,
+            metallic: 0.0,
+            emissive: [0.0; 3],
+            alpha_cutoff: Some(0.42),
+            double_sided: false,
+        };
+        marking_mat = Some(renderer.create_imported_material(&desc));
+        eprintln!("[cyber:signage] loaded 2048x2048 street-markings atlas (alpha-cutout hero material)");
+    } else {
+        eprintln!("[cyber:signage] street-markings atlas unavailable; skipping road decals");
+    }
+    SignageAssets { layout, sign_mat, marking_mat }
+}
+
+fn push_sign_face_yz(mesh: &mut MeshData, x: f32, normal_x: f32, cy: f32, cz: f32, size: f32, uv: [f32; 4], col: [f32; 4]) {
+    let h = size * 0.5;
+    let [u0, v0, u1, v1] = uv;
+    let pts = if normal_x > 0.0 {
+        [
+            Vec3::new(x, cy + h, cz + h),
+            Vec3::new(x, cy + h, cz - h),
+            Vec3::new(x, cy - h, cz - h),
+            Vec3::new(x, cy - h, cz + h),
+        ]
+    } else {
+        [
+            Vec3::new(x, cy + h, cz - h),
+            Vec3::new(x, cy + h, cz + h),
+            Vec3::new(x, cy - h, cz + h),
+            Vec3::new(x, cy - h, cz - h),
+        ]
+    };
+    let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+    add_oriented_quad(mesh, pts, Vec3::new(normal_x, 0.0, 0.0), uvs, col);
+}
+
+fn push_sign_face_xy(mesh: &mut MeshData, z: f32, normal_z: f32, cx: f32, cy: f32, size: f32, uv: [f32; 4], col: [f32; 4]) {
+    let h = size * 0.5;
+    let [u0, v0, u1, v1] = uv;
+    let pts = if normal_z > 0.0 {
+        [
+            Vec3::new(cx - h, cy + h, z),
+            Vec3::new(cx + h, cy + h, z),
+            Vec3::new(cx + h, cy - h, z),
+            Vec3::new(cx - h, cy - h, z),
+        ]
+    } else {
+        [
+            Vec3::new(cx + h, cy + h, z),
+            Vec3::new(cx - h, cy + h, z),
+            Vec3::new(cx - h, cy - h, z),
+            Vec3::new(cx + h, cy - h, z),
+        ]
+    };
+    let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+    add_oriented_quad(mesh, pts, Vec3::new(0.0, 0.0, normal_z), uvs, col);
+}
+
+/// Two-sided unit sign card in the local YZ plane (normals +/-X), UVs mapped to one atlas cell.
+/// Non-uniformly scaled instances keep local X unscaled so the card thickness stays a constant ~5 cm.
+fn build_sign_card_mesh(layout: &SignageAtlasLayout, slot: usize) -> MeshData {
+    let uv = layout.uv_for_slot(slot);
+    let mut m = MeshData::default();
+    push_sign_face_yz(&mut m, 0.026, 1.0, 0.0, 0.0, 1.0, uv, [1.0, 1.0, 1.0, 1.0]);
+    push_sign_face_yz(&mut m, -0.026, -1.0, 0.0, 0.0, 1.0, uv, [1.0, 1.0, 1.0, 1.0]);
+    m.fill_missing();
+    m.recompute_tangents();
+    m
+}
+
+/// Rebuilds the Track B4 atlas-mapped kit meshes with aspect-correct square sign panels so every word stays
+/// razor-sharp and readable (two stacked panels per neon blade, two 3.14 m panels per rooftop billboard).
+fn rebuild_grammar_atlas_meshes(city: &mut SynthesizedCity, layout: &SignageAtlasLayout) {
+    for km in &mut city.kit_meshes {
+        if km.name == "neon_sign_blade_3" {
+            let mut m = MeshData::default();
+            // Original blade glow faces sat at local x = +/-0.21, y 2.17..5.93, z 1.02..2.70.
+            let (cy_top, cy_bot, cz, s) = (4.93f32, 3.17f32, 1.86f32, 1.46f32);
+            for (normal_x, slots) in [(1.0f32, [0usize, 3usize]), (-1.0f32, [4usize, 9usize])] {
+                let x = 0.214 * normal_x;
+                for (k, slot) in slots.iter().enumerate() {
+                    let cy = if k == 0 { cy_top } else { cy_bot };
+                    push_sign_face_yz(&mut m, x, normal_x, cy, cz, s, layout.uv_for_slot(*slot), [1.0, 1.0, 1.0, 1.0]);
+                }
+            }
+            m.fill_missing();
+            m.recompute_tangents();
+            km.mesh = m;
+        } else if km.name == "holo_billboard_3" {
+            let mut m = MeshData::default();
+            // Original billboard face sat at local z = +/-0.134, x within +/-3.43, y 1.63..4.77.
+            let s = 3.12f32;
+            let cy = 3.20f32;
+            let panels = [
+                (0.140f32, 1.0f32, -1.56f32, 2usize),
+                (0.140, 1.0, 1.56, 5usize),
+                (-0.140, -1.0, -1.56, 0usize),
+                (-0.140, -1.0, 1.56, 3usize),
+            ];
+            for (z, nz, cx, slot) in panels {
+                push_sign_face_xy(&mut m, z, nz, cx, cy, s, layout.uv_for_slot(slot), [1.0, 1.0, 1.0, 1.0]);
+            }
+            m.fill_missing();
+            m.recompute_tangents();
+            km.mesh = m;
+        } else if km.name == "kiosk_3" {
+            let mut m = MeshData::default();
+            // Square RAMEN 99 fascia sign on the kiosk front face (service window front z ~ 0.58).
+            push_sign_face_xy(&mut m, 0.612, 1.0, 0.0, 1.30, 1.04, layout.uv_for_slot(1), [1.0, 1.0, 1.0, 1.0]);
+            // Small side sign panels on both flanks.
+            push_sign_face_yz(&mut m, 1.005, 1.0, 1.30, 0.02, 0.62, layout.uv_for_slot(6), [1.0, 1.0, 1.0, 1.0]);
+            push_sign_face_yz(&mut m, -1.005, -1.0, 1.30, 0.02, 0.62, layout.uv_for_slot(14), [1.0, 1.0, 1.0, 1.0]);
+            m.fill_missing();
+            m.recompute_tangents();
+            km.mesh = m;
+        } else if km.name == "vending_machine_3" {
+            let mut m = MeshData::default();
+            push_sign_face_xy(&mut m, 0.428, 1.0, -0.06, 1.44, 0.60, layout.uv_for_slot(13), [1.0, 1.0, 1.0, 1.0]);
+            m.fill_missing();
+            m.recompute_tangents();
+            km.mesh = m;
+        }
+    }
+}
+
+fn cyber_unlit_material(renderer: &mut Renderer, hdr: [f32; 3]) -> MaterialId {
+    let s = CYBER_UNLIT_SCALE;
+    unlit_material(renderer, [hdr[0] * s, hdr[1] * s, hdr[2] * s])
 }
 
 fn palette_tuning(name: &str, kind: CityKind) -> (f32, f32, f32, f32, [f32; 3], f32, [f32; 3]) {
@@ -408,7 +685,12 @@ fn palette_tuning(name: &str, kind: CityKind) -> (f32, f32, f32, f32, [f32; 3], 
     }
 }
 
-fn create_palette_material(renderer: &mut Renderer, bp: &MaterialBlueprint, kind: CityKind) -> MaterialId {
+fn create_palette_material(
+    renderer: &mut Renderer,
+    bp: &MaterialBlueprint,
+    kind: CityKind,
+    pbr: Option<&CyberPbr>,
+) -> MaterialId {
     // Hero Cyber architectural & neon materials synthesize at 1024x1024 for crisp up-close
     // concrete joints/form-bolts, riveted steel, wet asphalt and calligraphy signage; all other
     // slots (and every Fantasy slot) stay at 512 to keep startup fast.
@@ -426,6 +708,74 @@ fn create_palette_material(renderer: &mut Renderer, bp: &MaterialBlueprint, kind
                 | "cyber_neon_amber"
                 | "cyber_neon_vermilion"
         );
+    // Track B5: old procedural pseudo-kanji sign slots become clean solid saturated neon trims. All readable
+    // signage now comes from the Track B4 2048x2048 signage atlas mapped via SignageAtlasLayout cards.
+    if kind == CityKind::Cyber
+        && matches!(
+            bp.name.as_str(),
+            "cyber_neon_magenta" | "cyber_neon_cyan" | "cyber_neon_amber" | "cyber_neon_vermilion"
+        )
+    {
+        let col = match bp.name.as_str() {
+            "cyber_neon_magenta" => [1.0, 0.08, 0.62],
+            "cyber_neon_cyan" => [0.05, 0.78, 1.0],
+            "cyber_neon_amber" => [1.0, 0.52, 0.10],
+            _ => [1.0, 0.12, 0.15],
+        };
+        // Tinted dark corrugated steel under-panel: the PBR normal/albedo breakup keeps long accent
+        // strips reading as architectural LED panels instead of flat saturated slabs.
+        let fallback_albedo = TextureData::solid(4, 4, TextureKind::Srgb, [255, 255, 255, 255]);
+        let fallback_normal = TextureData::solid(4, 4, TextureKind::Linear, [128, 128, 255, 255]);
+        let fallback_orm = TextureData::solid(4, 4, TextureKind::Linear, [255, 230, 0, 255]);
+        let (albedo, normal, orm) = match pbr {
+            Some(p) => (&p.dark_metal.albedo, &p.dark_metal.normal, &p.dark_metal.orm),
+            None => (&fallback_albedo, &fallback_normal, &fallback_orm),
+        };
+        let mut d = MaterialDesc::standard(albedo, normal, orm);
+        d.base_color = [1.0, 1.0, 1.0, 1.0];
+        d.emissive = [
+            col[0] * CYBER_SIGN_TRIM_EMISSIVE,
+            col[1] * CYBER_SIGN_TRIM_EMISSIVE,
+            col[2] * CYBER_SIGN_TRIM_EMISSIVE,
+        ];
+        d.uv_scale = 1.0 / 3.0;
+        d.triplanar = false;
+        d.detail_strength = 0.0;
+        d.height_scale = 0.0;
+        d.roughness = 1.0;
+        d.metallic = 1.0;
+        return renderer.create_material(&d);
+    }
+    // Track B5: real CC0 Poly Haven photogrammetry packs for asphalt, interlocking pavers, brutalist
+    // concrete walls/piers and industrial steel trim/viaducts. World UVs are mesh planar coordinates in
+    // metres, so uv_scale = 1 / tile_metres gives razor-sharp real-world texel density at street level.
+    if kind == CityKind::Cyber {
+        if let Some(p) = pbr {
+            let pbr_spec: Option<(&TexTriple, f32, [f32; 4], f32, f32, f32)> = match bp.name.as_str() {
+                // (tex, tile_m, tint, detail_strength, roughness_mul, metallic_mul)
+                "cyber_wet_asphalt" => Some((&p.asphalt, 4.0, [0.62, 0.67, 0.80, 1.0], 0.12, 1.0, 1.0)),
+                "cyber_sidewalk_concrete" => Some((&p.sidewalk, 2.5, [0.72, 0.76, 0.88, 1.0], 0.10, 1.0, 1.0)),
+                "cyber_concrete_dark" => Some((&p.concrete_wall, 6.0, [0.42, 0.45, 0.54, 1.0], 0.10, 1.0, 1.0)),
+                "cyber_concrete_light" => Some((&p.concrete_wall, 6.0, [0.60, 0.64, 0.74, 1.0], 0.10, 1.0, 1.0)),
+                "cyber_dark_metal" => Some((&p.dark_metal, 3.0, [0.28, 0.32, 0.40, 1.0], 0.12, 1.0, 1.0)),
+                "cyber_brushed_steel" => Some((&p.dark_metal, 3.0, [0.42, 0.48, 0.60, 1.0], 0.10, 0.85, 1.0)),
+                _ => None,
+            };
+            if let Some((tex, tile_m, tint, detail, rough, metal)) = pbr_spec {
+                let mut d = MaterialDesc::standard(&tex.albedo, &tex.normal, &tex.orm);
+                d.base_color = tint;
+                d.uv_scale = 1.0 / tile_m;
+                d.triplanar = false;
+                d.detail_scale = 4.0;
+                d.detail_strength = detail;
+                d.height_scale = 0.0;
+                d.roughness = rough;
+                d.metallic = metal;
+                d.emissive = [0.0; 3];
+                return renderer.create_material(&d);
+            }
+        }
+    }
     let set = synthesize_material(bp, if hi_res { 1024 } else { 512 });
     let (uv, detail, height, rough, tint, metal, emissive) = palette_tuning(&bp.name, kind);
     let mut d = MaterialDesc::standard(&set.albedo, &set.normal, &set.orm);
@@ -586,7 +936,12 @@ fn build_banner_mesh(city: &SynthesizedCity) -> MeshData {
     m
 }
 
-fn terrain_mesh_for_city(renderer: &mut Renderer, kind: CityKind, site: &SiteBlueprint) -> (MeshId, MaterialId) {
+fn terrain_mesh_for_city(
+    renderer: &mut Renderer,
+    kind: CityKind,
+    site: &SiteBlueprint,
+    pbr: Option<&CyberPbr>,
+) -> (MeshId, MaterialId) {
     match kind {
         CityKind::Cyber => {
             let height = cyber_height;
@@ -594,37 +949,60 @@ fn terrain_mesh_for_city(renderer: &mut Renderer, kind: CityKind, site: &SiteBlu
                 let n1 = 0.5 + 0.5 * (x * 0.043 + 0.4).sin() * (z * 0.039 + 0.9).cos();
                 let n2 = 0.5 + 0.5 * (x * 0.087 - z * 0.061 + 1.7).sin();
                 let r = (x * x + z * z).sqrt();
-                let paved = smoothstep(250.0, 320.0, r);
+                let paved = smoothstep(250.0, 320.0, r) * (1.0 - smoothstep(430.0, 560.0, r) * 0.35);
                 let w0 = (0.50 + 0.30 * n1 + 0.25 * paved).clamp(0.05, 1.0);
                 let w1 = (0.22 + 0.28 * n2).clamp(0.02, 1.0);
                 let w2 = (0.14 + 0.35 * smoothstep(0.02, 0.25, slope)).clamp(0.02, 1.0);
                 let s = w0 + w1 + w2;
                 [w0 / s, w1 / s, w2 / s]
             };
-            let mesh = build_terrain_mesh(&height, 420.0, 176, &weights);
+            // Extend the basin far past the 500 m city and 280-460 m skyline ring so no diorama edge is visible.
+            let mesh = build_terrain_mesh(&height, 1600.0, 224, &weights);
             let mesh_id = renderer.upload_mesh(&mesh);
-            // Terrain layers use three palette blueprints (dark concrete ground, steel deck plates, wet roof).
-            let names = ["cyber_concrete_dark", "cyber_plaza_plates", "cyber_roof_dark"];
+            let synth_bp = |name: &str| site.material_palette.iter().find(|b| b.name == name).expect("cyber terrain blueprint");
+            let fallback_sets: Vec<TextureSet> = ["cyber_concrete_dark", "cyber_wet_asphalt", "cyber_concrete_light"]
+                .iter()
+                .map(|n| synthesize_material(synth_bp(n), 512).to_texture_set())
+                .collect();
+            let albedo0: [&TextureData; 3] = [
+                pbr.map(|p| &p.concrete_wall.albedo).unwrap_or(&fallback_sets[0].albedo),
+                pbr.map(|p| &p.asphalt.albedo).unwrap_or(&fallback_sets[1].albedo),
+                pbr.map(|p| &p.concrete_wall.albedo).unwrap_or(&fallback_sets[2].albedo),
+            ];
+            let normal0: [&TextureData; 3] = [
+                pbr.map(|p| &p.concrete_wall.normal).unwrap_or(&fallback_sets[0].normal),
+                pbr.map(|p| &p.asphalt.normal).unwrap_or(&fallback_sets[1].normal),
+                pbr.map(|p| &p.concrete_wall.normal).unwrap_or(&fallback_sets[2].normal),
+            ];
+            let orm0: [&TextureData; 3] = [
+                pbr.map(|p| &p.concrete_wall.orm).unwrap_or(&fallback_sets[0].orm),
+                pbr.map(|p| &p.asphalt.orm).unwrap_or(&fallback_sets[1].orm),
+                pbr.map(|p| &p.concrete_wall.orm).unwrap_or(&fallback_sets[2].orm),
+            ];
+            let base_tints = [
+                ([0.40, 0.43, 0.50, 1.0], 1.0 / 6.0),
+                ([0.55, 0.58, 0.66, 1.0], 1.0 / 4.0),
+                ([0.58, 0.62, 0.70, 1.0], 1.0 / 6.0),
+            ];
             let mut layer_ids = Vec::new();
-            let mut layer_sets = Vec::new();
-            for (i, name) in names.iter().enumerate() {
-                let bp = site.material_palette.iter().find(|b| b.name == *name).expect("cyber terrain blueprint");
-                layer_sets.push(synthesize_material(bp, 256));
-                let s = &layer_sets[i];
-                let base = match i {
-                    0 => [0.30, 0.32, 0.38, 1.0],
-                    1 => [0.27, 0.30, 0.37, 1.0],
-                    _ => [0.20, 0.22, 0.27, 1.0],
-                };
-                let ts = s.to_texture_set();
-                layer_ids.push(standard_material(renderer, &ts, base, [0.16, 0.11, 0.09][i], 0.22, 0.02, 0.88, 1.0, [0.0; 3], true, false));
+            for i in 0..3 {
+                let mut d = MaterialDesc::standard(albedo0[i], normal0[i], orm0[i]);
+                d.base_color = base_tints[i].0;
+                d.uv_scale = base_tints[i].1;
+                d.triplanar = true;
+                d.detail_scale = 4.0;
+                d.detail_strength = 0.08;
+                d.height_scale = 0.0;
+                d.roughness = 1.0;
+                d.metallic = 1.0;
+                d.emissive = [0.0; 3];
+                layer_ids.push(renderer.create_material(&d));
             }
-            let top = &layer_sets[0];
-            let mut td = MaterialDesc::standard(&top.albedo, &top.normal, &top.orm);
+            let mut td = MaterialDesc::standard(albedo0[0], normal0[0], orm0[0]);
             td.base_color = [1.0, 1.0, 1.0, 1.0];
-            td.uv_scale = 0.16;
+            td.uv_scale = 1.0 / 6.0;
             td.triplanar = true;
-            td.detail_strength = 0.22;
+            td.detail_strength = 0.08;
             td.detail_scale = 4.0;
             td.kind = MaterialKind::Terrain { layers: [layer_ids[0], layer_ids[1], layer_ids[2]] };
             let mat = renderer.create_material(&td);
@@ -689,15 +1067,15 @@ fn extra_theme_lights(kind: CityKind, city: &SynthesizedCity, height: &dyn Fn(f3
                 out.push(Light::point(
                     Vec3::new(a.cos() * 26.5, base + 7.0, a.sin() * 26.5),
                     c,
-                    2.3,
-                    24.0,
+                    1.1,
+                    12.0,
                 ));
             }
             // Saturated storefront-awning / streetlamp pools lining both sidewalks of the central
             // boulevard (x = 48) and the west boulevard (x = -48), alternating all four neon hues
             // so the wet asphalt, puddles, concrete walls and parked AVs pick up vivid color wash.
             for (bi, &bx) in [48.0f32, -48.0f32].iter().enumerate() {
-                let step = if bi == 0 { 11.0f32 } else { 15.5f32 };
+                let step = if bi == 0 { 18.0f32 } else { 24.0f32 };
                 let z_start = if bi == 0 { 44.0f32 } else { 54.0f32 };
                 let z_end = if bi == 0 { 186.0f32 } else { 162.0f32 };
                 let mut z = z_start;
@@ -709,8 +1087,8 @@ fn extra_theme_lights(kind: CityKind, city: &SynthesizedCity, height: &dyn Fn(f3
                     let zz = z + jitter;
                     let y = height(x, zz) + 3.45;
                     let c = colors[k % colors.len()];
-                    let inten = 2.1 + 0.55 * (((k as f32) * 0.83).sin() * 0.5 + 0.5);
-                    out.push(Light::point(Vec3::new(x, y, zz), c, inten, 16.5));
+                    let inten = 0.55 + 0.16 * (((k as f32) * 0.83).sin() * 0.5 + 0.5);
+                    out.push(Light::point(Vec3::new(x, y, zz), c, inten, 11.0));
                     z += step;
                     k += 1;
                 }
@@ -718,13 +1096,13 @@ fn extra_theme_lights(kind: CityKind, city: &SynthesizedCity, height: &dyn Fn(f3
             // Warm pools inside the hero lobbies and just outside their doorways.
             for h in &city.hero_enterables {
                 let c = h.center;
-                out.push(Light::point(c + Vec3::Y * 2.4, [1.0, 0.66, 0.34], 1.6, 14.0));
+                out.push(Light::point(c + Vec3::Y * 2.4, [1.0, 0.66, 0.34], 1.0, 9.0));
                 let front = Mat4::from_rotation_y(hero_yaw(h)).transform_vector3(Vec3::Z);
                 out.push(Light::point(
                     c + front * (h.footprint_m[1] * 0.5 + 2.2) + Vec3::Y * 2.4,
                     [1.0, 0.56, 0.24],
-                    1.25,
-                    12.0,
+                    0.9,
+                    8.5,
                 ));
             }
         }
@@ -810,7 +1188,7 @@ fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> 
         CityKind::Cyber => cyber_height,
         CityKind::Fantasy => fantasy_height,
     };
-    let city = synthesize_city(&site, height);
+    let mut city = synthesize_city(&site, height);
     eprintln!(
         "[scene:{}] synthesized in {:.1} ms: {} buildings, {} instances, {} unique meshes, {} heroes, {} colliders, {} lights, {} banners",
         match kind { CityKind::Cyber => "cyber", CityKind::Fantasy => "fantasy" },
@@ -824,10 +1202,30 @@ fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> 
         city.banner_anchors.len(),
     );
 
-    // 1) Palette materials (procedural graph -> PBR texture set -> renderer material).
+    let pbr = if kind == CityKind::Cyber { Some(load_cyber_pbr(&site)) } else { None };
+    let signage = if kind == CityKind::Cyber {
+        load_signage_assets(renderer)
+    } else {
+        SignageAssets { layout: SignageAtlasLayout::default(), sign_mat: None, marking_mat: None }
+    };
+    if kind == CityKind::Cyber {
+        rebuild_grammar_atlas_meshes(&mut city, &signage.layout);
+    }
+    let sign_cards: Vec<MeshId> = if kind == CityKind::Cyber {
+        (0..16usize)
+            .map(|slot| {
+                let m = build_sign_card_mesh(&signage.layout, slot);
+                renderer.upload_mesh(&m)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // 1) Palette materials (CC0 photogrammetry PBR packs + procedural graph -> renderer materials).
     let mut palette_mats = Vec::with_capacity(site.material_palette.len());
     for bp in &site.material_palette {
-        palette_mats.push(create_palette_material(renderer, bp, kind));
+        palette_mats.push(create_palette_material(renderer, bp, kind, pbr.as_ref()));
     }
 
     // 2) Kit meshes + instanced buildings/props.
@@ -871,6 +1269,7 @@ fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> 
             }
         }
         let mesh = kit_ids[inst.kit_mesh];
+        let kit_name = city.kit_meshes[inst.kit_mesh].name.as_str();
         let slot = city.kit_meshes[inst.kit_mesh].mat_slot;
         let mut mat = kit_mats[inst.kit_mesh];
         let mut emissive = 0.0f32;
@@ -880,24 +1279,32 @@ fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> 
             CityKind::Cyber => {
                 let h = hash_mat(&inst.transform, 0x51u32);
                 let bright = (h >> 24) as f32 / 255.0;
+                let atlas_kit = kit_name.starts_with("neon_sign_blade_")
+                    || kit_name.starts_with("holo_billboard_")
+                    || kit_name.starts_with("kiosk_")
+                    || kit_name.starts_with("vending_machine_");
                 if cyber_dark_glass.contains(&slot) {
-                    // Pure lit PBR dark reflective glass (roughness 0.06, metallic 0.35) — catches
-                    // crisp night sky & neon specular highlights instead of flat unlit light stickers.
+                    // InteriorGlass 3D parallax rooms: reflective dark curtain wall with selective lit rooms.
                     mat = palette_mats[slot.index()];
-                    emissive = 0.0;
+                    emissive = 0.55 + 0.45 * bright;
                     flags = InstanceFlags::NONE;
                     tint = [1.0, 1.0, 1.0, 1.0];
-                } else if slot == cyber_lit_rooms {
-                    // Selective 15-20% recessed lit office/apartment windows & storefronts: subtle warm/cool glow.
-                    mat = palette_mats[17];
-                    emissive = 0.11 + 0.06 * bright;
+                } else if atlas_kit && slot == MatSlot(3) && signage.sign_mat.is_some() {
+                    // Track B4 2048x2048 graphic signage atlas mapped through SignageAtlasLayout UVs.
+                    mat = signage.sign_mat.unwrap_or(palette_mats[3]);
+                    emissive = 1.75 + 0.55 * bright;
                     flags = InstanceFlags::UNLIT;
-                    tint = [1.0, 0.96, 0.90, 1.0];
+                    tint = [1.0, 1.0, 1.0, 1.0];
+                } else if slot == cyber_lit_rooms {
+                    // Selective recessed lit office/apartment windows & storefronts: warm/cool interior glow.
+                    mat = palette_mats[17];
+                    emissive = 0.36 + 0.22 * bright;
+                    flags = InstanceFlags::NONE;
+                    tint = [1.0, 0.92, 0.82, 1.0];
                 } else if cyber_signs.contains(&slot) {
-                    let variants = [palette_mats[3], palette_mats[8], palette_mats[15], palette_mats[16]];
-                    mat = variants[(h as usize) % variants.len()];
-                    // Vivid HDR neon radiance: saturated strokes stay colored instead of clipping white.
-                    emissive = 0.82 + 0.20 * bright;
+                    // Clean solid saturated neon trims (no procedural pseudo-kanji glyphs).
+                    mat = palette_mats[slot.index()];
+                    emissive = 0.94 + 0.28 * bright;
                     flags = InstanceFlags::UNLIT;
                     tint = [1.0, 1.0, 1.0, 1.0];
                 }
@@ -932,18 +1339,18 @@ fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> 
         let mut tint = [1.0f32; 4];
         match kind {
             CityKind::Cyber => {
+                let _ = ui;
                 if cyber_dark_glass.contains(slot) {
                     mat = palette_mats[slot.index()];
-                    emissive = 0.0;
+                    emissive = 0.62;
                     flags = InstanceFlags::NONE;
                 } else if *slot == cyber_lit_rooms {
                     mat = palette_mats[17];
-                    emissive = 0.14;
-                    flags = InstanceFlags::UNLIT;
+                    emissive = 0.42;
+                    flags = InstanceFlags::NONE;
                 } else if cyber_signs.contains(slot) {
-                    let variants = [palette_mats[3], palette_mats[8], palette_mats[15], palette_mats[16]];
-                    mat = variants[ui % variants.len()];
-                    emissive = 0.90;
+                    mat = palette_mats[slot.index()];
+                    emissive = 1.0;
                     flags = InstanceFlags::UNLIT;
                 }
             }
@@ -978,7 +1385,7 @@ fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> 
     }
 
     // 4) Terrain mesh + material.
-    let (terrain_id, terrain_mat) = terrain_mesh_for_city(renderer, kind, &site);
+    let (terrain_id, terrain_mat) = terrain_mesh_for_city(renderer, kind, &site, pbr.as_ref());
     if std::env::var_os("W7_NO_TERRAIN").is_none() {
         let drop = if std::env::var_os("W7_TERRAIN_DROP").is_some() { -2.0 } else { 0.0 };
         instances.push(MeshInstance::new(terrain_id, terrain_mat, Mat4::from_translation(Vec3::new(0.0, drop, 0.0))));
@@ -1035,9 +1442,9 @@ fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> 
         let (inten, radius) = match kind {
             CityKind::Cyber => {
                 if l.radius <= 9.5 {
-                    (l.intensity * 0.34, l.radius.max(10.0))
+                    (l.intensity * 0.32, l.radius.max(8.0))
                 } else {
-                    (l.intensity * 1.45, l.radius.max(15.0))
+                    (l.intensity * 1.1, l.radius.max(10.5))
                 }
             }
             CityKind::Fantasy => {
@@ -1049,7 +1456,16 @@ fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> 
             }
         };
         if inten > 0.01 && radius > 0.1 && l.position.is_finite() {
-            lights.push(Light::point(l.position, l.color, inten, radius));
+            // The curated boulevard neon runners below own the central corridor, so skip duplicate
+            // grammar prop lights there to keep the froxel light clusters under budget.
+            let dense_corridor = kind == CityKind::Cyber
+                && l.position.x > 37.0
+                && l.position.x < 59.0
+                && l.position.z > 34.0
+                && l.position.z < 192.0;
+            if !dense_corridor {
+                lights.push(Light::point(l.position, l.color, inten, radius));
+            }
         }
     }
     lights.extend(extra_theme_lights(kind, &city, &height));
@@ -1094,6 +1510,9 @@ fn build_scene(renderer: &mut Renderer, site: SiteBlueprint, kind: CityKind) -> 
         particles: Vec::new(),
         frame_count: 0,
         hero_props_loaded: Vec::new(),
+        cyber_sign_mat: signage.sign_mat,
+        cyber_marking_mat: signage.marking_mat,
+        sign_cards,
     })
 }
 
@@ -1679,14 +2098,14 @@ fn build_car_lamp_meshes() -> (MeshData, MeshData, MeshData, MeshData) {
     // 3) Parked car front: just the glowing cyan LED bars.
     let mut parked_head = MeshData::default();
     for sx in [-0.72f32, 0.72] {
-        add_box_mesh(&mut parked_head, Vec3::new(sx, 0.50, -2.43), Vec3::new(0.27, 0.055, 0.035));
+        add_box_mesh(&mut parked_head, Vec3::new(sx, 0.50, -2.43), Vec3::new(0.25, 0.044, 0.030));
     }
-    add_box_mesh(&mut parked_head, Vec3::new(0.0, 0.40, -2.44), Vec3::new(0.34, 0.030, 0.03));
-    // 4) Parked car rear: glowing red tail strip.
+    add_box_mesh(&mut parked_head, Vec3::new(0.0, 0.40, -2.44), Vec3::new(0.30, 0.022, 0.026));
+    // 4) Parked car rear: sleek slim crimson LED tail-lamps (no giant blown-out bar).
     let mut parked_tail = MeshData::default();
-    add_box_mesh(&mut parked_tail, Vec3::new(0.0, 0.80, 2.43), Vec3::new(0.92, 0.055, 0.035));
-    for sx in [-0.86f32, 0.86] {
-        add_box_mesh(&mut parked_tail, Vec3::new(sx, 0.92, 2.42), Vec3::new(0.15, 0.045, 0.035));
+    add_box_mesh(&mut parked_tail, Vec3::new(0.0, 0.80, 2.43), Vec3::new(0.76, 0.032, 0.026));
+    for sx in [-0.82f32, 0.82] {
+        add_box_mesh(&mut parked_tail, Vec3::new(sx, 0.86, 2.42), Vec3::new(0.12, 0.028, 0.026));
     }
     for m in [&mut head, &mut tail, &mut parked_head, &mut parked_tail] {
         m.fill_missing();
@@ -2036,31 +2455,6 @@ fn cyber_height_or_fantasy(kind: CityKind, x: f32, z: f32) -> f32 {
 // and high-altitude twin-beacon craft.
 // ================================================================================================
 
-const NEON_TEX_UV: f32 = 0.42;
-
-fn build_neon_unit_panel() -> MeshData {
-    // Unit sign blade: local +Z points outward from the facade, y spans 0..1, z spans 0.22..1.22.
-    // UVs compensate the palette material uv_scale so each face shows one full neon sign tile.
-    let mut m = MeshData::default();
-    let inv = 1.0 / NEON_TEX_UV;
-    let z0 = 0.22f32;
-    let z1 = 1.22f32;
-    let x = 0.05f32;
-    for (fx, n) in [(x, Vec3::X), (-x, Vec3::NEG_X)] {
-        let pts = [
-            Vec3::new(fx, 0.0, z0),
-            Vec3::new(fx, 0.0, z1),
-            Vec3::new(fx, 1.0, z1),
-            Vec3::new(fx, 1.0, z0),
-        ];
-        let uvs = [[0.0, 0.0], [inv, 0.0], [inv, inv], [0.0, inv]];
-        add_oriented_quad(&mut m, pts, n, uvs, [1.0, 1.0, 1.0, 1.0]);
-    }
-    m.fill_missing();
-    m.recompute_tangents();
-    m
-}
-
 fn build_neon_unit_frame() -> MeshData {
     let mut m = MeshData::default();
     let x = 0.095f32;
@@ -2179,26 +2573,44 @@ fn push_custom_instance(
 
 fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
     let metal_mat = scene.palette_mats[12];
-    let sign_mats = [scene.palette_mats[3], scene.palette_mats[8], scene.palette_mats[15], scene.palette_mats[16]];
-    let sign_cols: [[f32; 3]; 4] = [
-        [1.0, 0.12, 0.72], // magenta
-        [0.08, 0.86, 1.0], // cyan
-        [1.0, 0.55, 0.12], // ramen amber
-        [1.0, 0.16, 0.18], // crimson
+    let atlas_mat = scene.cyber_sign_mat.unwrap_or(scene.palette_mats[3]);
+    let sign_cards = scene.sign_cards.clone();
+    // 4x4 atlas cell accent colours (matches atlas_info.json emissive_tint, lifted for local light pools).
+    let sign_cols: [[f32; 3]; 16] = [
+        [0.05, 0.82, 1.00], // 0  NEXUS cyan
+        [1.00, 0.58, 0.12], // 1  RAMEN 99 amber
+        [0.18, 1.00, 0.60], // 2  CLINIC emerald
+        [1.00, 0.12, 0.68], // 3  OPTICS magenta
+        [0.05, 0.82, 1.00], // 4  TRANSIT cyan
+        [1.00, 0.72, 0.22], // 5  CYBERWARE yellow
+        [1.00, 0.58, 0.12], // 6  NIGHT MARKET amber
+        [1.00, 0.12, 0.68], // 7  SYNTH magenta
+        [1.00, 0.72, 0.22], // 8  HOTEL yellow
+        [1.00, 0.28, 0.16], // 9  KOWLOON coral
+        [0.25, 0.92, 0.44], // 10 PHARMACY emerald
+        [1.00, 0.58, 0.12], // 11 REPAIR amber
+        [0.16, 0.55, 1.00], // 12 ORBITAL blue
+        [0.05, 0.82, 1.00], // 13 DATA//NET cyan
+        [1.00, 0.14, 0.18], // 14 BAR crimson
+        [1.00, 0.14, 0.18], // 15 OPEN coral
     ];
     let t_ref = 30.0f32;
     let loop_len = 524.0f32;
+    let card_tris = 4usize;
 
-    // ===================== 1) Dense jutting perpendicular neon blade signs =====================
-    let panel_m = build_neon_unit_panel();
+    // ===================== 1) Dense jutting perpendicular neon blade signs (atlas cards) =====================
     let frame_m = build_neon_unit_frame();
-    let panel_tris = panel_m.triangle_count();
     let frame_tris = frame_m.triangle_count();
-    let panel_id = renderer.upload_mesh(&panel_m);
     let frame_id = renderer.upload_mesh(&frame_m);
+    let mut back_m = prims::box_(Vec3::new(0.018, 0.5, 0.5));
+    back_m.fill_missing();
+    back_m.recompute_tangents();
+    let back_tris = back_m.triangle_count();
+    let back_id = renderer.upload_mesh(&back_m);
     let sides = [(38.25f32, std::f32::consts::FRAC_PI_2), (57.75f32, -std::f32::consts::FRAC_PI_2)];
     let mut sign_count = 0usize;
     for (si, &(wall_x, yaw)) in sides.iter().enumerate() {
+        let inward = if wall_x < 48.0 { 1.0f32 } else { -1.0f32 };
         let mut z = 47.0f32 + si as f32 * 3.7;
         let mut k = si as u32;
         while z < 186.0 {
@@ -2223,18 +2635,50 @@ fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
                 };
                 (w, h, y)
             };
-            let variant = ((k as usize) + si) % 4;
             let base_y = cyber_height(wall_x, z) + 0.24;
-            let xf = Mat4::from_translation(Vec3::new(wall_x, base_y + y_local, z))
-                * Mat4::from_rotation_y(yaw)
-                * Mat4::from_scale(Vec3::new(1.0, h, w));
-            push_custom_instance(scene, panel_id, sign_mats[variant], xf, 1.0, true, false);
-            push_custom_instance(scene, frame_id, metal_mat, xf, 0.0, false, true);
+            let frame_xf = Mat4::from_translation(Vec3::new(wall_x, base_y + y_local, z))
+                * Mat4::from_rotation_y(yaw);
+            let xf_scaled = frame_xf * Mat4::from_scale(Vec3::new(1.0, h, w));
+            push_custom_instance(scene, frame_id, metal_mat, xf_scaled, 0.0, false, true);
+            // Thin dark steel backing plate behind the atlas cards so gaps never show sky.
+            let back_xf = frame_xf
+                * Mat4::from_translation(Vec3::new(0.0, 0.5, 0.72))
+                * Mat4::from_scale(Vec3::new(1.0, 0.96, 0.94));
+            push_custom_instance(scene, back_id, metal_mat, back_xf, 0.0, false, false);
+            scene.triangle_count += frame_tris + back_tris;
+            let (n_cols, n_rows) = if horiz {
+                (((0.94 * w) / (0.95 * h)).round().clamp(1.0, 3.0) as usize, 1usize)
+            } else {
+                (1usize, ((0.95 * h) / (0.94 * w)).round().clamp(1.0, 4.0) as usize)
+            };
+            let cell_w = 0.94 * w / n_cols as f32;
+            let cell_h = 0.95 * h / n_rows as f32;
+            let sign_size = cell_w.min(cell_h) * 0.92;
+            let mut first_slot = 0usize;
+            for r in 0..n_rows {
+                for c in 0..n_cols {
+                    let slot = ((k as usize) * 5 + si * 7 + r * 3 + c * 2 + ((h1 * 9.0) as usize)) % 16;
+                    if r == 0 && c == 0 {
+                        first_slot = slot;
+                    }
+                    if let Some(&card_id) = sign_cards.get(slot) {
+                        let cy_norm = 0.025 + (r as f32 + 0.5) / n_rows as f32 * 0.95;
+                        let cz_norm = 0.25 + (c as f32 + 0.5) / n_cols as f32 * 0.94;
+                        let card_xf = frame_xf
+                            * Mat4::from_translation(Vec3::new(0.0, cy_norm, cz_norm))
+                            * Mat4::from_scale(Vec3::new(1.0, sign_size / h, sign_size / w));
+                        let boost = 1.80 + 0.50 * hash01(k * 17 + (r * 3 + c) as u32, 0x51B7);
+                        push_custom_instance(scene, card_id, atlas_mat, card_xf, boost, true, false);
+                        scene.triangle_count += card_tris;
+                    }
+                }
+            }
             let li = scene.lights.len();
-            let lp = xf.transform_point3(Vec3::new(0.0, 0.30, 0.78));
-            let inten = 2.6 + 1.0 * h1;
-            let radius = 16.0 + 3.5 * h2;
-            scene.lights.push(Light::point(lp, sign_cols[variant], inten, radius));
+            let lp = frame_xf.transform_point3(Vec3::new(inward * 0.18, 0.5, 0.72 * w));
+            let col = sign_cols[first_slot];
+            let inten = 0.62 + 0.22 * h1;
+            let radius = 9.5 + 2.0 * h2;
+            scene.lights.push(Light::point(lp, col, inten, radius));
             if k % 5 == 2 {
                 scene.flickers.push(Flicker {
                     light: li,
@@ -2244,13 +2688,81 @@ fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
                     phase: h2 * 6.283,
                 });
             }
-            scene.triangle_count += panel_tris + frame_tris;
             sign_count += 1;
             z += 8.0 + 6.0 * h2;
             k += 1;
         }
     }
-    eprintln!("[cyber] neon canyon signs: {} (panel tris {} + frame tris {})", sign_count, panel_tris, frame_tris);
+    eprintln!("[cyber] neon canyon atlas blades: {} (frame tris {} + card tris per panel)", sign_count, frame_tris);
+
+    // ===================== 1b) Building-facade mounted square atlas signs =====================
+    let facade_z = [54.0f32, 62.0, 70.0, 78.0, 86.0, 95.0, 108.0, 118.0, 127.0, 136.0, 147.0, 158.0, 169.0, 181.0];
+    let mut facade_count = 0usize;
+    for (i, &z) in facade_z.iter().enumerate() {
+        let (wall_x, inward) = if i % 2 == 0 { (38.25f32, 1.0f32) } else { (57.75f32, -1.0f32) };
+        let gy = cyber_height(wall_x, z) + 0.24;
+        let hgt = 6.0 + 2.15 * ((i * 7) % 5) as f32;
+        let s = 2.2 + 0.6 * ((i * 3) % 4) as f32;
+        let slot = (i * 5 + 2) % 16;
+        if let Some(&card_id) = sign_cards.get(slot) {
+            let center = Vec3::new(wall_x + inward * 0.34, gy + hgt, z);
+            let card_xf = Mat4::from_translation(center) * Mat4::from_scale(Vec3::new(1.0, s, s));
+            let boost = 1.9 + 0.4 * hash01(i as u32, 0x51C3);
+            push_custom_instance(scene, card_id, atlas_mat, card_xf, boost, true, false);
+            scene.triangle_count += card_tris;
+            let back_xf = Mat4::from_translation(Vec3::new(wall_x + inward * 0.29, gy + hgt, z))
+                * Mat4::from_scale(Vec3::new(1.0, s * 1.08, s * 1.08));
+            push_custom_instance(scene, back_id, metal_mat, back_xf, 0.0, false, false);
+            scene.triangle_count += back_tris;
+            if i % 2 == 0 {
+                let col = sign_cols[slot];
+                scene.lights.push(Light::point(
+                    Vec3::new(wall_x + inward * 1.15, gy + hgt, z),
+                    col,
+                    0.50,
+                    9.5,
+                ));
+            }
+            facade_count += 1;
+        }
+    }
+    eprintln!("[cyber] facade atlas signs: {}", facade_count);
+
+    // ===================== 1c) Viaduct pier atlas signs =====================
+    let mut piers: Vec<Vec3> = scene
+        .city
+        .colliders
+        .iter()
+        .filter(|c| {
+            (c.half_extents.x - 0.90).abs() < 0.05
+                && (c.half_extents.z - 0.78).abs() < 0.05
+                && c.yaw.abs() < 0.01
+                && c.center.x > 30.0
+                && c.center.x < 66.0
+                && c.center.z > 44.0
+                && c.center.z < 190.0
+        })
+        .map(|c| c.center)
+        .collect();
+    piers.sort_by(|a, b| a.z.total_cmp(&b.z));
+    let pier_slots = [4usize, 9, 0, 11, 2, 7];
+    let mut pier_signs = 0usize;
+    for (i, p) in piers.iter().take(6).enumerate() {
+        let z = p.z;
+        let x = p.x;
+        let gy = cyber_height(x, z);
+        let s = 1.36f32;
+        let slot = pier_slots[i % pier_slots.len()];
+        if let Some(&card_id) = sign_cards.get(slot) {
+            let card_xf = Mat4::from_translation(Vec3::new(x, gy + 4.55, z + 0.84))
+                * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2)
+                * Mat4::from_scale(Vec3::new(1.0, s, s));
+            push_custom_instance(scene, card_id, atlas_mat, card_xf, 2.0, true, false);
+            scene.triangle_count += card_tris;
+            pier_signs += 1;
+        }
+    }
+    eprintln!("[cyber] viaduct pier atlas signs: {}", pier_signs);
 
     // ===================== 2) Backlit shopfront awning neon strips + warm pools =====================
     let strip_box = prims::box_(Vec3::new(0.055, 0.032, 0.5));
@@ -2261,8 +2773,8 @@ fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
         m.recompute_tangents();
         renderer.upload_mesh(&m)
     };
-    let mat_strip_mag = unlit_material(renderer, [2.35, 0.14, 1.40]);
-    let mat_strip_amber = unlit_material(renderer, [2.65, 1.00, 0.18]);
+    let mat_strip_mag = cyber_unlit_material(renderer, [2.35, 0.14, 1.40]);
+    let mat_strip_amber = cyber_unlit_material(renderer, [2.65, 1.00, 0.18]);
     for (si, &strip_x) in [39.05f32, 56.95f32].iter().enumerate() {
         let mut z = 46.0f32 + si as f32 * 3.1;
         let mut k = si as u32;
@@ -2281,7 +2793,7 @@ fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
                 let col = if amber { [1.0, 0.56, 0.18] } else { [1.0, 0.12, 0.62] };
                 let inward = if si == 0 { 1.15 } else { -1.15 };
                 let lp = Vec3::new(strip_x + inward, y - 0.55, z + len * 0.5);
-                scene.lights.push(Light::point(lp, col, 2.0 + 0.5 * h, 15.5));
+                scene.lights.push(Light::point(lp, col, 0.72 + 0.20 * h, 10.0));
             }
             z += 7.8;
             k += 1;
@@ -2305,7 +2817,7 @@ fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
             push_custom_instance(scene, cable_id, metal_mat, xf, 0.0, false, false);
             let cyan = (k + bi as u32) % 2 == 0;
             let col = if cyan { [0.08, 0.72, 1.0] } else { [1.0, 0.54, 0.16] };
-            scene.lights.push(Light::point(Vec3::new(bx, base_y + 6.35, zz), col, 1.45, 17.5));
+            scene.lights.push(Light::point(Vec3::new(bx, base_y + 6.35, zz), col, 0.50, 10.5));
             scene.triangle_count += cable_tris;
             z += step;
             k += 1;
@@ -2318,9 +2830,9 @@ fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
     let term_screen_tris = term_screen.triangle_count();
     let term_body_id = renderer.upload_mesh(&term_body);
     let term_screen_id = renderer.upload_mesh(&term_screen);
-    let mat_term_cyan = unlit_material(renderer, [0.16, 1.40, 1.85]);
-    let mat_term_mag = unlit_material(renderer, [1.72, 0.16, 1.12]);
-    let mat_term_amber = unlit_material(renderer, [1.9, 0.86, 0.18]);
+    let mat_term_cyan = cyber_unlit_material(renderer, [0.16, 1.40, 1.85]);
+    let mat_term_mag = cyber_unlit_material(renderer, [1.72, 0.16, 1.12]);
+    let mat_term_amber = cyber_unlit_material(renderer, [1.9, 0.86, 0.18]);
     let mut term_count = 0usize;
     let term_sides = [(38.75f32, std::f32::consts::FRAC_PI_2), (57.25f32, -std::f32::consts::FRAC_PI_2)];
     for (si, &(x, yaw)) in term_sides.iter().enumerate() {
@@ -2339,7 +2851,7 @@ fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
                 push_custom_instance(scene, term_screen_id, mat, xf, 1.0, true, false);
                 scene.triangle_count += term_body_tris + term_screen_tris;
                 let inward = if si == 0 { 0.85 } else { -0.85 };
-                scene.lights.push(Light::point(Vec3::new(x + inward, y + 1.35, z), col, 1.25, 9.5));
+                scene.lights.push(Light::point(Vec3::new(x + inward, y + 1.35, z), col, 0.50, 7.5));
                 term_count += 1;
             }
             z += 15.5 + 5.0 * hash01(k * 9 + 7, 0x7E22);
@@ -2354,8 +2866,8 @@ fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
     let boll_ring_tris = boll_ring.triangle_count();
     let boll_body_id = renderer.upload_mesh(&boll_body);
     let boll_ring_id = renderer.upload_mesh(&boll_ring);
-    let mat_led_amber = unlit_material(renderer, [2.45, 0.86, 0.12]);
-    let mat_led_cyan = unlit_material(renderer, [0.10, 1.55, 2.10]);
+    let mat_led_amber = cyber_unlit_material(renderer, [2.45, 0.86, 0.12]);
+    let mat_led_cyan = cyber_unlit_material(renderer, [0.10, 1.55, 2.10]);
     let mut boll_count = 0usize;
     for &x in &[40.75f32, 55.25f32] {
         let mut z = 46.5f32;
@@ -2384,8 +2896,8 @@ fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
     };
     let strip2_tris = strip_mesh.triangle_count();
     let strip2_id = renderer.upload_mesh(&strip_mesh);
-    let mat_edge_cyan = unlit_material(renderer, [0.10, 1.55, 2.20]);
-    let mat_edge_mag = unlit_material(renderer, [2.15, 0.20, 1.40]);
+    let mat_edge_cyan = cyber_unlit_material(renderer, [0.10, 1.55, 2.20]);
+    let mat_edge_mag = cyber_unlit_material(renderer, [2.15, 0.20, 1.40]);
     let mut tall: Vec<(f32, [f32; 2], f32, [[f32; 3]; 4])> = scene
         .city
         .buildings
@@ -2418,8 +2930,8 @@ fn add_cyber_canyon_dressing(renderer: &mut Renderer, scene: &mut CityScene) {
     eprintln!("[cyber] megatower edge light strips: {}", edge_strips);
 
     // ===================== 7) High-altitude twin red/cyan beacon craft =====================
-    let mat_beacon_cyan = unlit_material(renderer, [0.16, 1.90, 2.60]);
-    let mat_beacon_red = unlit_material(renderer, [3.00, 0.22, 0.12]);
+    let mat_beacon_cyan = cyber_unlit_material(renderer, [0.16, 1.90, 2.60]);
+    let mat_beacon_red = cyber_unlit_material(renderer, [3.00, 0.22, 0.12]);
     let sphere = prims::uv_sphere(0.36, 6, 4);
     let bmesh_cyan = {
         let mut m = MeshData::default();
@@ -2516,17 +3028,17 @@ fn add_cyber_hero_props(renderer: &mut Renderer, scene: &mut CityScene) {
     scene.hero_props_loaded = loaded;
 
     // ---- Unlit HDR emissive materials for lamps, trails, windows, kiosk signs ----
-    let mat_head_av = unlit_material(renderer, [1.15, 2.25, 3.00]);
-    let mat_tail_av = unlit_material(renderer, [2.25, 0.26, 0.07]);
-    let mat_head_parked = unlit_material(renderer, [0.72, 1.50, 2.10]);
-    let mat_tail_parked = unlit_material(renderer, [1.60, 0.16, 0.04]);
-    let mat_ramen_amber = unlit_material(renderer, [2.5, 0.95, 0.19]);
-    let mat_ramen_magenta = unlit_material(renderer, [1.9, 0.22, 1.0]);
-    let mat_kiosk_lantern = unlit_material(renderer, [2.2, 0.72, 0.16]);
-    let mat_train_cyan = unlit_material(renderer, [0.16, 1.05, 1.40]);
-    let mat_train_warm = unlit_material(renderer, [0.34, 0.58, 0.68]);
-    let mat_train_head = unlit_material(renderer, [1.85, 2.35, 2.85]);
-    let mat_train_red = unlit_material(renderer, [3.4, 0.30, 0.10]);
+    let mat_head_av = cyber_unlit_material(renderer, [1.15, 2.25, 3.00]);
+    let mat_tail_av = cyber_unlit_material(renderer, [1.45, 0.080, 0.024]);
+    let mat_head_parked = cyber_unlit_material(renderer, [0.72, 1.50, 2.10]);
+    let mat_tail_parked = cyber_unlit_material(renderer, [0.32, 0.006, 0.012]);
+    let mat_ramen_amber = cyber_unlit_material(renderer, [2.5, 0.95, 0.19]);
+    let mat_ramen_magenta = cyber_unlit_material(renderer, [1.9, 0.22, 1.0]);
+    let mat_kiosk_lantern = cyber_unlit_material(renderer, [2.2, 0.72, 0.16]);
+    let mat_train_cyan = cyber_unlit_material(renderer, [0.16, 1.05, 1.40]);
+    let mat_train_warm = cyber_unlit_material(renderer, [0.34, 0.58, 0.68]);
+    let mat_train_head = cyber_unlit_material(renderer, [1.85, 2.35, 2.85]);
+    let mat_train_red = cyber_unlit_material(renderer, [2.4, 0.22, 0.075]);
 
     let mut fx = CyberFx {
         steam: Vec::new(),
@@ -2586,10 +3098,10 @@ fn add_cyber_hero_props(renderer: &mut Renderer, scene: &mut CityScene) {
         }
         // Wet-asphalt light pools under a few prominent parked cars in the boulevard canyon.
         for (x, z, col, inten) in [
-            (42.3, 138.0, [0.20, 0.80, 1.0], 1.25),
-            (53.2, 130.0, [1.0, 0.22, 0.10], 0.95),
-            (42.3, 122.0, [0.20, 0.80, 1.0], 1.05),
-            (53.2, 114.0, [1.0, 0.22, 0.10], 0.85),
+            (42.3, 138.0, [0.20, 0.80, 1.0], 0.65),
+            (53.2, 130.0, [1.0, 0.22, 0.10], 0.58),
+            (42.3, 122.0, [0.20, 0.80, 1.0], 0.62),
+            (53.2, 114.0, [1.0, 0.22, 0.10], 0.55),
         ] {
             let p = Vec3::new(x, cyber_height(x, z) + 0.95, z);
             scene.lights.push(Light::point(p, col, inten, 9.0));
@@ -2845,49 +3357,63 @@ fn add_cyber_hero_props(renderer: &mut Renderer, scene: &mut CityScene) {
                 }
             }
         }
-        // Kiosk sign/lantern glow meshes (baked in kiosk-local meters, unscaled).
-        let mut amber_panels = MeshData::default();
-        let mut mag_panels = MeshData::default();
+        // Kiosk lantern glow mesh + atlas sign cards (baked in kiosk-local meters, scaled by each kiosk).
         let mut lanterns = MeshData::default();
-        // Warm fascia sign above the front (+Z local) and a tall vertical blade sign on the corner.
-        add_box_mesh(&mut amber_panels, Vec3::new(0.0, 2.72, 2.07), Vec3::new(1.45, 0.20, 0.04));
-        add_box_mesh(&mut amber_panels, Vec3::new(-1.35, 2.30, 2.09), Vec3::new(0.38, 0.085, 0.03));
-        add_box_mesh(&mut amber_panels, Vec3::new(1.35, 2.30, 2.09), Vec3::new(0.38, 0.085, 0.03));
-        add_box_mesh(&mut amber_panels, Vec3::new(-1.98, 2.55, 1.45), Vec3::new(0.035, 0.62, 0.22));
-        add_box_mesh(&mut mag_panels, Vec3::new(1.98, 2.35, 1.25), Vec3::new(0.035, 0.46, 0.16));
-        add_box_mesh(&mut mag_panels, Vec3::new(-1.98, 1.55, 1.45), Vec3::new(0.035, 0.22, 0.16));
         for sx in [-1.95f32, 1.95] {
             for sz in [-1.2f32, 1.85] {
                 let s = prims::uv_sphere(0.11, 8, 5);
                 lanterns.merge_xf(&s, &Mat4::from_translation(Vec3::new(sx, 2.95, sz)));
             }
         }
-        for m in [&mut amber_panels, &mut mag_panels, &mut lanterns] {
-            m.fill_missing();
-            m.recompute_tangents();
-        }
-        let amber_id = renderer.upload_mesh(&amber_panels);
-        let mag_id = renderer.upload_mesh(&mag_panels);
+        lanterns.fill_missing();
+        lanterns.recompute_tangents();
         let lantern_id = renderer.upload_mesh(&lanterns);
+        let atlas_mat = scene.cyber_sign_mat.unwrap_or(scene.palette_mats[3]);
+        let sign_cards = scene.sign_cards.clone();
+        let kiosk_slots = [1usize, 6, 14, 15, 11, 9, 1, 6, 14, 15, 11, 9];
+        let side_slots = [14usize, 15, 7, 3, 13, 4, 15, 14, 7, 6, 3, 13];
         for (ki, (x, z, yaw, sc)) in kiosk_spots.iter().enumerate() {
             let base_y = cyber_height(*x, *z) + 0.245 - 0.05; // sidewalk top (curb +0.24), embedded 5 cm
             let base = Mat4::from_translation(Vec3::new(*x, base_y, *z)) * Mat4::from_rotation_y(*yaw) * Mat4::from_scale(Vec3::splat(*sc));
-            let _ = ki;
             let _ = push_prop(renderer, scene, kiosk, base, [1.0, 0.98, 0.95, 1.0], 1.0);
-            for (id, mat) in [(amber_id, mat_ramen_amber), (mag_id, mat_ramen_magenta), (lantern_id, mat_kiosk_lantern)] {
-                let mut mi = MeshInstance::new(id, mat, base);
+            {
+                let mut mi = MeshInstance::new(lantern_id, mat_kiosk_lantern, base);
                 mi.emissive = 1.0;
                 mi.flags = InstanceFlags::UNLIT;
                 scene.instances.push(mi);
             }
-            scene.triangle_count += amber_panels.triangle_count() + mag_panels.triangle_count() + lanterns.triangle_count();
+            scene.triangle_count += lanterns.triangle_count();
+            let slot_main = kiosk_slots[ki % kiosk_slots.len()];
+            if let Some(&card_id) = sign_cards.get(slot_main) {
+                let local_xf = Mat4::from_translation(Vec3::new(0.0, 2.62, 2.10))
+                    * Mat4::from_rotation_y(-std::f32::consts::FRAC_PI_2)
+                    * Mat4::from_scale(Vec3::new(1.0, 1.50, 1.50));
+                let mut mi = MeshInstance::new(card_id, atlas_mat, base * local_xf);
+                mi.emissive = 1.95;
+                mi.flags = InstanceFlags::UNLIT;
+                scene.instances.push(mi);
+                scene.triangle_count += 4;
+            }
+            let slot_side = side_slots[ki % side_slots.len()];
+            if let Some(&card_id) = sign_cards.get(slot_side) {
+                for sx in [-1.0f32, 1.0] {
+                    let local_xf = Mat4::from_translation(Vec3::new(sx * 1.96, 2.30, 1.15))
+                        * Mat4::from_scale(Vec3::new(1.0, 0.86, 0.86));
+                    let mut mi = MeshInstance::new(card_id, atlas_mat, base * local_xf);
+                    mi.emissive = 1.85;
+                    mi.flags = InstanceFlags::UNLIT;
+                    scene.instances.push(mi);
+                    scene.triangle_count += 4;
+                }
+            }
+            let _ = (mat_ramen_amber, mat_ramen_magenta);
             // Warm amber counter light spilling onto the wet sidewalk + one vent steam source.
             let rot = Mat4::from_rotation_y(*yaw);
             let front = rot.transform_vector3(Vec3::new(0.0, 0.0, 2.9 * *sc));
             let lp = Vec3::new(*x, base_y, *z) + front + Vec3::Y * (2.15 * *sc);
             let li = scene.lights.len();
-            scene.lights.push(Light::point(lp, [1.0, 0.56, 0.20], 2.9, 14.5));
-            scene.flickers.push(Flicker { light: li, base: 2.9, depth: 0.08, speed: 2.2, phase: *x * 0.37 + *z * 0.21 });
+            scene.lights.push(Light::point(lp, [1.0, 0.56, 0.20], 0.75, 9.0));
+            scene.flickers.push(Flicker { light: li, base: 0.75, depth: 0.08, speed: 2.2, phase: *x * 0.37 + *z * 0.21 });
             fx.steam.push(SteamSource {
                 pos: Vec3::new(*x, base_y + 3.45 * *sc, *z) - front * 0.25,
                 kind: 0,
@@ -2936,6 +3462,8 @@ fn add_cyber_hero_props(renderer: &mut Renderer, scene: &mut CityScene) {
         fx.grates = grate_sources.len();
     }
 
+    add_cyber_street_markings(renderer, scene, &fx);
+    add_cyber_distant_skyline(renderer, scene);
     add_cyber_canyon_dressing(renderer, scene);
     scene.cyber_fx = Some(fx);
     eprintln!(
@@ -2949,6 +3477,491 @@ fn add_cyber_hero_props(renderer: &mut Renderer, scene: &mut CityScene) {
         scene.hero_props_loaded.len(),
         scene.hero_props_loaded.join(", "),
         t0.elapsed().as_secs_f64() * 1000.0
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_ground_decal(
+    mesh: &mut MeshData,
+    layout: &SignageAtlasLayout,
+    slot: usize,
+    cx: f32,
+    cz: f32,
+    wx: f32,
+    wz: f32,
+    yaw: f32,
+    lift: f32,
+) {
+    let [u0, v0, u1, v1] = layout.uv_for_slot(slot);
+    let rot = Mat4::from_rotation_y(yaw);
+    let n = ((wx.max(wz) / 1.6).ceil() as usize).clamp(1, 10);
+    let base = mesh.positions.len() as u32;
+    for iz in 0..=n {
+        for ix in 0..=n {
+            let fx = ix as f32 / n as f32;
+            let fz = iz as f32 / n as f32;
+            let lx = (fx - 0.5) * wx;
+            let lz = (fz - 0.5) * wz;
+            let w = rot.transform_point3(Vec3::new(lx, 0.0, lz));
+            let x = cx + w.x;
+            let z = cz + w.z;
+            let y = cyber_height(x, z) + lift;
+            mesh.positions.push([x, y, z]);
+            mesh.normals.push([0.0, 1.0, 0.0]);
+            mesh.tangents.push([1.0, 0.0, 0.0, 1.0]);
+            mesh.uvs.push([u0 + fx * (u1 - u0), v0 + fz * (v1 - v0)]);
+            mesh.colors.push([1.0, 1.0, 1.0, 1.0]);
+        }
+    }
+    for iz in 0..n {
+        for ix in 0..n {
+            let a = base + (iz * (n + 1) + ix) as u32;
+            let b = a + 1;
+            let d = a + (n + 1) as u32;
+            let c = d + 1;
+            mesh.indices.extend_from_slice(&[a, d, c, a, c, b]);
+        }
+    }
+}
+
+fn add_cyber_street_markings(renderer: &mut Renderer, scene: &mut CityScene, fx: &CyberFx) {
+    let Some(mark_mat) = scene.cyber_marking_mat else { return };
+    let layout = SignageAtlasLayout::grid(4, 4, [1.0, 1.0, 1.0]);
+    let mut m = MeshData::default();
+    let lift = 0.082f32;
+    // Intersections on the two inner arterial boulevards (x = +/-48): secondary cross street at z = 104,
+    // arterial cross street at z = 48. Skip markings inside the crossing carriageways.
+    let cross_z = [(104.0f32, 4.0f32), (48.0f32, 7.0f32)];
+    for &bx in &[48.0f32, -48.0f32] {
+        // Double-yellow centerline segments.
+        let mut z = 14.0f32;
+        while z < 190.0 {
+            let zc = z + 3.0;
+            let mut skip = false;
+            for &(cz, half) in &cross_z {
+                if (zc - cz).abs() < half + 5.0 {
+                    skip = true;
+                }
+            }
+            if !skip {
+                push_ground_decal(&mut m, &layout, 6, bx, zc, 0.95, 5.85, 0.0, lift);
+            }
+            z += 6.2;
+        }
+        // Dashed white lane dividers either side of the viaduct median.
+        for &lx in &[bx - 3.65, bx + 3.65] {
+            let mut z = 16.0f32;
+            while z < 188.0 {
+                let zc = z + 3.25;
+                let mut skip = false;
+                for &(cz, half) in &cross_z {
+                    if (zc - cz).abs() < half + 5.5 {
+                        skip = true;
+                    }
+                }
+                if !skip {
+                    push_ground_decal(&mut m, &layout, 7, lx, zc, 0.58, 6.2, 0.0, lift);
+                }
+                z += 6.8;
+            }
+        }
+        // Crosswalks across the boulevard at both approaches to each intersection.
+        for &(cz, half) in &cross_z {
+            for sign in [-1.0f32, 1.0] {
+                let zc = cz + sign * (half + 2.15);
+                push_ground_decal(&mut m, &layout, 0, bx, zc, 13.1, 3.35, 0.0, lift);
+            }
+        }
+        // Stop bars on both approach halves.
+        for &(cz, half) in &cross_z {
+            push_ground_decal(&mut m, &layout, 8, bx + 3.35, cz - half - 4.0, 6.0, 1.45, 0.0, lift);
+            push_ground_decal(&mut m, &layout, 8, bx - 3.35, cz + half + 4.0, 6.0, 1.45, 0.0, lift);
+        }
+        // Lane direction arrows.
+        let arrow_rows = [
+            (136.0f32, 1usize, 4usize),
+            (128.0, 4, 1),
+            (90.0, 1, 2),
+            (82.0, 4, 1),
+            (74.0, 1, 4),
+            (34.0, 1, 2),
+        ];
+        for &(z, slot_w, slot_e) in &arrow_rows {
+            push_ground_decal(&mut m, &layout, slot_w, bx - 4.75, z, 1.15, 3.0, std::f32::consts::PI, lift);
+            push_ground_decal(&mut m, &layout, slot_e, bx - 1.95, z, 1.15, 3.0, std::f32::consts::PI, lift);
+            push_ground_decal(&mut m, &layout, slot_e, bx + 1.95, z, 1.15, 3.0, 0.0, lift);
+            push_ground_decal(&mut m, &layout, slot_w, bx + 4.75, z, 1.15, 3.0, 0.0, lift);
+        }
+        // Hatching islands near the intersections.
+        push_ground_decal(&mut m, &layout, 9, bx + 3.65, 113.5, 1.9, 3.4, 0.0, lift);
+        push_ground_decal(&mut m, &layout, 9, bx - 3.65, 37.0, 1.9, 3.4, 0.0, lift);
+        // Cast-iron manhole covers scattered in the lanes.
+        for &(mx, mz) in &[
+            (bx - 3.9, 133.0f32),
+            (bx + 4.1, 116.0),
+            (bx - 4.3, 90.0),
+            (bx + 2.0, 76.0),
+            (bx - 2.0, 66.0),
+            (bx + 4.2, 56.0),
+            (bx + 4.0, 158.0),
+        ] {
+            push_ground_decal(&mut m, &layout, 10, mx, mz, 1.02, 1.02, 0.0, lift);
+        }
+        // Storm-drain grates in both gutters.
+        for &gx in &[bx - 6.55, bx + 6.55] {
+            let mut gz = 54.0f32;
+            while gz < 168.0 {
+                let mut skip = false;
+                for &(cz, half) in &cross_z {
+                    if (gz - cz).abs() < half + 4.5 {
+                        skip = true;
+                    }
+                }
+                if !skip {
+                    push_ground_decal(&mut m, &layout, 11, gx, gz, 0.82, 1.25, 0.0, lift);
+                }
+                gz += 15.5;
+            }
+        }
+        // Painted road text near the intersection approach.
+        push_ground_decal(&mut m, &layout, 15, bx + 2.0, 142.0, 1.35, 1.85, 0.0, lift);
+        push_ground_decal(&mut m, &layout, 15, bx - 2.0, 70.0, 1.35, 1.85, std::f32::consts::PI, lift);
+    }
+    // Align storm-grate decals with the actual rising-steam vent positions from the grammar grates.
+    for s in &fx.steam {
+        if s.kind == 1 {
+            push_ground_decal(&mut m, &layout, 11, s.pos.x, s.pos.z, 1.08, 1.08, 0.0, lift + 0.004);
+        }
+    }
+    m.fill_missing();
+    m.recompute_tangents();
+    let tris = m.triangle_count();
+    let id = renderer.upload_mesh(&m);
+    let mut mi = MeshInstance::new(id, mark_mat, Mat4::IDENTITY);
+    mi.tint = [1.0, 1.0, 1.0, 1.0];
+    mi.emissive = 0.0;
+    mi.flags = InstanceFlags::NONE;
+    scene.instances.push(mi);
+    scene.triangle_count += tris;
+    eprintln!("[cyber] street-marking atlas decals: {} tris (crosswalks, centerlines, arrows, manholes, grates aligned with steam vents)", tris);
+}
+
+fn add_cyber_distant_skyline(renderer: &mut Renderer, scene: &mut CityScene) {
+    // Distant megalopolis silhouette ring (radius 285..460 m) so aerial views never show a floating diorama edge.
+    let concrete_mat = scene.palette_mats[0];
+    let mut rng = Rng::new(0x9C17_5A11);
+    let eye_az = 132.0f32.atan2(112.0);
+    let aerial_eye = Vec3::new(112.0, 126.0, 132.0);
+    let mut towers = MeshData::default();
+    let mut beacons_amber = MeshData::default();
+    let mut beacons_cyan = MeshData::default();
+    let mut beacons_mag = MeshData::default();
+    let mut placed: Vec<Vec2> = Vec::new();
+    let mut tower_count = 0usize;
+    let mut attempts = 0usize;
+    while tower_count < 90 && attempts < 1000 {
+        attempts += 1;
+        let r = rng.range(292.0, 462.0);
+        let a = rng.range(0.0, std::f32::consts::TAU);
+        let cx = a.cos() * r;
+        let cz = a.sin() * r;
+        let az = cz.atan2(cx);
+        let mut daz = az - eye_az;
+        while daz > std::f32::consts::PI {
+            daz -= std::f32::consts::TAU;
+        }
+        while daz < -std::f32::consts::PI {
+            daz += std::f32::consts::TAU;
+        }
+        // Keep the aerial camera corridor and its near-side foreground free of obstructions.
+        if daz.abs() < 0.62 {
+            continue;
+        }
+        if (Vec3::new(cx, 0.0, cz) - Vec3::new(aerial_eye.x, 0.0, aerial_eye.z)).length() < 140.0 {
+            continue;
+        }
+        let slender = 0.72 + 0.28 * rng.f32();
+        let hw = rng.range(5.5, 13.5) * (0.85 + r * 0.0009) * slender;
+        let hd = rng.range(5.0, 12.5) * (0.85 + r * 0.0009) * slender;
+        let p2 = Vec2::new(cx, cz);
+        if placed.iter().any(|q| (*q - p2).length() < (hw + hd) * 1.35 + 5.0) {
+            continue;
+        }
+        placed.push(p2);
+        let height = if r < 350.0 {
+            rng.range(24.0, 58.0)
+        } else {
+            let big = rng.f32() < 0.18;
+            if big { rng.range(74.0, 118.0) } else { rng.range(32.0, 78.0) }
+        };
+        let base_y = -9.0f32;
+        let yaw = -a + rng.range(-0.35, 0.35);
+        let rot = Mat4::from_rotation_y(yaw);
+        let body = prims::box_(Vec3::new(hw, height * 0.5, hd));
+        towers.merge_xf(&body, &(Mat4::from_translation(Vec3::new(cx, base_y + height * 0.5, cz)) * rot));
+        // Stepped megastructure crown and antenna spire on the tallest silhouettes.
+        let upper_h = height * rng.range(0.08, 0.20);
+        let bw = hw * rng.range(0.42, 0.70);
+        let bd = hd * rng.range(0.42, 0.70);
+        let crown = prims::box_(Vec3::new(bw, upper_h * 0.5, bd));
+        towers.merge_xf(&crown, &(Mat4::from_translation(Vec3::new(cx, base_y + height + upper_h * 0.5, cz)) * rot));
+        if height > 28.0 {
+            let sp_h = rng.range(4.0, 10.0) + if height > 90.0 { rng.range(8.0, 16.0) } else { 0.0 };
+            let spire = prims::box_(Vec3::new(0.42, sp_h * 0.5, 0.42));
+            towers.merge_xf(&spire, &Mat4::from_translation(Vec3::new(cx, base_y + height + upper_h + sp_h * 0.5, cz)));
+        }
+        // Sparse tiny amber / cyan / magenta window bands and rooftop beacons.
+        let strip_colors = rng.next_u32() % 3;
+        let n_strips = 1 + (rng.next_u32() % 2) as usize;
+        for k in 0..n_strips {
+            let y = base_y + height * (0.25 + 0.55 * (k as f32 + rng.f32()) / n_strips as f32);
+            let len = hw * rng.range(0.18, 0.42);
+            let half = Vec3::new(len, 0.20, 0.22);
+            let off = Vec3::new(rng.range(-hw * 0.35, hw * 0.35), 0.0, -hd - 0.24);
+            let c = Vec3::new(cx, y, cz) + rot.transform_vector3(off);
+            let mesh = match strip_colors {
+                0 => &mut beacons_amber,
+                1 => &mut beacons_cyan,
+                _ => &mut beacons_mag,
+            };
+            let strip = prims::box_(half);
+            mesh.merge_xf(&strip, &(Mat4::from_translation(c) * rot));
+        }
+        if height > 78.0 && rng.f32() < 0.55 {
+            let bl = Vec3::new(cx, base_y + height + upper_h + 1.0, cz);
+            let dot = prims::uv_sphere(0.42, 5, 3);
+            let mesh = if rng.f32() < 0.55 { &mut beacons_amber } else { &mut beacons_cyan };
+            mesh.merge_xf(&dot, &Mat4::from_translation(bl));
+        }
+        tower_count += 1;
+    }
+    for mesh in [&mut towers, &mut beacons_amber, &mut beacons_cyan, &mut beacons_mag] {
+        mesh.fill_missing();
+        mesh.recompute_tangents();
+    }
+    let tower_tris = towers.triangle_count();
+    let towers_id = renderer.upload_mesh(&towers);
+    let mut mi = MeshInstance::new(towers_id, concrete_mat, Mat4::IDENTITY);
+    mi.tint = [0.015, 0.020, 0.030, 1.0];
+    mi.flags = InstanceFlags::NONE;
+    scene.instances.push(mi);
+    scene.triangle_count += tower_tris;
+    for (mesh, col) in [
+        (&beacons_amber, [3.1, 1.35, 0.24f32]),
+        (&beacons_cyan, [0.14, 1.45, 2.05f32]),
+        (&beacons_mag, [1.75, 0.16, 1.05f32]),
+    ] {
+        if mesh.indices.is_empty() {
+            continue;
+        }
+        let tris = mesh.triangle_count();
+        let id = renderer.upload_mesh(mesh);
+        let mat = cyber_unlit_material(renderer, col);
+        let mut bi = MeshInstance::new(id, mat, Mat4::IDENTITY);
+        bi.tint = [1.0, 1.0, 1.0, 1.0];
+        bi.emissive = 1.0;
+        bi.flags = InstanceFlags::UNLIT;
+        scene.instances.push(bi);
+        scene.triangle_count += tris;
+    }
+    // Extend a dark ground skirt far beyond the detailed terrain so its straight edge never cuts the horizon.
+    let mut skirt = MeshData::default();
+    let sx = 9000.0f32;
+    let sy = 1.2f32;
+    skirt.positions.extend_from_slice(&[[-sx, sy, -sx], [sx, sy, -sx], [sx, sy, sx], [-sx, sy, sx]]);
+    skirt.normals.extend_from_slice(&[[0.0, 1.0, 0.0]; 4]);
+    skirt.tangents.extend_from_slice(&[[1.0, 0.0, 0.0, 1.0]; 4]);
+    skirt.uvs.extend_from_slice(&[[0.0, 0.0], [sx, 0.0], [sx, sx], [0.0, sx]]);
+    skirt.colors.extend_from_slice(&[[1.0, 1.0, 1.0, 1.0]; 4]);
+    skirt.indices.extend_from_slice(&[0, 3, 2, 0, 2, 1]);
+    skirt.fill_missing();
+    skirt.recompute_tangents();
+    let skirt_tris = skirt.triangle_count();
+    let skirt_id = renderer.upload_mesh(&skirt);
+    let mut ski = MeshInstance::new(skirt_id, concrete_mat, Mat4::IDENTITY);
+    ski.tint = [0.02, 0.025, 0.035, 1.0];
+    ski.flags = InstanceFlags::NONE;
+    scene.instances.push(ski);
+    scene.triangle_count += skirt_tris;
+    eprintln!("[cyber] distant megalopolis skyline ring: {} towers ({} tris) + horizon ground skirt", tower_count, tower_tris);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_hero_spot(
+    scene: &mut CityScene,
+    pos: Vec3,
+    dir: Vec3,
+    color: [f32; 3],
+    intensity: f32,
+    radius: f32,
+    inner: f32,
+    outer: f32,
+) -> usize {
+    let mut l = Light::spot(pos, dir, inner, outer, color, intensity, radius);
+    l.casts_shadow = true;
+    let idx = scene.lights.len();
+    scene.lights.push(l);
+    idx
+}
+
+/// Mounts close-up atlas signage on the wall of the skybridge hero alley so the narrow canyon has clean,
+/// readable neon lettering at eye level (in addition to the boulevard and viaduct sign programs).
+fn add_cyber_hero_signage(scene: &mut CityScene, shots: &CyberShots) {
+    let Some(atlas_mat) = scene.cyber_sign_mat else { return };
+    let cards = scene.sign_cards.clone();
+    if cards.is_empty() {
+        return;
+    }
+    let eye2 = Vec2::new(shots.skybridge.eye.x, shots.skybridge.eye.z);
+    let tgt2 = Vec2::new(shots.skybridge.target.x, shots.skybridge.target.z);
+    let d = (tgt2 - eye2).normalize_or_zero();
+    if d.length_squared() < 0.5 {
+        return;
+    }
+    let perp = Vec2::new(-d.y, d.x);
+    let slots = [14usize, 1, 15, 9, 7, 6];
+    let cols = [
+        [1.0, 0.14, 0.18],
+        [1.0, 0.58, 0.12],
+        [1.0, 0.14, 0.18],
+        [1.0, 0.28, 0.16],
+        [1.0, 0.12, 0.68],
+        [1.0, 0.58, 0.12],
+    ];
+    let fracs = [0.18f32, 0.34, 0.50, 0.68, 0.82];
+    let mut placed = 0usize;
+    for (k, &frac) in fracs.iter().enumerate() {
+        let c = eye2.lerp(tgt2, frac);
+        let side = if k % 2 == 0 { 1.0f32 } else { -1.0f32 };
+        let mut hit: Option<Vec2> = None;
+        for step in 1..=18 {
+            let dist = step as f32 * 0.20;
+            let p = c + perp * side * dist;
+            let probe = Vec3::new(p.x, cyber_height(p.x, p.y) + 3.0, p.y);
+            if point_hits_collider(&scene.city.colliders, probe, 0.08) {
+                hit = Some(p);
+                break;
+            }
+        }
+        let Some(wp) = hit else { continue };
+        let slot = slots[(k + 1) % slots.len()];
+        let Some(&card_id) = cards.get(slot) else { continue };
+        let inward = -perp * side;
+        let yaw = (-inward.y).atan2(inward.x);
+        let s = 1.0 + 0.28 * ((k * 7 + 3) % 3) as f32;
+        let hgt = 2.35 + 0.55 * ((k * 5 + 1) % 3) as f32;
+        let pos = Vec3::new(
+            wp.x + inward.x * 0.16,
+            cyber_height(wp.x, wp.y) + hgt,
+            wp.y + inward.y * 0.16,
+        );
+        let xf = Mat4::from_translation(pos)
+            * Mat4::from_rotation_y(yaw)
+            * Mat4::from_scale(Vec3::new(1.0, s, s));
+        let mut mi = MeshInstance::new(card_id, atlas_mat, xf);
+        mi.emissive = 1.9 + 0.35 * ((k % 3) as f32);
+        mi.flags = InstanceFlags::UNLIT;
+        scene.instances.push(mi);
+        scene.triangle_count += 4;
+        let col = cols[k % cols.len()];
+        scene.lights.push(Light::point(
+            pos + Vec3::new(inward.x * 0.8, 0.0, inward.y * 0.8),
+            col,
+            0.9,
+            8.5,
+        ));
+        placed += 1;
+    }
+    if placed > 0 {
+        eprintln!("[cyber] skybridge alley hero atlas signs: {placed}");
+    }
+}
+
+/// Track B2 hero lighting: 16 shadow-casting spot lights across boulevard lamps, under-viaduct sodium/cyan
+/// pools, the z=104 intersection, the skybridge alley, and parked spinner AV headlights -> 16-tile shadow atlas.
+fn add_cyber_hero_lights(scene: &mut CityScene, shots: &CyberShots) {
+    // Collect the actual gooseneck streetlamp luminaire positions placed by the grammar along the main boulevard.
+    let mut lamp_heads: Vec<Vec3> = Vec::new();
+    for inst in &scene.city.instances {
+        let name = scene.city.kit_meshes[inst.kit_mesh].name.as_str();
+        if name == "gooseneck_lamp_3" {
+            let p = inst.transform.transform_point3(Vec3::new(0.0, 6.30, 2.05));
+            if p.x > 38.0 && p.x < 58.0 && p.z > 40.0 && p.z < 190.0 {
+                lamp_heads.push(p);
+            }
+        }
+    }
+    lamp_heads.sort_by(|a, b| a.z.total_cmp(&b.z));
+    let mut used = vec![false; lamp_heads.len()];
+    let targets = [138.0f32, 128.0, 118.0, 108.0, 96.0, 84.0];
+    let mut street_spots = 0usize;
+    for (i, &tz) in targets.iter().enumerate() {
+        let side_x = if i % 2 == 0 { 40.4f32 } else { 55.6f32 };
+        let mut best: Option<(f32, usize)> = None;
+        for (k, p) in lamp_heads.iter().enumerate() {
+            if used[k] {
+                continue;
+            }
+            let d = (p.z - tz).abs() + (p.x - side_x).abs() * 0.5;
+            if d < 7.0 && best.as_ref().map_or(true, |(bd, _)| d < *bd) {
+                best = Some((d, k));
+            }
+        }
+        let pos = if let Some((_, k)) = best {
+            used[k] = true;
+            lamp_heads[k]
+        } else {
+            Vec3::new(side_x, cyber_height(side_x, tz) + 0.24 + 6.40, tz)
+        };
+        let color = if i % 2 == 0 { [1.0, 0.42, 0.10] } else { [0.07, 0.62, 1.0] };
+        let dir = Vec3::new((48.0 - pos.x) * 0.055, -1.0, 0.04).normalize();
+        push_hero_spot(scene, pos + Vec3::Y * 0.06, dir, color, 76.0 + (i as f32) * 2.5, 18.0, 0.12, 0.36);
+        street_spots += 1;
+    }
+    // Under-viaduct sodium & cyan pools carving cones through the rain mist around the piers.
+    for (i, &z) in [122.0f32, 98.0].iter().enumerate() {
+        let x = if i == 0 { 46.0 } else { 50.0 };
+        let pos = Vec3::new(x, cyber_height(x, z) + 8.18, z);
+        let color = if i == 0 { [1.0, 0.48, 0.16] } else { [0.30, 0.80, 1.0] };
+        let dir = Vec3::new(if i == 0 { 0.12 } else { -0.12 }, -1.0, 0.0).normalize();
+        push_hero_spot(scene, pos, dir, color, 90.0, 20.0, 0.16, 0.40);
+    }
+    // Hero intersection (main boulevard x = 48, secondary cross street z = 104): cyan + magenta pools.
+    for (i, &x) in [43.6f32, 52.4].iter().enumerate() {
+        let gy = cyber_height(x, 104.0);
+        let pos = Vec3::new(x, gy + 9.6, 104.0);
+        let target = Vec3::new(48.0 + if i == 0 { 2.0 } else { -2.0 }, gy + 0.2, 104.0);
+        let color = if i == 0 { [0.14, 0.78, 1.0] } else { [1.0, 0.14, 0.62] };
+        push_hero_spot(scene, pos, target - pos, color, 82.0, 20.0, 0.14, 0.38);
+    }
+    // Alley pools along the skybridge hero camera axis (hanging below the conduit height).
+    let eye = shots.skybridge.eye;
+    let target = shots.skybridge.target;
+    let a_dir = Vec3::new(target.x - eye.x, 0.0, target.z - eye.z).normalize_or_zero();
+    for (i, &frac) in [0.28f32, 0.62].iter().enumerate() {
+        let p = eye.lerp(target, frac);
+        let pos = Vec3::new(p.x, cyber_height(p.x, p.z) + 5.25, p.z);
+        let color = if i == 0 { [1.0, 0.16, 0.66] } else { [0.12, 0.80, 1.0] };
+        let dir = Vec3::new(-a_dir.x * 0.10, -1.0, -a_dir.z * 0.10).normalize();
+        push_hero_spot(scene, pos, dir, color, 17.0, 12.0, 0.14, 0.38);
+    }
+    // Parked spinner AV headlights along the central boulevard: cool volumetric cones cutting the wet asphalt.
+    let cars: [(f32, f32, f32); 4] = [
+        (42.55, 138.0, 0.0),
+        (42.55, 122.0, 0.0),
+        (53.45, 130.0, std::f32::consts::PI),
+        (53.45, 114.0, std::f32::consts::PI),
+    ];
+    for (x, z, yaw) in cars {
+        let base = Mat4::from_translation(Vec3::new(x, cyber_height(x, z) + 0.055, z)) * Mat4::from_rotation_y(yaw);
+        let nose = base.transform_point3(Vec3::new(0.0, 0.52, -2.50));
+        let dir = base.transform_vector3(Vec3::new(0.0, -0.075, -1.0)).normalize();
+        push_hero_spot(scene, nose + dir * 0.28, dir, [0.62, 0.84, 1.0], 50.0, 15.0, 0.07, 0.24);
+    }
+    eprintln!(
+        "[cyber] hero shadowed spot lights: {} ({} streetlamp goosenecks, 2 under-viaduct, 2 intersection, 2 alley, 4 AV headlights; 16-tile atlas)",
+        street_spots + 10,
+        street_spots
     );
 }
 
@@ -3879,28 +4892,27 @@ fn placeholder_cam(eye: Vec3, target: Vec3, fov_deg: f32) -> ShotCam {
 
 fn cyber_env(aerial: bool) -> Environment {
     let mut env = Environment::at_time(21.85);
-    // Aerial: thin high-altitude rain haze so the deep indigo-black storm sky stays dramatic and
-    // the towers / neon billboards / AV light trails read with razor-sharp contrast (no grey washout).
-    env.fog_density = if aerial { 0.00024 } else { 0.00092 };
-    env.cloud_coverage = if aerial { 0.34 } else { 0.58 };
+    // Track B3: moody light-polluted megalopolis skyglow + under-lit storm deck (never a black void).
+    // Street fog density is raised just enough for the Track B2 froxel fog to carve visible 3D lamp cones.
+    env.fog_density = if aerial { 0.00003 } else { 0.0022 };
+    env.cloud_coverage = 0.76;
     env.wind = Vec2::new(4.4, 1.7);
-    env.exposure_bias = if aerial { -0.08 } else { -0.34 };
-    // Night: the sun is far below the horizon. Its outer illuminance stays at the 128 klx daylight
-    // constant in Environment::at_time, which fed the sky aerial-perspective LUT a giant grey twilight
-    // glow over the city. Zero it so the sky is a deep moody indigo-black with razor-sharp contrast.
+    env.exposure_bias = if aerial { 1.85 } else { -0.45 };
+    env.horizon_glow_color = Vec3::new(0.16, 0.34, 0.44);
+    env.horizon_glow_intensity = if aerial { 0.36 } else { 0.28 };
+    env.horizon_glow_falloff = 4.0;
+    // Night: the sun is far below the horizon. Zero outer illuminance so the sky keeps a brooding
+    // light-polluted urban glow rather than a grey twilight wash.
     env.sun_outer_illuminance = 0.0;
-    // Mid-deep night: point the celestial sun straight below the horizon so the sky-view LUT has no
-    // lingering twilight forward-scatter halo in the sunset azimuth. Sky falls to brooding indigo-black.
     env.celestial_sun_dir = Vec3::new(0.0, -1.0, 0.0);
     // Keep moon subtle so wet asphalt reads as deep nocturnal obsidian rather than washed-out blue.
     env.moon_illuminance *= if aerial { 0.42 } else { 0.32 };
-    // Moody deep indigo-teal cyberpunk smog: dark smoky slate zenith grading into muted teal mist
-    // so wet concrete & puddles stay dark charcoal while magenta/cyan/amber neon pools pop strongly.
-    env.sky_zenith = Vec3::new(0.0005, 0.0014, 0.0036);
-    env.sky_horizon = Vec3::new(0.0012, 0.0030, 0.0052);
-    env.ground_ambient = Vec3::new(0.0005, 0.0014, 0.0024);
-    let fill = Vec3::new(0.22, 0.44, 0.78) * if aerial { 0.0036 } else { 0.0026 };
-    let smog_bounce = Vec3::new(0.95, 0.16, 0.58) * if aerial { 0.0004 } else { 0.0007 };
+    // Deep indigo-teal smog zenith grading into glowing cyan-teal horizon haze.
+    env.sky_zenith = Vec3::new(0.0007, 0.0018, 0.0042);
+    env.sky_horizon = Vec3::new(0.0016, 0.0040, 0.0066);
+    env.ground_ambient = Vec3::new(0.0006, 0.0016, 0.0028);
+    let fill = Vec3::new(0.22, 0.44, 0.78) * if aerial { 0.0040 } else { 0.0030 };
+    let smog_bounce = Vec3::new(0.95, 0.16, 0.58) * if aerial { 0.00045 } else { 0.0008 };
     env.ambient_fill += fill + smog_bounce;
     for v in &mut env.ambient_cube {
         *v += fill + smog_bounce * 0.6;
@@ -3909,20 +4921,17 @@ fn cyber_env(aerial: bool) -> Environment {
 }
 
 fn cyber_weather(aerial: bool) -> WeatherState {
-    // Required gossamer-rain / rich wet-puddle atmosphere exactly as specified for Neo-Kestrel.
-    // Aerial: keep wet streets & fine gossamer streaks but below the 32-sheet rain-curtain threshold
-    // (those distant grey sheets stack up into a washout when viewed from 150 m up) and calm the
-    // gust wisps so the night skyline keeps razor-sharp contrast.
+    // Track B5: crisp mirror puddles alongside damp cracked photogrammetry asphalt.
     if aerial {
-        let mut w = WeatherState::from_params(0.10, 0.0, 0.92, 0.72, 0.0);
-        w.fog_boost = 0.00005;
-        w.cloud_coverage_override = Some(0.30);
+        let mut w = WeatherState::from_params(0.10, 0.0, 0.90, 0.64, 0.0);
+        w.fog_boost = 0.00002;
+        w.cloud_coverage_override = Some(0.76);
         w.wind_boost = Vec2::new(-1.25, -0.55);
         return w;
     }
-    let mut w = WeatherState::from_params(0.45, 0.0, 0.92, 0.72, 0.0);
-    w.fog_boost = 0.00065;
-    w.cloud_coverage_override = Some(0.52);
+    let mut w = WeatherState::from_params(0.55, 0.0, 0.85, 0.58, 0.0);
+    w.fog_boost = 0.0010;
+    w.cloud_coverage_override = Some(0.76);
     w.wind_boost = Vec2::new(1.0, 0.45);
     w
 }
@@ -3957,7 +4966,7 @@ fn fantasy_env_interior() -> Environment {
 fn cyber_env_interior() -> Environment {
     let mut env = cyber_env(false);
     env.fog_density = 0.00065;
-    env.exposure_bias = -0.04;
+    env.exposure_bias = -0.32;
     env
 }
 
@@ -4415,6 +5424,7 @@ struct CyberShots {
     aerial: ShotCam,
     street: ShotCam,
     skybridge: ShotCam,
+    viaduct: ShotCam,
     interior: ShotCam,
 }
 
@@ -4427,12 +5437,23 @@ struct FantasyShots {
 
 fn cyber_shots(scene: &CityScene) -> Result<CyberShots, String> {
     let city = &scene.city;
-    // 1) Elevated 3/4 aerial across the dense 500x500 m neon metropolis.
-    let aerial = placeholder_cam(
-        Vec3::new(252.0, 152.0, 274.0),
-        Vec3::new(0.0, 36.0, -4.0),
-        49.0,
-    );
+    // 1) Elevated 3/4 aerial drone over the dense 500x500 m neon metropolis, looking across the
+    //    lit district towards the distant megalopolis skyline ring and storm deck.
+    let mut aerial: Option<ShotCam> = None;
+    for (ex, ey, ez, tx, ty, tz, fov) in [
+        (112.0f32, 126.0f32, 132.0f32, 0.0f32, 66.0f32, -24.0f32, 60.0f32),
+        (142.0, 122.0, 168.0, 0.0, 62.0, -22.0, 60.0),
+        (88.0, 132.0, 152.0, 0.0, 68.0, -20.0, 62.0),
+        (176.0, 126.0, 194.0, 0.0, 58.0, -20.0, 58.0),
+    ] {
+        let eye = Vec3::new(ex, ey, ez);
+        let target = Vec3::new(tx, ty, tz);
+        if validate_cam(city, "cyber_aerial", eye, target, 1.5, 1.5).is_ok() {
+            aerial = Some(placeholder_cam(eye, target, fov));
+            break;
+        }
+    }
+    let aerial = aerial.unwrap_or_else(|| placeholder_cam(Vec3::new(206.0, 132.0, 226.0), Vec3::new(0.0, 36.0, -4.0), 52.0));
     validate_cam(city, "cyber_aerial", aerial.eye, aerial.target, 1.0, 1.0)?;
 
     // 2) True first-person perspective (FPP, 1.75 m eye height) standing on the rain-slicked boulevard
@@ -4553,14 +5574,38 @@ fn cyber_shots(scene: &CityScene) -> Result<CyberShots, String> {
     validate_cam(city, "cyber_skybridge_alley", skybridge.eye, skybridge.target, 0.14, 0.12)?;
     check_no_overlap_buildings(city, "cyber_skybridge_alley", skybridge.eye, 1.0)?;
 
-    // 4) Sheltered dry corporate lobby looking out through the open doorway at the wet neon street.
+    // 4) Elevated highway / monorail viaduct overpass: deck, piers, monorail and neon canyon in one frame.
+    let mut viaduct: Option<ShotCam> = None;
+    for (ex, ey, ez, tx, ty, tz, fov) in [
+        (51.6f32, 2.6f32, 139.5f32, 47.8f32, 9.6f32, 108.0f32, 64.0f32),
+        (44.6, 3.2, 143.0, 48.2, 9.8, 110.0, 66.0),
+        (52.2, 3.6, 130.0, 47.6, 9.4, 100.0, 66.0),
+        (44.4, 2.2, 152.0, 48.0, 8.8, 120.0, 68.0),
+    ] {
+        let eye = Vec3::new(ex, cyber_height(ex, ez) + ey, ez);
+        let target = Vec3::new(tx, cyber_height(tx, tz) + ty, tz);
+        if validate_cam(city, "cyber_viaduct_overpass", eye, target, 0.14, 0.20).is_ok()
+            && check_no_overlap_buildings(city, "cyber_viaduct_overpass", eye, 1.0).is_ok()
+        {
+            viaduct = Some(placeholder_cam(eye, target, fov));
+            break;
+        }
+    }
+    let viaduct = viaduct.unwrap_or_else(|| {
+        let eye = Vec3::new(44.3, cyber_height(44.3, 137.5) + 6.0, 137.5);
+        let target = Vec3::new(48.0, cyber_height(48.0, 106.0) + 10.2, 106.0);
+        placeholder_cam(eye, target, 64.0)
+    });
+    validate_cam(city, "cyber_viaduct_overpass", viaduct.eye, viaduct.target, 0.10, 0.12)?;
+
+    // 5) Sheltered dry corporate lobby looking out through the open doorway at the wet neon street.
     let hero_idx = city
         .hero_enterables
         .iter()
         .position(|h| h.archetype.contains("Lobby"))
         .unwrap_or(0);
     let interior = find_interior_shot(city, &city.hero_enterables[hero_idx], "cyber_interior_lobby")?;
-    Ok(CyberShots { aerial, street, skybridge, interior })
+    Ok(CyberShots { aerial, street, skybridge, viaduct, interior })
 }
 
 /// True if direct golden-hour sun reaches the ground at `p` (no building casts a shadow over it).
@@ -4700,10 +5745,38 @@ fn fantasy_shots(scene: &CityScene) -> Result<FantasyShots, String> {
 // Telemetry helpers
 // ------------------------------------------------------------------------------------------------
 
+fn fmt_passes(st: &FrameStats) -> String {
+    let wanted = [
+        pass_names::SHADOWS,
+        pass_names::PREPASS,
+        pass_names::FORWARD,
+        pass_names::SKY,
+        pass_names::CLOUDS,
+        pass_names::SHAFTS,
+        pass_names::VOLUMETRIC_FOG,
+        pass_names::HIZ,
+        pass_names::SSR,
+        pass_names::TRANSPARENT,
+        pass_names::WEATHER,
+        pass_names::TAA,
+        pass_names::BLOOM,
+        pass_names::POST,
+    ];
+    let mut parts = Vec::new();
+    for name in wanted {
+        if let Some(p) = st.passes.iter().find(|p| p.name == name) {
+            if let Some(ms) = p.gpu_ms {
+                parts.push(format!("{name} {ms:.2}ms"));
+            }
+        }
+    }
+    parts.join(" | ")
+}
+
 fn fmt_stats(st: &FrameStats) -> String {
     let fps = if st.gpu_ms > 1e-4 { 1000.0 / st.gpu_ms } else { 0.0 };
     format!(
-        "size {}x{} | render {}x{} | GPU {:.2} ms ({:.1} FPS) | CPU {:.2} ms | draw_calls {} | triangles {} (main_view {}) | instances {} drawn / {} culled | batches {} | lights {} | timing={}",
+        "size {}x{} | render {}x{} | GPU {:.2} ms ({:.1} FPS) | CPU {:.2} ms | draw_calls {} | triangles {} (main_view {}) | instances {} drawn / {} culled | batches {} | lights {} | timing={} | passes: {}",
         st.output_size.0,
         st.output_size.1,
         st.render_size.0,
@@ -4718,7 +5791,8 @@ fn fmt_stats(st: &FrameStats) -> String {
         st.instances_culled,
         st.batches,
         st.lights,
-        st.gpu_timing_available
+        st.gpu_timing_available,
+        fmt_passes(st)
     )
 }
 
@@ -4758,45 +5832,6 @@ fn upload_local_part(
     scene.instances.push(mi);
 }
 
-/// Synthesizes a crisp high-res screen material from the NeonSignage blueprint with authored UV scale.
-fn synth_screen_material(
-    renderer: &mut Renderer,
-    name: &str,
-    primary: [f32; 3],
-    secondary: [f32; 3],
-    seed: u32,
-    emissive: f32,
-) -> MaterialId {
-    let bp = MaterialBlueprint {
-        name: name.into(),
-        base_color: [0.92, 0.92, 0.96],
-        roughness: 0.24,
-        metallic: 0.35,
-        emissive_strength: 3.4,
-        pattern: PatternLayer::NeonSignage {
-            bars: 6,
-            glyphs: 9,
-            primary_rgb: primary,
-            secondary_rgb: secondary,
-            frame_metal: true,
-        },
-        wear: vec![WearLayer::CavityGrime { strength: 0.22, color: [0.03, 0.03, 0.05] }],
-        seed,
-    };
-    let set = synthesize_material(&bp, 512);
-    let mut d = MaterialDesc::standard(&set.albedo, &set.normal, &set.orm);
-    d.base_color = [1.0, 1.0, 1.0, 1.0];
-    d.emissive = [emissive, emissive, emissive];
-    d.uv_scale = 1.0;
-    d.triplanar = false;
-    d.detail_strength = 0.0;
-    d.detail_scale = 6.0;
-    d.height_scale = 0.0;
-    d.roughness = 1.0;
-    d.metallic = 1.0;
-    renderer.create_material(&d)
-}
-
 /// Adds arcade/lobby neon dressing to the featured cyberpunk corporate lobby (world-facing interior).
 fn dress_cyber_lobby(renderer: &mut Renderer, scene: &mut CityScene) {
     let Some(hero) = scene.city.hero_enterables.iter().find(|h| h.archetype.contains("Lobby")).or_else(|| scene.city.hero_enterables.first()).cloned() else { return };
@@ -4819,29 +5854,34 @@ fn dress_cyber_lobby(renderer: &mut Renderer, scene: &mut CityScene) {
     let mut mag = MeshData::default();
     let mut cy = MeshData::default();
     let mut steel_m = MeshData::default();
-    // Dedicated full-tile screen meshes: normalized [0,1]^2 UVs, viewed from inside (looking +Z).
-    let mut scr_mag = MeshData::default();
-    let mut scr_cy = MeshData::default();
+    // Track B4 signage atlas cards replace the old procedural pseudo-kanji wall/arcade screens.
+    let mut atlas_local = MeshData::default();
+    let atlas_layout = SignageAtlasLayout::grid(4, 4, [1.0, 1.0, 1.0]);
     // Subtle recessed cool-cyan floor trim strips (sleek dark polished slate lobby).
     let mut floor_trim = MeshData::default();
 
     // Wall displays flanking the doorway: far more screen real estate with full-tile UI.
     for (sx, half_w, mesh_kind) in [(-3.95f32, 1.78f32, 0u8), (3.95, 1.78, 1)] {
         let cy0 = floor + 2.72;
-        let half_h = 0.66f32;
         let zf = iz1 - 0.115;
         // Slight inward-facing tilt (5 degrees) toward the room center so both displays read from the doorway.
         let tilt = if sx < 0.0 { 0.09 } else { -0.09 };
         let _ = tilt;
-        let screen = if mesh_kind == 0 { &mut scr_mag } else { &mut scr_cy };
-        // pts order matches add_oriented_quad: [bottom-left, bottom-right, top-right, top-left] as seen looking +Z
-        // (camera looks +Z, so screen-right is -X).
-        let bl = Vec3::new(sx + half_w, cy0 - half_h, zf);
-        let br = Vec3::new(sx - half_w, cy0 - half_h, zf);
-        let tr = Vec3::new(sx - half_w, cy0 + half_h, zf);
-        let tl = Vec3::new(sx + half_w, cy0 + half_h, zf);
-        add_oriented_quad(screen, [bl, br, tr, tl], Vec3::NEG_Z, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], [1.0, 1.0, 1.0, 1.0]);
-        // Recessed frame bars around the screen.
+        let _ = half_w;
+        let slot = if mesh_kind == 0 { 0usize } else { 5usize };
+        push_sign_face_xy(
+            &mut atlas_local,
+            zf,
+            -1.0,
+            sx,
+            cy0,
+            1.46,
+            atlas_layout.uv_for_slot(slot),
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        // Recessed square frame bars around each atlas lightbox.
+        let half_w = 0.82f32;
+        let half_h = 0.82f32;
         for dy in [-half_h - 0.085f32, half_h + 0.085] {
             local_box(&mut frame, Vec3::new(sx, cy0 + dy, iz1 - 0.10), Vec3::new(half_w + 0.15, 0.085, 0.075));
         }
@@ -4869,15 +5909,20 @@ fn dress_cyber_lobby(renderer: &mut Renderer, scene: &mut CityScene) {
         let cx = ix1 - 0.48;
         local_box(&mut frame, Vec3::new(cx, floor + 0.95, cz), Vec3::new(0.34, 0.95, 0.36));
         local_box(&mut steel_m, Vec3::new(cx - 0.36, floor + 0.78, cz), Vec3::new(0.05, 0.55, 0.30));
-        // Screen quad facing into the room (-X), full-tile UI.
-        let screen = if kind == 0 { &mut scr_cy } else { &mut scr_mag };
+        // Square atlas screen card facing into the room (-X).
         let fx = cx - 0.402;
-        let bl = Vec3::new(fx, floor + 0.99, cz - 0.25);
-        let br = Vec3::new(fx, floor + 0.99, cz + 0.25);
-        let tr = Vec3::new(fx, floor + 1.54, cz + 0.25);
-        let tl = Vec3::new(fx, floor + 1.54, cz - 0.25);
-        add_oriented_quad(screen, [bl, br, tr, tl], Vec3::NEG_X, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], [1.0, 1.0, 1.0, 1.0]);
-        local_box(screen, Vec3::new(cx - 0.39, floor + 1.70, cz), Vec3::new(0.03, 0.085, 0.28));
+        let slot = if kind == 0 { 13usize } else { 7usize };
+        push_sign_face_yz(
+            &mut atlas_local,
+            fx,
+            -1.0,
+            floor + 1.265,
+            cz,
+            0.50,
+            atlas_layout.uv_for_slot(slot),
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        local_box(&mut frame, Vec3::new(cx - 0.39, floor + 1.70, cz), Vec3::new(0.03, 0.085, 0.28));
         local_box(&mut steel_m, Vec3::new(cx - 0.45, floor + 0.92, cz), Vec3::new(0.10, 0.035, 0.28));
     }
 
@@ -4893,28 +5938,22 @@ fn dress_cyber_lobby(renderer: &mut Renderer, scene: &mut CityScene) {
     upload_local_part(renderer, scene, &mut cy, cyan, xf, [1.0, 1.0, 1.0, 1.0], true);
     upload_local_part(renderer, scene, &mut steel_m, steel, xf, [1.0, 1.0, 1.0, 1.0], false);
 
-    // High-res screen materials (magenta/cyan UI) + subtle cool floor trim.
-    let scr_mag_mat = synth_screen_material(renderer, "lobby_screen_magenta", [1.0, 0.10, 0.62], [0.10, 0.80, 1.0], 0xC1BE_5001, 0.72);
-    let scr_cy_mat = synth_screen_material(renderer, "lobby_screen_cyan", [0.08, 0.78, 1.0], [1.0, 0.42, 0.72], 0xC1BE_5002, 0.72);
-    let trim_mat = unlit_material(renderer, [0.10, 0.52, 0.68]);
-    for (mesh, mat, emis, unlit) in [
-        (&mut scr_mag, scr_mag_mat, 0.62, true),
-        (&mut scr_cy, scr_cy_mat, 0.62, true),
-        (&mut floor_trim, trim_mat, 0.10, true),
-    ] {
-        if mesh.positions.is_empty() {
-            continue;
+    // Track B4 signage atlas lightboxes + subtle cool floor trim.
+    if let Some(atlas_mat) = scene.cyber_sign_mat {
+        if !atlas_local.positions.is_empty() {
+            atlas_local.fill_missing();
+            atlas_local.recompute_tangents();
+            let id = renderer.upload_mesh(&atlas_local);
+            let mut mi = MeshInstance::new(id, atlas_mat, xf);
+            mi.tint = [1.0, 1.0, 1.0, 1.0];
+            mi.emissive = 1.75;
+            mi.flags = InstanceFlags::UNLIT;
+            scene.instances.push(mi);
+            scene.triangle_count += atlas_local.triangle_count();
         }
-        mesh.fill_missing();
-        mesh.recompute_tangents();
-        let id = renderer.upload_mesh(mesh);
-        let mut mi = MeshInstance::new(id, mat, xf);
-        mi.tint = [1.0, 1.0, 1.0, 1.0];
-        mi.emissive = emis;
-        mi.flags = if unlit { InstanceFlags::UNLIT } else { InstanceFlags::CAST_SHADOW };
-        scene.instances.push(mi);
-        scene.triangle_count += mesh.triangle_count();
     }
+    let trim_mat = cyber_unlit_material(renderer, [0.10, 0.52, 0.68]);
+    upload_local_part(renderer, scene, &mut floor_trim, trim_mat, xf, [1.0, 1.0, 1.0, 1.0], true);
 
     let lp = |p: Vec3| xf.transform_point3(p);
     scene.lights.push(Light::point(lp(Vec3::new(-3.9, floor + 2.7, iz1 - 1.3)), [1.0, 0.22, 0.72], 0.30, 7.5));
@@ -6237,7 +7276,9 @@ fn run_perf_sweep(
     let avg_cpu = cpu.iter().sum::<f32>() / cpu.len().max(1) as f32;
     let power = read_power_status();
     eprintln!(
-        "[telemetry:{label}:sweep] {frames} frames @ 1920x1200 High (scale 0.80 temporal TAA) | median GPU {:.2} ms = {:.1} FPS | avg GPU {:.2} ms | min/max {:.2}/{:.2} ms | avg CPU {:.2} ms | draw_calls {} | triangles {} (main_view {}) | instances {} | lights {} | power {}",
+        "[telemetry:{label}:sweep] {frames} frames @ {}x{} High (scale 0.80 temporal TAA) | median GPU {:.2} ms = {:.1} FPS | avg GPU {:.2} ms | min/max {:.2}/{:.2} ms | avg CPU {:.2} ms | draw_calls {} | triangles {} (main_view {}) | instances {} | lights {} | power {} | passes: {}",
+        last.output_size.0,
+        last.output_size.1,
         med_gpu,
         1000.0 / med_gpu.max(1e-4),
         avg_gpu,
@@ -6249,7 +7290,8 @@ fn run_perf_sweep(
         last.triangles_main_view,
         last.instances_drawn,
         last.lights,
-        power
+        power,
+        fmt_passes(&last)
     );
     Ok(())
 }
@@ -6270,7 +7312,7 @@ fn write_still(
     renderer.set_shelter_boxes(&scene.shelter_boxes.clone());
     renderer.set_season_tint(season_tint);
     let (px, stats) = render_still(renderer, scene, shot.cam, env, time, 24);
-    let path = format!("{OUT_DIR}/{filename}");
+    let path = format!("{}/{filename}", out_dir());
     let (ow, oh) = renderer.output_size();
     save_png(&path, ow, oh, &px)?;
     let (lum, dark, bright) = image_stats(&px);
@@ -6286,38 +7328,92 @@ fn write_still(
 // Video renderers
 // ------------------------------------------------------------------------------------------------
 
+fn cyber_settings(render_scale: f32) -> RenderSettings {
+    let mut s = RenderSettings::preset(QualityPreset::High);
+    s.render_scale = render_scale;
+    s.auto_exposure = false;
+    s.taa = true;
+    s.upscaler = Upscaler::Temporal;
+    s.sharpen = 0.35;
+    s.max_lights = 64;
+    s.ssr = true;
+    s.ssr_quality = Level::High;
+    s.volumetric_fog_quality = Level::High;
+    s.clouds_quality = Level::High;
+    s.fog_quality = Level::High;
+    s.post.bloom_strength = 0.058;
+    s.post.vignette = 0.18;
+    s.post.contrast = 1.08;
+    s.post.saturation = 1.08;
+    s.post.color_grade = ColorGrade {
+        lut_strength: 0.85,
+        split_tone_shadow: [0.0, 0.004, 0.010],
+        split_tone_highlight: [0.005, 0.002, -0.002],
+        halation: 0.12,
+    };
+    s
+}
+
+fn downscale_rgba(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (dw * dh * 4) as usize];
+    for y in 0..dh {
+        for x in 0..dw {
+            let sx0 = (x as u64 * sw as u64 / dw as u64) as u32;
+            let sx1 = (((x as u64 + 1) * sw as u64).div_ceil(dw as u64) as u32).max(sx0 + 1).min(sw);
+            let sy0 = (y as u64 * sh as u64 / dh as u64) as u32;
+            let sy1 = (((y as u64 + 1) * sh as u64).div_ceil(dh as u64) as u32).max(sy0 + 1).min(sh);
+            let mut acc = [0u32; 4];
+            let mut n = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let i = ((sy * sw + sx) * 4) as usize;
+                    for c in 0..4 {
+                        acc[c] += src[i + c] as u32;
+                    }
+                    n += 1;
+                }
+            }
+            let o = ((y * dw + x) * 4) as usize;
+            for c in 0..4 {
+                out[o + c] = (acc[c] / n.max(1)) as u8;
+            }
+        }
+    }
+    out
+}
+
 fn render_cyber_video(renderer: &mut Renderer, scene: &mut CityScene) -> Result<(), String> {
-    let mut vs = RenderSettings::preset(QualityPreset::High);
-    vs.render_scale = 1.0;
-    vs.auto_exposure = false;
-    vs.taa = true;
-    vs.upscaler = Upscaler::Temporal;
-    vs.sharpen = 0.34;
-    vs.max_lights = 64;
-    vs.post.bloom_strength = 0.055;
-    vs.post.vignette = 0.18;
-    vs.post.contrast = 1.08;
-    vs.post.saturation = 1.06;
+    let vs = cyber_settings(1.0);
     renderer.set_settings(vs);
     renderer.resize(VID_W, VID_H);
     renderer.reset_history();
+    renderer.set_color_lut_preset(ColorLutPreset::CyberpunkNoir);
     renderer.set_weather(&cyber_weather(false));
     renderer.set_shelter_boxes(&scene.shelter_boxes);
     renderer.set_season_tint([1.0, 1.0, 1.0]);
     let env = cyber_env(false);
-    let mp4_path = format!("{OUT_DIR}/cyberpunk_walkthrough_8s.mp4");
+    let mp4_path = format!("{}/cyberpunk_walkthrough_8s.mp4", out_dir());
     let mut ffmpeg = ffmpeg_spawn(&mp4_path)?;
     let mut stdin = ffmpeg.stdin.take().ok_or_else(|| "ffmpeg stdin unavailable".to_string())?;
     let ui = UiDrawList::default();
-    let z_start = 148.0f32;
+    let z_start = 151.0f32;
     let z_end = 78.0f32;
     let mut clipped = 0usize;
     let mut stats_last = FrameStats::default();
+    const SHEET_FRAMES: usize = 12;
+    const SHEET_COLS: u32 = 4;
+    const SHEET_ROWS: u32 = 3;
+    const SHEET_TW: u32 = 480;
+    const SHEET_TH: u32 = 300;
+    let sheet_indices: Vec<usize> = (0..SHEET_FRAMES)
+        .map(|i| if SHEET_FRAMES > 1 { i * (VID_FRAMES - 1) / (SHEET_FRAMES - 1) } else { 0 })
+        .collect();
+    let mut sheet = vec![0u8; (SHEET_COLS * SHEET_TW * SHEET_ROWS * SHEET_TH * 4) as usize];
     for frame in 0..VID_FRAMES {
         let t = frame as f32 / (VID_FRAMES - 1) as f32;
         let e = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
         let z = z_start + (z_end - z_start) * e;
-        let x = 44.85 + 0.32 * (t * std::f32::consts::PI).sin();
+        let x = 44.45 + 0.34 * (t * std::f32::consts::PI).sin();
         // True FPP street walk (1.80 m eye height) down the rain-slicked neon boulevard corridor:
         // wet asphalt puddle reflections under foot, parked spinner AVs & steaming ramen kiosks along
         // both curbs, 3D parallax-glass skyscrapers rising on both sides, and the sculpted monorail
@@ -6326,7 +7422,7 @@ fn render_cyber_video(renderer: &mut Renderer, scene: &mut CityScene) -> Result<
         let blend = smoothstep(0.25, 0.95, t);
         let target = Vec3::new(
             x + 2.4 - 0.6 * blend,
-            eye.y + 2.6 + 2.6 * blend,
+            eye.y + 2.0 + 2.6 * blend,
             z - 32.0,
         );
         if point_hits_collider(&scene.city.colliders, eye, 0.08) {
@@ -6347,14 +7443,28 @@ fn render_cyber_video(renderer: &mut Renderer, scene: &mut CityScene) -> Result<
         stdin
             .write_all(&px[..(VID_W * VID_H * 4) as usize])
             .map_err(|e| format!("write cyber frame {frame}: {e}"))?;
+        if let Some(cell) = sheet_indices.iter().position(|idx| *idx == frame) {
+            let thumb = downscale_rgba(&px, VID_W, VID_H, SHEET_TW, SHEET_TH);
+            let cx = (cell as u32 % SHEET_COLS) * SHEET_TW;
+            let cy = (cell as u32 / SHEET_COLS) * SHEET_TH;
+            let sheet_w = SHEET_COLS * SHEET_TW;
+            for row in 0..SHEET_TH {
+                let dst = (((cy + row) * sheet_w + cx) * 4) as usize;
+                let src = (row * SHEET_TW * 4) as usize;
+                sheet[dst..dst + (SHEET_TW * 4) as usize]
+                    .copy_from_slice(&thumb[src..src + (SHEET_TW * 4) as usize]);
+            }
+        }
     }
     drop(stdin);
     let output = ffmpeg.wait_with_output().map_err(|e| format!("wait ffmpeg: {e}"))?;
     if !output.status.success() {
         return Err(format!("cyber ffmpeg failed: {}", String::from_utf8_lossy(&output.stderr)));
     }
+    let sheet_path = format!("{}/cyber_walk_12frames.png", out_dir());
+    save_png(&sheet_path, SHEET_COLS * SHEET_TW, SHEET_ROWS * SHEET_TH, &sheet)?;
     eprintln!(
-        "[video:cyber] wrote {mp4_path} ({VID_FRAMES} frames, {VID_W}x{VID_H}, 30 fps, {:.1} s, H.264 yuv420p) | camera collider clips {clipped} | last frame: {}",
+        "[video:cyber] wrote {mp4_path} ({VID_FRAMES} frames, {VID_W}x{VID_H}, 30 fps, {:.1} s, H.264 yuv420p) | contact sheet {sheet_path} | camera collider clips {clipped} | last frame: {}",
         VID_FRAMES as f32 / VID_FPS as f32,
         fmt_stats(&stats_last)
     );
@@ -6380,7 +7490,7 @@ fn render_fantasy_video(renderer: &mut Renderer, scene: &mut CityScene, _shots: 
     renderer.set_shelter_boxes(&scene.shelter_boxes);
     renderer.set_season_tint([1.0, 1.0, 1.0]);
     let env = fantasy_env();
-    let mp4_path = format!("{OUT_DIR}/fantasy_walkthrough_8s.mp4");
+    let mp4_path = format!("{}/fantasy_walkthrough_8s.mp4", out_dir());
     let mut ffmpeg = ffmpeg_spawn(&mp4_path)?;
     let mut stdin = ffmpeg.stdin.take().ok_or_else(|| "ffmpeg stdin unavailable".to_string())?;
     let ui = UiDrawList::default();
@@ -6442,7 +7552,36 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    fs::create_dir_all(OUT_DIR).map_err(|e| format!("create out dir: {e}"))?;
+    // CLI: backwards compatible default (both cities); add --cyber-only and --out-dir <path>.
+    let args: Vec<String> = std::env::args().collect();
+    let mut cyber_only = false;
+    let mut preview_flag = false;
+    let mut out_override: Option<String> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--cyber-only" => cyber_only = true,
+            "--preview" => preview_flag = true,
+            "--out-dir" => {
+                if i + 1 < args.len() {
+                    out_override = Some(args[i + 1].clone());
+                    i += 1;
+                } else {
+                    return Err("--out-dir requires a path argument".into());
+                }
+            }
+            "--help" | "-h" => {
+                eprintln!("usage: cities_500m_showcase [--cyber-only] [--out-dir <path>] [--preview]");
+                return Ok(());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if let Some(dir) = &out_override {
+        set_out_dir(dir);
+    }
+    fs::create_dir_all(out_dir()).map_err(|e| format!("create out dir '{}': {e}", out_dir()))?;
     let cyber_site = cyberpunk_metropolis_500m(CYBER_SEED);
     let fantasy_site = fantasy_kingdom_500m(FANTASY_SEED);
     if std::env::var_os("W7_CITIES_STATS_ONLY").is_some() {
@@ -6450,39 +7589,33 @@ fn run() -> Result<(), String> {
         dump_city_stats("fantasy", &fantasy_site, &fantasy_height);
         return Ok(());
     }
-    let preview = std::env::var_os("W7_CITIES_PREVIEW").is_some()
-        || std::env::args().any(|a| a == "--preview");
+    let preview = std::env::var_os("W7_CITIES_PREVIEW").is_some() || preview_flag;
     let skip_video = preview || std::env::var_os("W7_CITIES_SKIP_VIDEO").is_some();
     let gpu = create_device(None).map_err(|e| format!("GPU create: {e}"))?;
-    let make_settings = |kind: CityKind| {
+    let make_fantasy_settings = || {
         let mut s = RenderSettings::preset(QualityPreset::High);
         s.auto_exposure = false;
         s.max_lights = 64;
         s.sharpen = 0.35;
-        match kind {
-            CityKind::Cyber => {
-                s.post.bloom_strength = 0.055;
-                s.post.vignette = 0.18;
-                s.post.contrast = 1.08;
-                s.post.saturation = 1.08;
-            }
-            CityKind::Fantasy => {
-                s.post.bloom_strength = 0.06;
-                s.post.vignette = 0.14;
-                s.post.contrast = 1.10;
-                s.post.saturation = 1.16;
-            }
-        }
+        s.post.bloom_strength = 0.06;
+        s.post.vignette = 0.14;
+        s.post.contrast = 1.10;
+        s.post.saturation = 1.16;
         s
     };
-    let cyber_settings = make_settings(CityKind::Cyber);
-    let fantasy_settings = make_settings(CityKind::Fantasy);
-    let settings = cyber_settings;
+    let cyber_still_settings = cyber_settings(0.80);
+    let fantasy_settings = make_fantasy_settings();
+    let settings = cyber_still_settings;
     let (out_w, out_h) = if preview { (960u32, 600u32) } else { (PNG_W, PNG_H) };
     let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, out_w, out_h, settings);
     renderer.set_sync_timings(true);
+    renderer.reserve_hero_materials(4);
+    renderer.set_color_lut_preset(ColorLutPreset::CyberpunkNoir);
     let power = read_power_status();
-    eprintln!("[cities_500m_showcase] GPU ready | power: {power} | output {out_w}x{out_h} High preset (scale 0.80, temporal TAA)");
+    eprintln!(
+        "[cities_500m_showcase] GPU ready | power: {power} | output {out_w}x{out_h} High preset (scale 0.80, temporal TAA) | ssr=High vfog=High clouds=High LUT=CyberpunkNoir | out_dir {} | cyber_only {cyber_only}",
+        out_dir()
+    );
 
     // ============================== CITY A: CYBERPUNK METROPOLIS ==============================
     let mut cyber_scene = build_scene(&mut renderer, cyber_site.clone(), CityKind::Cyber)?;
@@ -6496,6 +7629,8 @@ fn run() -> Result<(), String> {
     );
     add_cyber_hero_props(&mut renderer, &mut cyber_scene);
     let cyber_shots = cyber_shots(&cyber_scene)?;
+    add_cyber_hero_signage(&mut cyber_scene, &cyber_shots);
+    add_cyber_hero_lights(&mut cyber_scene, &cyber_shots);
     dress_cyber_lobby(&mut renderer, &mut cyber_scene);
     let cyber_legs = cyber_walk_legs(&cyber_scene)?;
     let cyber_walk = verify_walkability(&cyber_scene, &cyber_legs, "cyber")?;
@@ -6503,9 +7638,9 @@ fn run() -> Result<(), String> {
     let cyber_env_street = cyber_env(false);
     let cyber_env_sky = {
         let mut e = cyber_env(false);
-        e.fog_density = 0.00120;
-        e.exposure_bias = 0.48;
-        e.moon_illuminance *= 1.6; // alley stays moody
+        e.fog_density = 0.0011;
+        e.exposure_bias = 0.02;
+        e.moon_illuminance *= 1.4; // alley stays moody
         e
     };
     write_still(
@@ -6514,7 +7649,7 @@ fn run() -> Result<(), String> {
         &cyber_shots.aerial,
         cyber_env_aerial,
         cyber_weather(true),
-                [1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
         24.0,
         if preview { "preview_cyber_aerial.png" } else { "cyber_skyline_aerial.png" },
         "cyber_skyline_aerial",
@@ -6528,7 +7663,7 @@ fn run() -> Result<(), String> {
         &cyber_shots.street,
         cyber_env_street,
         cyber_weather(false),
-                [1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
         30.0,
         if preview { "preview_cyber_boulevard_street.png" } else { "cyber_boulevard_street.png" },
         "cyber_boulevard_street",
@@ -6539,30 +7674,44 @@ fn run() -> Result<(), String> {
         &cyber_shots.skybridge,
         cyber_env_sky,
         cyber_weather(false),
-                [1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
         33.0,
         if preview { "preview_cyber_skybridge_alley.png" } else { "cyber_skybridge_alley.png" },
         "cyber_skybridge_alley",
     )?;
-    let cyber_env_in = cyber_env_interior();
     write_still(
         &mut renderer,
         &mut cyber_scene,
-        &cyber_shots.interior,
-        cyber_env_in,
+        &cyber_shots.viaduct,
+        cyber_env_street,
         cyber_weather(false),
-                [1.0, 1.0, 1.0],
-        31.0,
-        if preview { "preview_cyber_interior_lobby.png" } else { "cyber_interior_lobby.png" },
-        "cyber_interior_lobby",
+        [1.0, 1.0, 1.0],
+        29.0,
+        if preview { "preview_cyber_viaduct_overpass.png" } else { "cyber_viaduct_overpass.png" },
+        "cyber_viaduct_overpass",
     )?;
+    if !cyber_only {
+        let cyber_env_in = cyber_env_interior();
+        write_still(
+            &mut renderer,
+            &mut cyber_scene,
+            &cyber_shots.interior,
+            cyber_env_in,
+            cyber_weather(false),
+            [1.0, 1.0, 1.0],
+            31.0,
+            if preview { "preview_cyber_interior_lobby.png" } else { "cyber_interior_lobby.png" },
+            "cyber_interior_lobby",
+        )?;
+    }
     run_perf_sweep(&mut renderer, &mut cyber_scene, &cyber_shots.street, cyber_env_street, "cyber", 24)?;
     if !skip_video {
         render_cyber_video(&mut renderer, &mut cyber_scene)?;
-        // Restore the 1920x1200 High still configuration for City B.
+        // Restore the 1920x1200 High still configuration.
         renderer.set_settings(settings);
         renderer.resize(out_w, out_h);
         renderer.reset_history();
+        renderer.set_color_lut_preset(ColorLutPreset::CyberpunkNoir);
     }
     let cyber_walk_summary = format!(
         "reached {} / {} legs, {} frames, elevation {:.2} -> {:.2} m, NaN {}, falls {}",
@@ -6574,6 +7723,17 @@ fn run() -> Result<(), String> {
         cyber_walk.nan_count,
         cyber_walk.fall_count
     );
+
+    if cyber_only {
+        let wgpu_errors = gpu.errors();
+        eprintln!("[cities_500m_showcase] wgpu validation errors: {wgpu_errors}");
+        if wgpu_errors != 0 {
+            return Err(format!("{wgpu_errors} wgpu validation errors"));
+        }
+        eprintln!("[cities_500m_showcase] summary cyber: {cyber_walk_summary}");
+        eprintln!("[cities_500m_showcase] power status: {}", read_power_status());
+        return Ok(());
+    }
 
     // ============================== CITY B: FANTASY KINGDOM ==============================
     renderer.set_settings(fantasy_settings);
@@ -6610,7 +7770,7 @@ fn run() -> Result<(), String> {
         &fantasy_shots.aerial,
         fantasy_env,
         fantasy_weather(),
-                autumn_tint,
+        autumn_tint,
         40.0,
         if preview { "preview_fantasy_kingdom_aerial.png" } else { "fantasy_kingdom_aerial.png" },
         "fantasy_kingdom_aerial",
@@ -6621,7 +7781,7 @@ fn run() -> Result<(), String> {
         &fantasy_shots.avenue,
         fantasy_env,
         fantasy_weather(),
-                autumn_tint,
+        autumn_tint,
         44.0,
         if preview { "preview_fantasy_grand_avenue.png" } else { "fantasy_grand_avenue.png" },
         "fantasy_grand_avenue",
@@ -6632,7 +7792,7 @@ fn run() -> Result<(), String> {
         &fantasy_shots.plaza,
         fantasy_env,
         fantasy_weather(),
-                autumn_tint,
+        autumn_tint,
         46.0,
         if preview { "preview_fantasy_plaza_market.png" } else { "fantasy_plaza_market.png" },
         "fantasy_plaza_market",
@@ -6644,7 +7804,7 @@ fn run() -> Result<(), String> {
         &fantasy_shots.interior,
         fantasy_env_in,
         fantasy_weather(),
-                autumn_tint,
+        autumn_tint,
         45.0,
         if preview { "preview_fantasy_interior_hall.png" } else { "fantasy_interior_hall.png" },
         "fantasy_interior_hall",
