@@ -12,7 +12,7 @@ use crate::culling::{CullContext, CullView, DrawBatch};
 use crate::globals::{GlobalsGpu, GlobalsInput, HistoryMatrices};
 use crate::gpu::Gpu;
 use crate::layouts::BindLayouts;
-use crate::passes::{self, clouds::CloudsPass, clusters::ClusterPass, decals::DecalsPass, forward::ForwardPass, grass::GrassPass, gtao::GtaoPass, impostor::ImpostorPass, particles::ParticlesPass, post::PostPass, prepass::PrepassPass, shafts::ShaftsPass, shadows::ShadowPass, sky::SkyPass, taa::TaaPass, tracks::TracksPass, trails::TrailPass, ui::UiPass, water::WaterPass, weather::WeatherPass, Counters, PassCtx, PrepareCtx};
+use crate::passes::{self, clouds::CloudsPass, clusters::ClusterPass, decals::DecalsPass, forward::ForwardPass, grass::GrassPass, gtao::GtaoPass, impostor::ImpostorPass, particles::ParticlesPass, post::PostPass, prepass::PrepassPass, shafts::ShaftsPass, shadows::ShadowPass, sky::SkyPass, ssr::SsrPass, taa::TaaPass, tracks::TracksPass, trails::TrailPass, ui::UiPass, water::WaterPass, weather::WeatherPass, Counters, PassCtx, PrepareCtx};
 use crate::weather::{GroundTrackStamp, WeatherState, MAX_SHELTER_BOXES};
 use crate::resources::{MaterialTable, MeshPool};
 use crate::skinning::{SkinnedGpu, SkinnedInstance, SkinnedMeshData, SkinnedMeshId, TrailRibbon};
@@ -94,6 +94,7 @@ pub struct Renderer {
     weather_pass: WeatherPass, // [10c] wave 6 W6-4: GPU precipitation (rain/snow)
     tracks: TracksPass,    // [7a-] wave 6 W6-4: GPU toroidal ground deformation tracks (before opaque)
     trails: TrailPass,     // [8c] wave 7 W7-1A: additive/alpha blade ribbon trails before TAA/bloom
+    ssr: SsrPass,          // [8d] W8-4A: screen-space reflections for wet puddles / glossy surfaces, before TAA
     skinning: SkinnedGpu,  // wave 7 W7-1A: GPU dual-quaternion skinning resources
     skinned_instances: Vec<SkinnedInstance>,
     trail_ribbons: Vec<TrailRibbon>,
@@ -161,6 +162,7 @@ impl Renderer {
         let weather_pass = WeatherPass::new(&device, &layouts);
         let tracks = TracksPass::new(&device);
         let trails = TrailPass::new(&device, &layouts);
+        let ssr = SsrPass::new(&device);
         materials.set_tracks_view(&device, &layouts.material, tracks.track_view().clone());
         let taa = TaaPass::new(&device);
         let post = PostPass::new(&device, &layouts);
@@ -204,6 +206,7 @@ impl Renderer {
             weather_pass,
             tracks,
             trails,
+            ssr,
             skinning,
             skinned_instances: Vec::new(),
             trail_ribbons: Vec::new(),
@@ -563,7 +566,7 @@ impl Renderer {
         let total = self.timer.last_gpu_total?;
         let mut pixel = 0.0;
         for (n, ms) in &self.timer.last_gpu {
-            let scales = matches!(*n, pass_names::PREPASS | pass_names::GTAO | pass_names::FORWARD | pass_names::GRASS | pass_names::IMPOSTORS | pass_names::SKY | pass_names::CLOUDS | pass_names::TRANSPARENT)
+            let scales = matches!(*n, pass_names::PREPASS | pass_names::GTAO | pass_names::FORWARD | pass_names::GRASS | pass_names::IMPOSTORS | pass_names::SKY | pass_names::CLOUDS | pass_names::SSR | pass_names::TRANSPARENT)
                 || (*n == pass_names::TAA && s.upscaler == crate::settings::Upscaler::Spatial);
             if scales {
                 pixel += *ms;
@@ -837,6 +840,14 @@ impl Renderer {
             if debug_scene && !self.trails.is_empty() {
                 let s = self.timer.begin(&mut enc, pass_names::TRAILS);
                 self.trails.record(&mut ctx, &mut enc);
+                self.timer.end(&mut enc, s);
+            }
+            // [8d] W8-4A screen-space reflections: copy scene_color, half-res raymarch against depth +
+            // forward normal/roughness, additive composite into scene_color; runs right before TAA so the
+            // resolved reflections are temporally filtered and fed to bloom/post.
+            if debug_scene && settings.ssr_quality != crate::settings::Level::Off {
+                let s = self.timer.begin(&mut enc, pass_names::SSR);
+                self.ssr.record(&mut ctx, &mut enc);
                 self.timer.end(&mut enc, s);
             }
             // [9] TAA resolve

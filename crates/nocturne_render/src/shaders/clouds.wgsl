@@ -23,6 +23,7 @@ struct CloudUniform {
     ambient_bottom: vec4f,
     wind_time: vec4f,        // xy wind (m/s), z time (s), w coverage 0..1
     params: vec4f,           // x steps, y light_steps, z out_w, w out_h
+    params2: vec4f,          // x night factor (1 night .. 0 day), y precipitation, zw unused
 }
 
 @group(0) @binding(0) var cloud_out: texture_storage_2d<rgba16float, write>;
@@ -71,14 +72,17 @@ fn cloud_density(p_km: vec3f, h: f32, dist_km: f32, cheap: bool) -> f32 {
     // shape.r is already the baked Perlin-Worley composite (atmo_noise::build_shape_rgba8): a single
     // coverage/profile remap here is enough (applying a SECOND independent remap on top compounded the
     // sparsity of both and left almost nothing above zero -- see the final report).
-    let d0 = clamp((shape.r - (1.0 - dim)) / max(dim, 0.1), 0.0, 1.0);
+    let d0_raw = clamp((shape.r - (1.0 - dim)) / max(dim, 0.1), 0.0, 1.0);
+    // Night overcast: soften the density edge so thick storm puffs melt into the canopy instead of reading as hard polygons.
+    let edge_soft = clamp(cu.params2.x, 0.0, 1.0) * smoothstep(0.65, 0.90, cu.wind_time.w);
+    let d0 = mix(d0_raw, d0_raw * d0_raw * (3.0 - 2.0 * d0_raw), edge_soft);
     let detail_fade = 1.0 - smoothstep(5.0, 15.0, dist_km);
     if (d0 <= 0.0 || cheap || detail_fade <= 0.01) { return d0; }
 
     let detail_p = p_km / DETAIL_TILE_KM + vec3f(wind_skew.x, 0.0, wind_skew.y) * 2.0;
     let detail = textureSampleLevel(detail_tex, cloud_samp, detail_p, 0.0);
     let detail_fbm = detail.r * 0.625 + detail.g * 0.25 + detail.b * 0.125;
-    let erosion = detail_fbm * (1.0 - h) * 0.18 * detail_fade; // erode more toward the base (wispy underside, 3.3.3)
+    let erosion = detail_fbm * (1.0 - h) * 0.18 * detail_fade * mix(1.0, 0.6, edge_soft); // erode more toward the base (wispy underside, 3.3.3)
     let d1 = clamp((d0 - erosion) / max(1.0 - erosion, 0.05), 0.0, 1.0);
     return d1;
 }
@@ -168,7 +172,8 @@ fn cs_clouds(@builtin(global_invocation_id) gid: vec3u) {
     var t_km = near_km + jitter * seg_km;
     // Soften extinction slightly in dense overcast so light integrates across several steps instead of
     // slamming into an opaque wall on step 0.
-    let overcast_sigma = mix(1.0, 0.35, smoothstep(0.55, 0.90, cu.wind_time.w));
+    let night_soft = clamp(cu.params2.x, 0.0, 1.0) * smoothstep(0.65, 0.90, cu.wind_time.w);
+    let overcast_sigma = mix(1.0, 0.35, smoothstep(0.55, 0.90, cu.wind_time.w)) * mix(1.0, 0.55, night_soft);
 
     var throughput = 1.0;
     var l = vec3f(0.0);
@@ -249,6 +254,27 @@ fn fs_clouds_composite(in: VsOut) -> @location(0) vec4f {
         let lum = dot(base_rgb, vec3f(0.2126, 0.7152, 0.0722));
         let slate = vec3f(lum) * vec3f(0.72, 0.79, 0.94) * 0.62;
         base_rgb = mix(base_rgb, slate, storm * 0.72);
+    }
+    // Night storm overcast: compress cloud luminance into the dark smoky indigo canopy (same target colours as
+    // sky.wgsl) so dense night clouds blend organically into the dome with zero bright white-grey cutouts.
+    let night = clamp(1.0 - G.exposure.w, 0.0, 1.0);
+    let cov_c = clamp(G.sky_zenith.w, 0.0, 1.0);
+    let precip_c = clamp(max(G.weather.x, G.weather.y), 0.0, 1.0);
+    let night_storm = night * max(smoothstep(0.65, 0.88, cov_c), smoothstep(0.15, 0.50, precip_c));
+    if (night_storm > 0.001) {
+        let ndc = vec2f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        let far_h = G.inv_view_proj * vec4f(ndc, 1.0, 1.0);
+        let dir = normalize(far_h.xyz / max(far_h.w, 1e-6) - G.camera_pos.xyz);
+        let canopy_zenith = vec3f(0.0180, 0.0200, 0.0218);
+        let canopy_horizon = vec3f(0.0265, 0.0300, 0.0330);
+        let grad = smoothstep(0.0, 0.72, clamp(dir.y, 0.0, 1.0));
+        let canopy = mix(canopy_horizon, canopy_zenith, grad) / max(G.exposure.x, 1e-4);
+        let lvec = vec3f(0.2126, 0.7152, 0.0722);
+        let canopy_l = max(dot(canopy, lvec), 1e-6);
+        let cloud_l = dot(base_rgb, lvec);
+        let ratio = clamp(cloud_l / canopy_l, 0.82, 1.15);
+        let toned = canopy * ratio * vec3f(0.95, 0.98, 1.03);
+        base_rgb = mix(base_rgb, toned, night_storm);
     }
     let rgb = base_rgb * (1.0 + 1.9 * flash)
         + vec3f(0.55, 0.68, 0.95) * flash * flash_rad * cloud_amt;

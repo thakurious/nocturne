@@ -504,6 +504,29 @@ impl FaceFrame {
         rm.add_quad(slot, [p(u0, y0, d0), p(u1, y0, d0), p(u1, y0, d1), p(u0, y0, d1)], Vec3::NEG_Y);
     }
 
+    /// Protruding slim horizontal ledge (window sill / drip lintel): front face + underside shadow
+    /// quad (4 tris) for a crisp 3D overhang at half the cost of a full bar.
+    #[allow(clippy::too_many_arguments)]
+    fn face_ledge(
+        &self,
+        rm: &mut SlotMeshes,
+        slot: MatSlot,
+        u0: f32,
+        u1: f32,
+        y0: f32,
+        y1: f32,
+        d0: f32,
+        d1: f32,
+    ) {
+        if u1 - u0 <= 1e-4 || y1 - y0 <= 1e-4 || d1 - d0 <= 1e-4 {
+            return;
+        }
+        let p = |u: f32, y: f32, d: f32| self.point(u, y, d);
+        let n = self.normal3();
+        rm.add_quad(slot, [p(u0, y0, d1), p(u1, y0, d1), p(u1, y1, d1), p(u0, y1, d1)], n);
+        rm.add_quad(slot, [p(u0, y0, d0), p(u1, y0, d0), p(u1, y0, d1), p(u0, y0, d1)], Vec3::NEG_Y);
+    }
+
     /// Protruding vertical fin/column on a face (omits hidden back/top/bottom caps: 6 tris).
     #[allow(clippy::too_many_arguments)]
     fn face_vert_fin(
@@ -1168,38 +1191,73 @@ fn build_recessed_curtain_facade(
             continue;
         }
 
-        // Continuous balcony handrail across the full face (10 tris/story instead of 144!).
+        // Detailed steel balcony guard railing (top guard bar, mid & kick rails + slender dark posts).
         if has_balcony {
-            let rail_d = 0.28f32;
-            frame.face_horiz_bar(rm, trim, -width * 0.5, width * 0.5, sy0 + 0.90, sy0 + 0.99, rail_d - 0.05, rail_d + 0.04);
-            frame.wall_quad(rm, trim, -width * 0.5, width * 0.5, sy0 + 0.44, sy0 + 0.52, rail_d + 0.02);
+            let rail_d = (spandrel_d.max(0.36) - 0.06).clamp(0.24, 0.44);
+            // Dark steel edge trim band on the protruding balcony slab lip.
+            frame.wall_quad(rm, trim, -width * 0.5, width * 0.5, sy0 + 0.01, sy0 + 0.15, rail_d + 0.06);
+            // Top guard bar (real depth) + slim mid & kick guard rails.
+            frame.face_horiz_bar(rm, trim, -width * 0.5, width * 0.5, sy0 + 0.95, sy0 + 1.03, rail_d - 0.035, rail_d + 0.035);
+            frame.wall_quad(rm, trim, -width * 0.5, width * 0.5, sy0 + 0.56, sy0 + 0.62, rail_d + 0.035);
+            frame.wall_quad(rm, trim, -width * 0.5, width * 0.5, sy0 + 0.20, sy0 + 0.25, rail_d + 0.035);
+            // Slender vertical guard posts every ~1.6 m.
+            let n_posts = ((width / 1.6).round() as i32).clamp(2, 8);
+            for p in 0..=n_posts {
+                let pu = (-width * 0.5 + width * p as f32 / n_posts as f32)
+                    .clamp(-width * 0.5 + 0.04, width * 0.5 - 0.04);
+                frame.wall_quad(rm, trim, pu - 0.035, pu + 0.035, sy0 + 0.13, sy0 + 0.96, rail_d + 0.035);
+            }
         } else if !is_ground_shop && (win_y1 - win_y0) > 2.0 && facade.aperture != ApertureKind::IndustrialVent {
             // Single continuous recessed horizontal transom bar across the whole face (6 tris!).
             let ty = win_y0 + (win_y1 - win_y0) * 0.68;
             frame.face_horiz_bar(rm, trim, -width * 0.5, width * 0.5, ty - 0.045, ty + 0.045, -recess, -recess + 0.14);
         }
 
-        // Ground-floor cantilevered corrugated dark steel rain awning spanning full face (6 tris!).
+        // Projecting backlit shopfront rain awning: 1.8 m deep canopy with glowing underside strip
+        // right above the storefronts (sloped corrugated dark steel sheet + fascia + neon under-strip).
         if is_ground_shop {
             let p = |u: f32, y: f32, d: f32| frame.point(u, y, d);
-            let aw = 1.15f32;
-            let y_roof = sy1 - spandrel_h + 0.04;
-            let y_edge = y_roof - 0.34;
+            let aw = 1.80f32;
+            let y_roof = sy1 - spandrel_h + 0.06;
+            let y_edge = y_roof - 0.46;
             let au0 = -width * 0.5 + 0.22;
             let au1 = width * 0.5 - 0.22;
             rm.add_quad(
                 trim,
                 [p(au0, y_roof, 0.06), p(au1, y_roof, 0.06), p(au1, y_edge, aw), p(au0, y_edge, aw)],
-                Vec3::new(0.0, 1.0, 0.30).normalize(),
+                Vec3::new(0.0, 1.0, 0.26).normalize(),
             );
             rm.add_quad(
                 trim,
-                [p(au0, y_edge - 0.07, aw), p(au1, y_edge - 0.07, aw), p(au1, y_roof - 0.07, 0.06), p(au0, y_roof - 0.07, 0.06)],
-                Vec3::new(0.0, -1.0, 0.30).normalize(),
+                [
+                    p(au0, y_edge - 0.07, aw),
+                    p(au1, y_edge - 0.07, aw),
+                    p(au1, y_roof - 0.07, 0.06),
+                    p(au0, y_roof - 0.07, 0.06),
+                ],
+                Vec3::new(0.0, -1.0, 0.26).normalize(),
             );
-            frame.face_horiz_bar(rm, trim, au0, au1, y_edge - 0.14, y_edge + 0.02, aw - 0.06, aw + 0.04);
+            frame.face_horiz_bar(rm, trim, au0, au1, y_edge - 0.16, y_edge + 0.03, aw - 0.06, aw + 0.05);
+            // Glowing under-canopy light strip (faces down onto the sidewalk / storefront).
             if facade.neon_trim_color.is_some() {
-                frame.wall_quad(rm, accent, au0 + 0.25, au1 - 0.25, y_edge - 0.11, y_edge - 0.03, aw + 0.055);
+                let d0 = aw * 0.56;
+                let d1 = aw * 0.94;
+                let y_under = |d: f32| -> f32 {
+                    let t = ((d - aw) / (0.06 - aw)).clamp(0.0, 1.0);
+                    (y_edge - 0.07) + ((y_roof - 0.07) - (y_edge - 0.07)) * t - 0.025
+                };
+                rm.add_quad(
+                    accent,
+                    [
+                        p(au0 + 0.35, y_under(d1), d1),
+                        p(au1 - 0.35, y_under(d1), d1),
+                        p(au1 - 0.35, y_under(d0), d0),
+                        p(au0 + 0.35, y_under(d0), d0),
+                    ],
+                    Vec3::NEG_Y,
+                );
+                // Front fascia neon trim line.
+                frame.wall_quad(rm, accent, au0 + 0.25, au1 - 0.25, y_edge - 0.12, y_edge - 0.04, aw + 0.06);
             }
         }
 
@@ -1213,8 +1271,27 @@ fn build_recessed_curtain_facade(
             if is_ground_shop {
                 let shop_d = -(recess + 0.20).max(0.52);
                 let h = facade_hash(seed, b, edge_idx as i32);
-                let pane_mat = if h < 0.72 { lit_glass } else { glass };
-                frame.wall_quad(rm, pane_mat, inner0, inner1, win_y0, win_y1, shop_d);
+                if h < 0.54 {
+                    // Open / lit storefront bay.
+                    frame.wall_quad(rm, lit_glass, inner0, inner1, win_y0, win_y1, shop_d);
+                } else if h < 0.76 {
+                    // Dark reflective shopfront glazing.
+                    frame.wall_quad(rm, glass, inner0, inner1, win_y0, win_y1, shop_d);
+                } else {
+                    // Closed corrugated roll-up shop shutter (corrugation comes from the 1024
+                    // IndustrialSteel dark-metal texture) with roll housing, guide rails, ribs & lock.
+                    let sh_d = -0.14f32;
+                    frame.wall_quad(rm, trim, inner0, inner1, win_y0, win_y1, sh_d);
+                    frame.face_horiz_bar(rm, trim, inner0 - 0.06, inner1 + 0.06, win_y1 - 0.02, win_y1 + 0.13, sh_d - 0.02, sh_d + 0.08);
+                    frame.wall_quad(rm, trim, inner0 - 0.06, inner0 + 0.03, win_y0, win_y1, sh_d + 0.05);
+                    frame.wall_quad(rm, trim, inner1 - 0.03, inner1 + 0.06, win_y0, win_y1, sh_d + 0.05);
+                    let mu = (inner0 + inner1) * 0.5;
+                    frame.wall_quad(rm, trim, mu - 0.09, mu + 0.09, win_y0 + 0.18, win_y0 + 0.30, sh_d + 0.03);
+                    for k in 0..3 {
+                        let yy = win_y0 + (win_y1 - win_y0) * (k as f32 + 0.5) / 3.0;
+                        frame.wall_quad(rm, trim, inner0 + 0.03, inner1 - 0.03, yy - 0.03, yy + 0.03, sh_d + 0.025);
+                    }
+                }
             } else if has_balcony {
                 let h = facade_hash(seed, s as i32 * 13 + b, edge_idx as i32);
                 let pane_mat = if h < 0.20 { lit_glass } else { glass };
@@ -1237,13 +1314,80 @@ fn build_recessed_curtain_facade(
                 frame.wall_quad(rm, pane_mat, inner0, inner1, win_y0, win_y1, -recess);
             }
 
-            // 3D wall-mounted AC compressor units on mid-rise residential / streetfront facades.
+            // Protruding concrete window sills + overhanging drip lintels framing recessed window bays
+            // (crisp 4-tri ledges on the lower two stories of each tier; upper floors rely on the
+            // rich weathered concrete normal map to stay inside the city triangle budget).
+            let show_ledges = s <= 1;
+            if show_ledges && !has_balcony && !is_ground_shop && facade.aperture != ApertureKind::CurtainGlassBay {
+                frame.face_ledge(
+                    rm,
+                    wall,
+                    inner0 - 0.12,
+                    inner1 + 0.12,
+                    win_y0 - 0.15,
+                    win_y0 + 0.02,
+                    -recess - 0.04,
+                    0.16,
+                );
+            }
+            if show_ledges {
+                if !is_ground_shop {
+                    frame.face_ledge(
+                        rm,
+                        wall,
+                        inner0 - 0.17,
+                        inner1 + 0.17,
+                        win_y1 - 0.02,
+                        win_y1 + 0.16,
+                        -recess - 0.02,
+                        0.21,
+                    );
+                } else {
+                    // Heavy concrete storefront lintel beam under the shopfront awning.
+                    frame.face_ledge(rm, wall, inner0 - 0.14, inner1 + 0.14, win_y1 - 0.04, win_y1 + 0.20, -recess, 0.18);
+                }
+            }
+
+            // 3D wall-mounted AC compressor units (metal casing, dark circular fan grille recess,
+            // mounting ledge and louver accents) beside windows on upper floors.
             if facade.ac_unit_density > 0.05 && !is_ground_shop && !has_balcony {
                 let ha = facade_hash(seed ^ 0xAC1D, s as i32 * 23 + b, edge_idx as i32);
-                if ha < facade.ac_unit_density * 0.48 {
-                    let ax = if b % 2 == 0 { inner0 + 0.42 } else { inner1 - 0.42 };
-                    let ay = sy0 + 0.22;
-                    frame.face_horiz_bar(rm, trim, ax - 0.34, ax + 0.34, ay, ay + 0.48, 0.0, 0.38);
+                if ha < facade.ac_unit_density * 0.28 {
+                    let on_right = (s as i32 + b + edge_idx as i32) % 2 == 0;
+                    let ax = if on_right { inner1 - 0.46 } else { inner0 + 0.46 };
+                    let ay = sy0 + 0.24;
+                    let aw_box = 0.72f32;
+                    let ah_box = 0.50f32;
+                    let ad_box = 0.42f32;
+                    let x0 = ax - aw_box * 0.5;
+                    let x1 = ax + aw_box * 0.5;
+                    let y0 = ay;
+                    let y1 = ay + ah_box;
+                    // Mounting bracket ledge under the casing (front + underside, 4 tris).
+                    frame.face_ledge(rm, trim, x0 - 0.04, x1 + 0.04, y0 - 0.16, y0 + 0.01, 0.0, ad_box * 0.92);
+                    // Compressor casing: front, right side and underside (6 tris).
+                    frame.wall_quad(rm, trim, x0, x1, y0, y1, ad_box);
+                    let p = |u: f32, y: f32, d: f32| frame.point(u, y, d);
+                    let s3 = frame.side3();
+                    rm.add_quad(trim, [p(x1, y0, 0.0), p(x1, y1, 0.0), p(x1, y1, ad_box), p(x1, y0, ad_box)], s3);
+                    rm.add_quad(trim, [p(x0, y0, 0.0), p(x1, y0, 0.0), p(x1, y0, ad_box), p(x0, y0, ad_box)], Vec3::NEG_Y);
+                    // Dark circular fan grille recess (octagonal disc) + raised hub cross.
+                    let fc_u = ax - 0.08;
+                    let fc_y = ay + ah_box * 0.56;
+                    let fr = 0.165f32;
+                    let mut fan_pts = Vec::with_capacity(8);
+                    for k in 0..8 {
+                        let a = k as f32 * TAU / 8.0 + 0.3927;
+                        fan_pts.push(frame.point(fc_u + a.cos() * fr, fc_y + a.sin() * fr, ad_box + 0.006));
+                    }
+                    rm.add_poly(wall, &fan_pts, frame.normal3());
+                    frame.wall_quad(rm, trim, fc_u - fr, fc_u + fr, fc_y - 0.014, fc_y + 0.014, ad_box + 0.015);
+                    frame.wall_quad(rm, trim, fc_u - 0.014, fc_u + 0.014, fc_y - fr, fc_y + fr, ad_box + 0.015);
+                    // Louver accent lines on the casing side.
+                    for k in 0..2 {
+                        let ly = y0 + ah_box * (0.28 + k as f32 * 0.28);
+                        frame.wall_quad(rm, trim, x1 - 0.20, x1 - 0.05, ly - 0.016, ly + 0.016, ad_box + 0.02);
+                    }
                 }
             }
         }
@@ -1258,6 +1402,31 @@ fn build_recessed_curtain_facade(
         let fd = if is_corner { fin_d + taper.max(0.0) * 0.35 } else { fin_d * 0.84 };
         let mat = if is_corner || balc_d > 0.15 { wall } else { trim };
         frame.face_vert_fin(rm, mat, u - fw * 0.5, u + fw * 0.5, y_start, y_start + height, fin_back, fd);
+        if is_corner {
+            // Exposed dark steel H-beam flange strips wrapping the corner pier (bold H-profile
+            // silhouette; rivets/brushing come from the 1024 IndustrialSteel normal map).
+            let fl_w = (fw * 0.18).clamp(0.055, 0.14);
+            frame.face_vert_fin(
+                rm,
+                trim,
+                u - fw * 0.5 - 0.015,
+                u - fw * 0.5 + fl_w,
+                y_start,
+                y_start + height,
+                fd - 0.03,
+                fd + 0.11,
+            );
+            frame.face_vert_fin(
+                rm,
+                trim,
+                u + fw * 0.5 - fl_w,
+                u + fw * 0.5 + 0.015,
+                y_start,
+                y_start + height,
+                fd - 0.03,
+                fd + 0.11,
+            );
+        }
         if is_corner && taper > 0.02 && is_ground {
             frame.face_vert_fin(
                 rm,
@@ -1308,6 +1477,14 @@ fn build_recessed_curtain_facade(
                 let u1 = -width * 0.5 + (k + 1) as f32 * span_w - pier_w * 0.45;
                 frame.face_diag_strut(rm, trim, u0, ya, u1, yb, 0.16, xd0, xd1);
                 frame.face_diag_strut(rm, trim, u1, ya, u0, yb, 0.16, xd0, xd1);
+                // Horizontal gusset tie-plates + riveted corner gusset plates (lean front quads;
+                // rivet heads and brushed wear read from the IndustrialSteel normal map).
+                for gy in [ya, yb] {
+                    frame.wall_quad(rm, trim, u0 - 0.24, u1 + 0.24, gy - 0.11, gy + 0.11, xd1 + 0.055);
+                }
+                for (gu, gy) in [(u0, ya), (u1, ya), (u0, yb), (u1, yb)] {
+                    frame.wall_quad(rm, trim, gu - 0.20, gu + 0.20, gy - 0.20, gy + 0.20, xd1 + 0.10);
+                }
             }
             s += 2;
         }
@@ -1391,12 +1568,36 @@ fn build_recessed_curtain_facade(
         frame.wall_quad(rm, accent, -ew + 0.34, ew - 0.34, cab_y0 + 0.55, cab_y1 - 0.45, ed - 0.12);
     }
 
-    // ---- 8) Vertical 3D industrial steel pipe conduits ----
+    // ---- 8) Vertical exposed steel utility conduit risers along building corners + junction boxes ----
     if facade.pipe_conduit_density > 0.05 && (is_ground || matches!(facade.aperture, ApertureKind::IndustrialVent)) {
-        let n_pipes = ((facade.pipe_conduit_density * 2.0).ceil() as i32).clamp(1, 2);
-        for i in 0..n_pipes {
-            let u = -width * 0.5 + bay_w * (i as f32 + 0.85).min(bays as f32 - 0.15);
-            frame.face_vert_fin(rm, trim, u - 0.08, u + 0.08, y_start + 0.35, y_start + height - 0.30, 0.02, 0.26);
+        // One vertical utility riser per building corner + clamp straps, a junction box with accent
+        // status LED and a horizontal link running into the corner pier.
+        for side in [-1.0f32, 1.0] {
+            let base_u = side * (width * 0.5 - pier_w * 1.10);
+            let u = base_u;
+            frame.face_vert_fin(rm, trim, u - 0.075, u + 0.075, y_start + 0.30, y_start + height - 0.26, 0.02, 0.28);
+            for c in 0..2 {
+                let yy = y_start + 0.75 + (height - 1.5) * (c as f32 + 0.5) / 2.0;
+                frame.wall_quad(rm, trim, u - 0.12, u + 0.12, yy - 0.055, yy + 0.055, 0.30);
+            }
+            let by = y_start + height * 0.42;
+            frame.wall_quad(rm, trim, u - 0.20, u + 0.20, by, by + 0.42, 0.34);
+            frame.wall_quad(rm, trim, u - 0.20, u + 0.20, by, by + 0.04, 0.34);
+            frame.wall_quad(rm, accent, u - 0.10, u + 0.10, by + 0.26, by + 0.34, 0.355);
+            let link_a = if side > 0.0 { u + 0.20 } else { base_u - 0.30 };
+            let link_b = if side > 0.0 { base_u + 0.30 } else { u - 0.20 };
+            let lu0 = link_a.min(link_b);
+            let lu1 = link_a.max(link_b);
+            if lu1 - lu0 > 0.08 {
+                frame.wall_quad(rm, trim, lu0, lu1, by + 0.16, by + 0.24, 0.18);
+            }
+        }
+        if is_ground || matches!(facade.aperture, ApertureKind::IndustrialVent) {
+            let n_pipes = ((facade.pipe_conduit_density * 2.0).ceil() as i32).clamp(1, 2);
+            for i in 0..n_pipes {
+                let u = -width * 0.5 + bay_w * (i as f32 + 0.85).min(bays as f32 - 0.15);
+                frame.face_vert_fin(rm, trim, u - 0.08, u + 0.08, y_start + 0.35, y_start + height - 0.30, 0.02, 0.26);
+            }
         }
     }
 

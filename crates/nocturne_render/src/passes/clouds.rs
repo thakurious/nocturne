@@ -50,6 +50,7 @@ struct CloudUniformGpu {
     ambient_bottom: Vec4,
     wind_time: Vec4, // xy wind, z time, w coverage
     params: Vec4,    // x steps, y light_steps, z out_w, w out_h
+    params2: Vec4,   // x night factor (1 night..0 day), y precipitation, zw unused
 }
 
 /// Cache entry for the fullscreen composite bind group (group 3). Rebuilt only when the depth target
@@ -176,6 +177,7 @@ impl CloudsPass {
                 ambient_bottom: Vec4::ZERO,
                 wind_time: Vec4::ZERO,
                 params: Vec4::new(20.0, 3.0, 1.0, 1.0),
+                params2: Vec4::ZERO,
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -335,6 +337,7 @@ impl CloudsPass {
             ambient_bottom: ambient_bottom.extend(0.0),
             wind_time: Vec4::new(env.wind.x, env.wind.y, ctx.frame.time, env.cloud_coverage),
             params: Vec4::new(steps, light_steps, self.out_size.0 as f32, self.out_size.1 as f32),
+            params2: Vec4::new((1.0 - env.day).clamp(0.0, 1.0), ctx.globals.weather.x.max(ctx.globals.weather.y).clamp(0.0, 1.0), 0.0, 0.0),
         };
         ctx.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
 

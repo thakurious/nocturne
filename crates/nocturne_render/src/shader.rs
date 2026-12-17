@@ -54,6 +54,7 @@ pub const FILES: &[(&str, &str)] = &[
     ("tracks.wgsl", include_str!("shaders/tracks.wgsl")),
     ("skinned_common.wgsl", include_str!("shaders/skinned_common.wgsl")),
     ("trail.wgsl", include_str!("shaders/trail.wgsl")),
+    ("ssr.wgsl", include_str!("shaders/ssr.wgsl")),
 ];
 
 /// An entry shader plus the defines it is compiled with. The unit test compiles every variant with naga (no GPU).
@@ -83,6 +84,8 @@ pub const KERNEL_TRACK_SCROLL: &[(&str, &str)] = &[("KERNEL_TRACK_SCROLL", "")];
 pub const KERNEL_TRACK_STAMP: &[(&str, &str)] = &[("KERNEL_TRACK_STAMP", "")];
 pub const KERNEL_TRACK_DECAY: &[(&str, &str)] = &[("KERNEL_TRACK_DECAY", "")];
 pub const KERNEL_TRACK_BLIT: &[(&str, &str)] = &[("KERNEL_TRACK_BLIT", "")];
+pub const KERNEL_SSR_RAYMARCH: &[(&str, &str)] = &[("KERNEL_SSR_RAYMARCH", "")];
+pub const KERNEL_SSR_COMPOSITE: &[(&str, &str)] = &[("KERNEL_SSR_COMPOSITE", "")];
 
 /// Registry of every shader variant the renderer builds. Passes reference these entries; new passes add theirs.
 pub const VARIANTS: &[Variant] = &[
@@ -139,6 +142,8 @@ pub const VARIANTS: &[Variant] = &[
     Variant { entry: "tracks.wgsl", defines: KERNEL_TRACK_STAMP },
     Variant { entry: "tracks.wgsl", defines: KERNEL_TRACK_DECAY },
     Variant { entry: "tracks.wgsl", defines: KERNEL_TRACK_BLIT },
+    Variant { entry: "ssr.wgsl", defines: KERNEL_SSR_RAYMARCH },
+    Variant { entry: "ssr.wgsl", defines: KERNEL_SSR_COMPOSITE },
 ];
 
 /// Expanded WGSL with a map from output line (0-based) to (file, 1-based line).

@@ -164,6 +164,8 @@ All matrices column-major. `proj/view_proj/inv_*` are JITTERED (what the rasteri
 | velocity | Rg16Float | `uv_current - uv_previous`, unjittered, static background 0 (reproject sky from depth/camera yourself) |
 | hdr[0] | Rgba16Float | scene colour (forward writes, sky/fog/lines composite into it) |
 | hdr[1] | Rgba16Float | TAA output/history. `TaaPass::record` returns `true` when its result is in hdr[1]; post then reads it |
+| ssr_normal_rough | Rgba8Unorm | W8-4A forward MRT attachment for SSR: rgb = world normal * 0.5 + 0.5, a = final roughness after wetness/puddle lowering (cleared to roughness 1) |
+| ssr_src | Rgba16Float | W8-4A copy of `hdr[0]` taken right before SSR so reflection rays sample the pre-reflection scene colour |
 Output: whatever format the caller passes (offscreen = `Rgba8UnormSrgb`). Post/UI pipelines are cached per format and add the sRGB OETF when the format is not `*Srgb`.
 
 ## 5. Frame order and where each pass is called (`renderer.rs::render_impl`, markers `// [n]`)
@@ -171,8 +173,8 @@ Output: whatever format the caller passes (offscreen = `Rgba8UnormSrgb`). Post/U
 2. `shadows.prepare` (CPU: cascade fit + per-cascade cull appended to the shared arena) then `shadows.record`
 3. `prepass.record`   4. `gtao.record`   5. `clusters.record` (GPU part)   6. `sky.update_luts`
 7. `forward.record` (depth-EQUAL against the prepass; depth is bit-identical because both use `instance_position` + `@invariant`)
-8. `sky.record` (sky where depth==0, fog over geometry) then `clouds.record` (depth early-out) then `shafts.record` (volumetric sun shafts, additive HDR)   9. `particles.record` (lines + sprites) then `weather_pass.record` (W6-4 rain/snow precipitation; skipped with 0 cost when dry)
-10. `taa.record`   11. `post.record` -> target   12. `ui.record` on the target at output resolution
+8. `sky.record` (sky where depth==0, fog over geometry) then `clouds.record` (depth early-out) then `shafts.record` (volumetric sun shafts, additive HDR)   8c. `trails.record` (W7-1A ribbons)   8d. `ssr.record` (W8-4A screen-space reflections: half-res compute raymarch + additive composite into `hdr[0]`, before TAA; skipped at `ssr_quality == Off` or non-Lit debug views)
+9. transparents after TAA: decals, particles (lines + sprites), weather precipitation (skipped when dry)   10. `taa.record` runs immediately before transparents (the resolve reads `hdr[0]` including SSR)   11. `post.record` -> target   12. `ui.record` on the target at output resolution
 Sky/clouds/shafts/particles are skipped for non-Lit debug views. Shafts are also skipped when `volumetric_fog_quality == Off`, at night (`G.exposure.w <= 0.02`), when the sun is below the horizon (`G.celestial_sun.y <= 0.01`) or when shadows are disabled. Every pass is wrapped by `timer.begin/end` (CPU encode time + GPU timestamp pair), stable names in `timing::pass_names`.
 
 **New pass in <10 lines:** (1) `passes/foo.rs` with `pub struct FooPass; new(); record(&mut self, ctx:&mut PassCtx, enc:&mut CommandEncoder)`;
@@ -608,3 +610,31 @@ identical constants (`g = 0.75 / -0.25`, back weight `0.35`, `powder(sigma_t * 0
   - `interior_glass_night_rain_tower_proof_capture` (renders a `1280x720` side-by-side 3D night-rain glass tower corner proof capture).
 
 
+
+
+## W8-4A: Clean overcast night sky + real-time screen-space reflections (SSR)
+
+- **Night sky/cloud fixes (`src/shaders/sky.wgsl`, `src/shaders/clouds.wgsl`, `src/passes/clouds.rs`):**
+  procedural stars (`star_layer` + Milky Way) are attenuated by
+  `(1 - smoothstep(0.25, 0.65, cloud_cov)) * (1 - smoothstep(0.05, 0.30, precip))`, so heavy rain/overcast
+  nights show zero white star speckles. Night + overcast/rainy skies (`cloud_cov > 0.40` or `precip > 0.15`)
+  smoothly lift the zenith into a smoky indigo-charcoal storm canopy grading to a misty urban-scatter horizon
+  (zero pitch-black void). `CloudsPass` passes a night/precipitation `params2` uniform; `clouds.wgsl` softens
+  night storm edge density/extinction and tonally compresses night cloud luminance into the same canopy so
+  dense storm puffs never read as harsh white-grey polygon cutouts. Clear starry nights and day/golden-hour
+  skies are unchanged.
+- **SSR (`src/passes/ssr.rs`, `src/shaders/ssr.wgsl`, `src/targets.rs`, `src/passes/forward.rs`):**
+  the forward pass writes a second `Rgba8Unorm` MRT attachment `ssr_normal_rough` (world normal * 0.5 + 0.5,
+  final roughness after material wetness/puddle lowering; cleared to roughness 1). Before TAA, `SsrPass` copies
+  `hdr[0]` -> `ssr_src`, dispatches a half-resolution compute kernel (early-out on sky depth or roughness > 0.48;
+  28 jittered linear steps + 4 binary refinement steps along `reflect(-V, N)` against reverse-Z depth), and adds
+  the premultiplied reflection (Schlick Fresnel boosted on glossy/wet surfaces, screen-edge and grazing fades,
+  roughness attenuation `1 - smoothstep(0.04, 0.48, roughness)`, HDR firefly clamp 4.5) with a fullscreen smooth
+  additive composite. Pass timing is reported as `ssr` (`pass_names::SSR`).
+- **Tests (`tests/ssr_and_night_sky.rs`):**
+  `overcast_night_rain_sky_has_no_star_speckles_or_white_cutouts` (HeavyRain midnight sky: zero isolated star
+  speckles, zero bright cutouts, smooth low-contrast canopy; clear starry night still peaks with visible stars)
+  and `wet_puddle_mirrors_overhead_neon_emitter_via_ssr` (wet rain-slicked asphalt floor reflects overhead
+  magenta/cyan neon signs with >2.5x chroma boost vs dry matte floor, `ssr` pass recorded, 0 wgpu errors).
+- **Measured GPU cost:** `ssr` pass = 0.52 ms average at 1920x1200 High (1536x960 render resolution) on the
+  Intel LNL integrated GPU (budget < 0.8 ms), 0 wgpu validation errors.

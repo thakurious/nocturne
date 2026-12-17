@@ -92,6 +92,24 @@ pub enum PatternLayer {
         fluting: u32,
         relief_depth: f32,
     },
+    /// Weathered brutalist precast concrete panels: crisp expansion joints, form-bolt tie-rod
+    /// dimples, vertical rain-runoff grime streaks (with rust hints), coarse pitted micro-grain
+    /// and a strong wet-runoff vs dry porous roughness contrast.
+    WeatheredConcrete {
+        panel_cols: u32,
+        panel_rows: u32,
+        joint_depth: f32,
+        grime: f32,
+        bolts: bool,
+    },
+    /// Industrial cladding / brushed or corrugated steel: riveted panel seams, directional brushed
+    /// wear and subtle rust edge patina. `ribs > 0` adds vertical corrugation pleats.
+    IndustrialSteel {
+        ribs: u32,
+        panel_cols: u32,
+        panel_rows: u32,
+        riveted: bool,
+    },
 }
 
 /// Post-pattern weathering pass.
@@ -229,13 +247,331 @@ struct Sample {
 }
 
 #[inline]
-fn ui_add(ui: &mut [f32; 3], ui_base: &mut [f32; 3], m: f32, c: [f32; 3]) {
-    if m > 1e-4 {
-        let k = m.min(1.0);
-        for i in 0..3 {
-            ui_base[i] = ui_base[i].max(c[i] * 0.42 * k);
-            ui[i] = (ui[i] + c[i] * k).min(1.6);
+fn seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let vx = bx - ax;
+    let vy = by - ay;
+    let wx = px - ax;
+    let wy = py - ay;
+    let t = ((wx * vx + wy * vy) / (vx * vx + vy * vy).max(1e-8)).clamp(0.0, 1.0);
+    let dx = wx - vx * t;
+    let dy = wy - vy * t;
+    (dx * dx + dy * dy).sqrt()
+}
+
+#[inline]
+fn rect_mask(x: f32, y: f32, x0: f32, x1: f32, y0: f32, y1: f32, aa: f32) -> f32 {
+    sstep(x0, x0 + aa, x)
+        * (1.0 - sstep(x1 - aa, x1, x))
+        * sstep(y0, y0 + aa, y)
+        * (1.0 - sstep(y1 - aa, y1, y))
+}
+
+/// Neon glass tube masks `(core, halo)` from a distance field (UV units).
+#[inline]
+fn neon_tube(d: f32, hw: f32, aa: f32, halo_r: f32) -> (f32, f32) {
+    let core = 1.0 - sstep(hw, hw + aa * 1.6, d);
+    let halo = 1.0 - sstep(hw * 0.5, hw + halo_r, d);
+    (core, halo)
+}
+
+/// Stroke bitmasks for the stylized katakana/kanji-inspired geometric neon glyphs.
+const NEON_GLYPHS: [u16; 14] = [
+    (1 << 0) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 2),
+    (1 << 3) | (1 << 4) | (1 << 5) | (1 << 1),
+    (1 << 0) | (1 << 1) | (1 << 4) | (1 << 11),
+    (1 << 8) | (1 << 9) | (1 << 0) | (1 << 2),
+    (1 << 10) | (1 << 4) | (1 << 0),
+    (1 << 10) | (1 << 1) | (1 << 11),
+    (1 << 12) | (1 << 1) | (1 << 4),
+    (1 << 0) | (1 << 6) | (1 << 8),
+    (1 << 9) | (1 << 7) | (1 << 1),
+    (1 << 3) | (1 << 5) | (1 << 1) | (1 << 2),
+    (1 << 10) | (1 << 8),
+    (1 << 11) | (1 << 4) | (1 << 0),
+    (1 << 6) | (1 << 7) | (1 << 4) | (1 << 0),
+    (1 << 12) | (1 << 2) | (1 << 5),
+];
+
+/// Minimum distance to the strokes of one neon calligraphy glyph (cell local coords, roughly -1..1).
+fn neon_glyph_dist(bits: u16, x: f32, y: f32) -> f32 {
+    let mut d = 1.0e4f32;
+    if bits & (1 << 0) != 0 { d = d.min(seg_dist(x, y, -0.75, 0.64, 0.75, 0.64)); }
+    if bits & (1 << 1) != 0 { d = d.min(seg_dist(x, y, -0.68, 0.06, 0.68, 0.06)); }
+    if bits & (1 << 2) != 0 { d = d.min(seg_dist(x, y, -0.75, -0.62, 0.75, -0.62)); }
+    if bits & (1 << 3) != 0 { d = d.min(seg_dist(x, y, -0.54, 0.66, -0.54, -0.66)); }
+    if bits & (1 << 4) != 0 { d = d.min(seg_dist(x, y, 0.0, 0.78, 0.0, -0.78)); }
+    if bits & (1 << 5) != 0 { d = d.min(seg_dist(x, y, 0.54, 0.66, 0.54, -0.66)); }
+    if bits & (1 << 6) != 0 { d = d.min(seg_dist(x, y, 0.68, 0.60, 0.12, 0.02)); }
+    if bits & (1 << 7) != 0 { d = d.min(seg_dist(x, y, -0.68, 0.60, -0.12, 0.02)); }
+    if bits & (1 << 8) != 0 { d = d.min(seg_dist(x, y, 0.62, 0.74, -0.62, -0.74)); }
+    if bits & (1 << 9) != 0 { d = d.min(seg_dist(x, y, -0.62, 0.74, 0.62, -0.74)); }
+    if bits & (1 << 10) != 0 {
+        let qx = x.abs() - 0.42;
+        let qy = y.abs() - 0.50;
+        let sd = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0);
+        d = d.min(sd.abs());
+    }
+    if bits & (1 << 11) != 0 {
+        d = d.min(seg_dist(x, y, 0.50, 0.66, 0.50, -0.10));
+        d = d.min(seg_dist(x, y, 0.50, -0.10, 0.12, -0.56));
+        d = d.min(seg_dist(x, y, 0.12, -0.56, -0.50, -0.56));
+    }
+    if bits & (1 << 12) != 0 {
+        d = d.min(seg_dist(x, y, -0.52, 0.58, 0.50, 0.58));
+        d = d.min(seg_dist(x, y, -0.52, 0.58, -0.52, -0.42));
+    }
+    if bits & (1 << 13) != 0 {
+        d = d.min(seg_dist(x, y, -0.15, 0.30, 0.35, 0.10));
+    }
+    d
+}
+
+/// Authentic glowing cyberpunk neon signage: dark wet anodized metal housing, double-line glowing
+/// neon border, corner tech brackets, stylized geometric calligraphy glyphs, sci-fi chevrons and
+/// cyber-eye / noodle-bowl emblems. Colors are accumulated additively in saturated hues (never
+/// mixing toward white) so the sign reads as vivid electric neon instead of a pale UI panel.
+#[allow(clippy::too_many_arguments)]
+fn eval_neon_signage(
+    bars: u32,
+    glyphs: u32,
+    primary: [f32; 3],
+    secondary: [f32; 3],
+    frame_metal: bool,
+    u: f32,
+    v: f32,
+    seed: u32,
+) -> Sample {
+    let border = u.min(1.0 - u).min(v.min(1.0 - v));
+    let aa = 0.0030f32;
+
+    // ---- Housing: deep dark wet anodized metal with directional brushed wear ----
+    let brush = vnoise(u, v, 40, 4, seed ^ 0x11a3) * 0.55
+        + vnoise(u, v, 96, 8, seed ^ 0x22b4) * 0.45;
+    let grime_n = fbm_p(u, v, 6, 6, seed ^ 0x33c5, 2);
+    let housing_tone = (0.80 + 0.32 * (brush - 0.5) + 0.14 * (grime_n - 0.5)).clamp(0.55, 1.25);
+    let mut base = [0.036 * housing_tone, 0.040 * housing_tone, 0.048 * housing_tone];
+    let mut h = 0.24f32;
+    let mut rough = 0.55f32;
+    let mut metal = 0.82f32;
+    let mut ao = 1.0f32;
+
+    // Raised outer housing bezel, glossy dark inner acrylic backing panel, recessed reveal groove.
+    let bezel = 1.0 - sstep(0.020, 0.024, border);
+    let panel_in = sstep(0.088, 0.094, border);
+    let reveal = 1.0 - sstep(0.002, 0.006, (border - 0.030).abs());
+    base = mix3(base, [0.028, 0.032, 0.040], panel_in * 0.85);
+    base = mix3(base, [0.006, 0.007, 0.010], reveal * 0.85);
+    h = h * (1.0 - panel_in) + 0.31 * panel_in;
+    h -= reveal * 0.10;
+    rough = rough * (1.0 - panel_in) + 0.24 * panel_in;
+    metal = metal * (1.0 - panel_in) + 0.52 * panel_in;
+    if bezel > 0.001 {
+        let (bc, bm, br) = if frame_metal {
+            ([0.075, 0.082, 0.098], 0.90, 0.30)
+        } else {
+            ([0.045, 0.050, 0.065], 0.45, 0.46)
+        };
+        base = mix3(base, bc, bezel);
+        metal = metal * (1.0 - bezel) + bm * bezel;
+        rough = rough * (1.0 - bezel) + br * bezel;
+        h = h.max(0.58 * bezel + h * (1.0 - bezel));
+        ao *= 1.0 - 0.16 * bezel;
+    }
+
+    let mut core_p = 0.0f32;
+    let mut halo_p = 0.0f32;
+    let mut core_s = 0.0f32;
+    let mut halo_s = 0.0f32;
+
+    // ---- Double-line glowing neon border frame ----
+    let (c, hl) = neon_tube((border - 0.052).abs(), 0.0065, aa, 0.030);
+    core_p = core_p.max(c);
+    halo_p = halo_p.max(hl);
+    let (c, hl) = neon_tube((border - 0.078).abs(), 0.0030, aa, 0.018);
+    core_s = core_s.max(c);
+    halo_s = halo_s.max(hl);
+
+    // ---- Corner tech brackets & mid-edge tech ticks ----
+    let cx = u.min(1.0 - u);
+    let cy = v.min(1.0 - v);
+    let b_in = 0.112f32;
+    let arm = 0.080f32;
+    let bw = 0.006f32;
+    let bracket = rect_mask(cx, cy, b_in, b_in + arm, b_in, b_in + bw, aa)
+        + rect_mask(cx, cy, b_in, b_in + bw, b_in, b_in + arm, aa)
+        + rect_mask(cx, cy, b_in + 0.036, b_in + 0.062, b_in + 0.036, b_in + 0.062, aa);
+    core_s = core_s.max(bracket.clamp(0.0, 1.0));
+    halo_s = halo_s.max(bracket.clamp(0.0, 1.0) * 0.55);
+    let ticks = rect_mask(u, v, 0.465, 0.535, 0.101, 0.109, aa)
+        + rect_mask(u, v, 0.465, 0.535, 0.891, 0.899, aa)
+        + rect_mask(u, v, 0.101, 0.109, 0.465, 0.535, aa)
+        + rect_mask(u, v, 0.891, 0.899, 0.465, 0.535, aa);
+    core_s = core_s.max(ticks.clamp(0.0, 1.0));
+
+    // ---- Emblem zone (top): cyber-eye / ramen bowl / chevron stack ----
+    match bars % 3 {
+        0 => {
+            // Cyber-eye: almond ring, iris ring, pupil and scanning slit.
+            let ex = (u - 0.5) / 0.205;
+            let ey = (v - 0.750) / 0.112;
+            let rr = (ex * ex + ey * ey).sqrt();
+            let eye = 1.0 - sstep(0.10, 0.20, (rr - 1.0).abs());
+            core_p = core_p.max(eye);
+            halo_p = halo_p.max((1.0 - sstep(0.12, 0.55, (rr - 1.0).abs())) * 0.8);
+            let iris = 1.0 - sstep(0.07, 0.15, (rr - 0.42).abs());
+            core_s = core_s.max(iris);
+            halo_s = halo_s.max((1.0 - sstep(0.10, 0.50, (rr - 0.42).abs())) * 0.7);
+            let pupil = 1.0 - sstep(0.14, 0.22, rr);
+            core_p = core_p.max(pupil);
+            let slit = rect_mask(u, v, 0.355, 0.645, 0.746, 0.754, aa) * (1.0 - sstep(0.85, 1.0, rr));
+            core_s = core_s.max(slit);
         }
+        1 => {
+            // Ramen bowl: rim bar, semicircular bowl, foot, steam wisps and chopsticks.
+            core_p = core_p.max(rect_mask(u, v, 0.315, 0.685, 0.728, 0.742, aa));
+            let bx = (u - 0.5) / 0.175;
+            let by = (v - 0.730) / 0.125;
+            if by < 0.0 {
+                let r = (bx * bx + by * by).sqrt();
+                let bowl = 1.0 - sstep(0.07, 0.16, (r - 1.0).abs());
+                core_p = core_p.max(bowl);
+                halo_p = halo_p.max((1.0 - sstep(0.12, 0.50, (r - 1.0).abs())) * 0.8);
+            }
+            core_s = core_s.max(rect_mask(u, v, 0.43, 0.57, 0.595, 0.608, aa));
+            for k in 0..3i32 {
+                let xk = 0.405 + k as f32 * 0.095;
+                let wob = (v * TAU * 2.6 + k as f32 * 1.9 + (seed & 255) as f32 * 0.02).sin() * 0.016;
+                let band = rect_mask(u, v, xk + wob - 0.005, xk + wob + 0.005, 0.775, 0.885, aa);
+                core_s = core_s.max(band);
+            }
+            let d1 = seg_dist(u, v, 0.585, 0.790, 0.800, 0.865);
+            let d2 = seg_dist(u, v, 0.575, 0.775, 0.790, 0.850);
+            let (c, hl) = neon_tube(d1.min(d2), 0.0045, aa, 0.022);
+            core_s = core_s.max(c);
+            halo_s = halo_s.max(hl);
+        }
+        _ => {
+            // Sci-fi chevron stack + diamond core.
+            for k in 0..3i32 {
+                let yc = 0.840 - k as f32 * 0.075;
+                let d1 = seg_dist(u, v, 0.34, yc + 0.045, 0.50, yc - 0.030);
+                let d2 = seg_dist(u, v, 0.50, yc - 0.030, 0.66, yc + 0.045);
+                let (c, hl) = neon_tube(d1.min(d2), 0.0075, aa, 0.028);
+                if k % 2 == 0 {
+                    core_p = core_p.max(c);
+                    halo_p = halo_p.max(hl);
+                } else {
+                    core_s = core_s.max(c);
+                    halo_s = halo_s.max(hl);
+                }
+            }
+            let diamond = ((u - 0.5).abs() / 0.075 + (v - 0.655).abs() / 0.045 - 1.0).abs();
+            let dm = 1.0 - sstep(0.12, 0.26, diamond);
+            core_s = core_s.max(dm);
+        }
+    }
+
+    // Neon divider under the emblem.
+    let divider = rect_mask(u, v, 0.22, 0.78, 0.620, 0.6255, aa);
+    core_p = core_p.max(divider * 0.88);
+    halo_p = halo_p.max(rect_mask(u, v, 0.21, 0.79, 0.612, 0.634, aa) * 0.5);
+
+    // ---- 2x2 grid of stylized geometric calligraphy glyphs (no bar charts!) ----
+    let n_glyph = glyphs.clamp(2, 12) as usize;
+    let cell_s = 0.112f32;
+    let centers_x = [0.325f32, 0.675f32];
+    let centers_y = [0.505f32, 0.315f32];
+    for gy in 0..2i32 {
+        for gx in 0..2i32 {
+            let cx_g = centers_x[gx as usize];
+            let cy_g = centers_y[gy as usize];
+            if (u - cx_g).abs() < cell_s * 1.05 && (v - cy_g).abs() < cell_s * 1.05 {
+                let lx = (u - cx_g) / cell_s;
+                let ly = (v - cy_g) / cell_s;
+                if lx.abs() < 1.04 && ly.abs() < 1.04 {
+                    let gi = hash_u32(
+                        gx + ((seed & 15) as i32) * 7,
+                        gy + (((seed >> 4) & 15) as i32) * 5,
+                        seed ^ 0x600d,
+                    );
+                    let mask_idx = ((gi * 13.999) as usize).min(NEON_GLYPHS.len() - 1);
+                    let bits = NEON_GLYPHS[(mask_idx + n_glyph * 3 + gx as usize * 2 + gy as usize) % NEON_GLYPHS.len()];
+                    let d = neon_glyph_dist(bits, lx, ly) * cell_s;
+                    let (c, hl) = neon_tube(d, 0.090 * cell_s, aa, 0.050);
+                    let use_sec = (gx + gy + n_glyph as i32) % 5 == 0;
+                    if use_sec {
+                        core_s = core_s.max(c);
+                        halo_s = halo_s.max(hl);
+                    } else {
+                        core_p = core_p.max(c);
+                        halo_p = halo_p.max(hl);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Secondary micro-subtext line along the bottom frame ----
+    let micro_u = (u - 0.20) / 0.60;
+    if (0.0..1.0).contains(&micro_u) && (0.140..0.190).contains(&v) {
+        let mi = (micro_u * 7.0).floor() as i32;
+        let lu = micro_u * 7.0 - mi as f32;
+        let mh = hash_u32(mi, 19, seed ^ 0xabc1);
+        let ly = (v - 0.145) / 0.036;
+        let mut md = seg_dist(lu, ly, 0.15, 0.5, 0.85, 0.5);
+        if mh > 0.35 {
+            md = md.min(seg_dist(lu, ly, 0.5, 0.12, 0.5, 0.88));
+        }
+        if mh > 0.62 {
+            md = md.min(seg_dist(lu, ly, 0.24, 0.15, 0.76, 0.85));
+        }
+        let d = md * 0.036;
+        let (c, hl) = neon_tube(d, 0.0034, aa, 0.018);
+        core_s = core_s.max(c * 0.9);
+        halo_s = halo_s.max(hl * 0.8);
+    }
+
+    // ---- Composite: colored spill on the housing, crisp saturated neon tubes, glow mask ----
+    let spill_p = (core_p * 0.06 + halo_p * 0.20).clamp(0.0, 0.55);
+    let spill_s = (core_s * 0.06 + halo_s * 0.20).clamp(0.0, 0.55);
+    for k in 0..3 {
+        base[k] = (base[k] + primary[k] * spill_p + secondary[k] * spill_s
+            + primary[k] * core_p + secondary[k] * core_s)
+            .clamp(0.0, 1.0);
+    }
+    // Tiny hot center only along the tube cores (keeps hue saturation, avoids pale clipping).
+    let hot = core_p.max(core_s) * 0.045;
+    for k in 0..3 {
+        base[k] = (base[k] + (1.0 - base[k]) * hot).clamp(0.0, 1.0);
+    }
+    let tube_any = core_p.max(core_s);
+    let halo_any = halo_p.max(halo_s);
+    h = (h + tube_any * 0.24 + halo_any * 0.04).clamp(0.0, 1.0);
+    rough = (rough * (1.0 - tube_any * 0.85) + 0.10 * tube_any * 0.85).clamp(0.05, 1.0);
+    metal *= 1.0 - 0.80 * tube_any;
+    let glow = [
+        (primary[0] * (core_p * 1.25 + halo_p * 0.30)
+            + secondary[0] * (core_s * 1.25 + halo_s * 0.30))
+            .clamp(0.0, 1.8),
+        (primary[1] * (core_p * 1.25 + halo_p * 0.30)
+            + secondary[1] * (core_s * 1.25 + halo_s * 0.30))
+            .clamp(0.0, 1.8),
+        (primary[2] * (core_p * 1.25 + halo_p * 0.30)
+            + secondary[2] * (core_s * 1.25 + halo_s * 0.30))
+            .clamp(0.0, 1.8),
+    ];
+    let micro = (vnoise(u, v, 180, 180, seed ^ 0x77) - 0.5) * 0.016;
+    Sample {
+        albedo: [
+            (base[0] + micro).clamp(0.0, 1.0),
+            (base[1] + micro).clamp(0.0, 1.0),
+            (base[2] + micro).clamp(0.0, 1.0),
+        ],
+        height: h.clamp(0.0, 1.0),
+        rough: rough.clamp(0.05, 1.0),
+        metal: metal.clamp(0.0, 1.0),
+        ao: ao.clamp(0.0, 1.0),
+        emissive: glow,
     }
 }
 
@@ -488,200 +824,205 @@ fn eval_pattern(p: &PatternLayer, u: f32, v: f32, seed: u32) -> Sample {
             primary_rgb,
             secondary_rgb,
             frame_metal,
+        } => eval_neon_signage(*bars, *glyphs, *primary_rgb, *secondary_rgb, *frame_metal, u, v, seed),
+        PatternLayer::WeatheredConcrete {
+            panel_cols,
+            panel_rows,
+            joint_depth,
+            grime,
+            bolts,
         } => {
-            // Crisp high-res dark-charcoal display screen: thin metallic bezel, clean glowing neon
-            // border tube, fine geometric UI (header bar, status pips, data rows with progress fills,
-            // bar chart) and subtle horizontal scanlines. No chunky blocky glyphs.
-            let primary = *primary_rgb;
-            let secondary = *secondary_rgb;
-            let border = u.min(1.0 - u).min(v.min(1.0 - v));
-            let aa = 0.0045f32;
-            // Anti-aliased rectangle mask.
-            let rect = |x: f32, y: f32, x0: f32, x1: f32, y0: f32, y1: f32| -> f32 {
-                sstep(x0, x0 + aa, x) * (1.0 - sstep(x1 - aa, x1, x)) * sstep(y0, y0 + aa, y) * (1.0 - sstep(y1 - aa, y1, y))
-            };
-            let bezel = 1.0 - sstep(0.024, 0.024 + aa, border);
-            let tube = 1.0 - sstep(0.0052, 0.0052 + aa, (border - 0.038).abs());
-            // Dark charcoal glass with a faint diagonal sheen and fine scanlines.
-            let sheen = 0.82 + 0.34 * (1.0 - v) + 0.05 * (u * 3.0 + v * 1.7).sin();
-            let scan = 0.87 + 0.13 * (v * TAU * 64.0).sin();
-            let mut base = [0.014 * sheen, 0.018 * sheen, 0.027 * sheen];
-            let mut glow = [0.0f32; 3];
-            let mut h = 0.32f32;
-            let mut rough = 0.20f32;
-            let mut metal = 0.20f32;
-
-            // Accumulate lit UI strokes as additive RGB.
-            let mut ui = [0.0f32; 3];
-            let mut ui_base = [0.0f32; 3];
-
-            // --- Header bar ---
-            let head = rect(u, v, 0.075, 0.335, 0.862, 0.884);
-            ui_add(&mut ui, &mut ui_base, head, primary);
-            let sub = rect(u, v, 0.075, 0.215, 0.838, 0.850);
-            ui_add(&mut ui, &mut ui_base, sub * 0.62, secondary);
-            // Status pips on the right of the header.
-            for k in 0..5i32 {
-                let cu = 0.755 + k as f32 * 0.034;
-                let hp = hash_u32(k, 5, seed ^ 0x71c3);
-                let on = if hp > 0.30 { 1.0 } else { 0.18 };
-                let col = if hp > 0.62 { primary } else { secondary };
-                let m = rect(u, v, cu - 0.0085, cu + 0.0085, 0.858, 0.884) * on;
-                ui_add(&mut ui, &mut ui_base, m, col);
+            // Brutalist precast concrete panels: razor-sharp recessed expansion joints, tie-rod
+            // form-bolt dimples, rain-runoff grime streaks dripping from horizontal seams, rust
+            // hints, pitted micro-grain and a wet-vs-dry roughness split.
+            let cols = (*panel_cols).max(1) as f32;
+            let rows = (*panel_rows).max(1) as f32;
+            let cols_i = (*panel_cols).max(1) as i32;
+            let rows_i = (*panel_rows).max(1) as i32;
+            let fx = u * cols;
+            let fy = v * rows;
+            let cx = fx.floor() as i32;
+            let cy = fy.floor() as i32;
+            let lx = fx - cx as f32;
+            let ly = fy - cy as f32;
+            let wx = cx.rem_euclid(cols_i);
+            let wy = cy.rem_euclid(rows_i);
+            let pid = hash_u32(wx, wy, seed ^ 0x0c0c);
+            let pid2 = hash_u32(wx, wy, seed ^ 0x2f1b);
+            let jd = (*joint_depth).clamp(0.0, 1.0);
+            let gm = (*grime).clamp(0.0, 1.0);
+            let edge_x = lx.min(1.0 - lx);
+            let edge_y = ly.min(1.0 - ly);
+            let jx = 1.0 - sstep(0.0055, 0.016, edge_x);
+            let jy = 1.0 - sstep(0.0055, 0.016, edge_y);
+            let seam = jx.max(jy);
+            let chamfer = sstep(0.016, 0.070, edge_x.min(edge_y));
+            let mott = fbm_p(u, v, 8, 8, seed ^ 0x1a2b, 3);
+            let fine = fbm_p(u, v, 64, 64, seed ^ 0x3c4d, 3);
+            let pit_n = vnoise(u, v, 256, 256, seed ^ 0x5e6f) * 0.55
+                + vnoise(u, v, 128, 128, seed ^ 0x7a8b) * 0.45;
+            let pit = 1.0 - sstep(0.14, 0.26, pit_n);
+            // Tie-rod form-bolt dimples inset near the four panel corners.
+            let mut bolt = 0.0f32;
+            let mut bolt_rim = 0.0f32;
+            if *bolts {
+                let bx = lx - if lx < 0.5 { 0.16 } else { 0.84 };
+                let by = ly - if ly < 0.5 { 0.16 } else { 0.84 };
+                let bd = (bx * bx + by * by).sqrt();
+                let r = 0.028;
+                bolt = 1.0 - sstep(r * 0.52, r * 1.06, bd);
+                bolt_rim = sstep(r * 1.08, r * 1.32, bd) * (1.0 - sstep(r * 1.32, r * 1.95, bd));
             }
-            // Thin divider under the header.
-            let div = rect(u, v, 0.075, 0.925, 0.8215, 0.8255);
-            let div_c = mix3(primary, secondary, 0.35);
-            ui_add(&mut ui, &mut ui_base, div * 0.45, div_c);
-
-            // --- Left panel: horizontal data / code rows with sleek progress fills ---
-            let n_rows = ((*glyphs + 3) / 2).clamp(3, 5) as i32;
-            let top = 0.790f32;
-            let pitch = 0.112f32;
-            for r in 0..n_rows {
-                let yc = top - r as f32 * pitch;
-                let h1 = hash_u32(r, 11, seed ^ 0x1234);
-                let h2 = hash_u32(r, 23, seed ^ 0x5678);
-                let h3 = hash_u32(r, 37, seed ^ 0x9abc);
-                // Dim track.
-                let tr = rect(u, v, 0.075, 0.605, yc - 0.007, yc + 0.007);
-                ui_add(&mut ui, &mut ui_base, tr * 0.20, [0.50, 0.58, 0.70]);
-                // Filled progress segment.
-                let fill_len = 0.115 + 0.415 * h1;
-                let col = if h2 < 0.58 { primary } else { secondary };
-                let seg = rect(u, v, 0.075, 0.075 + fill_len, yc - 0.018, yc + 0.018);
-                ui_add(&mut ui, &mut ui_base, seg * (0.62 + 0.34 * h3), col);
-                // Hot core line inside the filled segment.
-                let core = rect(u, v, 0.075, 0.075 + fill_len, yc - 0.006, yc + 0.006);
-                let hot = mix3(col, [1.0, 1.0, 1.0], 0.45);
-                ui_add(&mut ui, &mut ui_base, core * 0.55, hot);
-                // Bright end cap.
-                let cap = rect(u, v, 0.071 + fill_len, 0.079 + fill_len, yc - 0.030, yc + 0.030);
-                ui_add(&mut ui, &mut ui_base, cap * 0.9, hot);
-                // Small square bullet at the row start.
-                let bul = rect(u, v, 0.062, 0.070, yc - 0.010, yc + 0.010);
-                ui_add(&mut ui, &mut ui_base, bul * 0.8, secondary);
+            // Heavy vertical rain-runoff grime streaks dripping from horizontal joints toward +V.
+            let n_sc = 18i32;
+            let sx_f = u * n_sc as f32;
+            let sci = sx_f.floor() as i32;
+            let lu = sx_f - sci as f32 - 0.5;
+            let cw = sci.rem_euclid(n_sc);
+            let hs = hash_u32(cw, 3, seed ^ 0x7711);
+            let hs2 = hash_u32(cw, 7, seed ^ 0x8822);
+            let active = hs < 0.34 + 0.42 * gm;
+            let width = 0.09 + 0.24 * hs2;
+            let wobble = 0.06 * (fy * TAU * 0.5 + hs * 9.0).sin();
+            let core_s = 1.0 - sstep(width * 0.32, width, (lu + wobble).abs());
+            let run = 0.38 + 0.62 * hash_u32(cw, wy, seed ^ 0x9933);
+            let fade = 1.0 - sstep(run * 0.22, run, ly);
+            let streak = if active { core_s * fade * (0.55 + 0.45 * gm) } else { 0.0 };
+            let seam_wash = (1.0 - sstep(0.0, 0.16, ly)) * gm;
+            let grime_m = (streak * 0.92 + seam_wash * 0.42).clamp(0.0, 1.0);
+            let rust = if hs2 > 0.74 { streak * 0.55 } else { 0.0 };
+            // Wet runoff streaks vs porous dry concrete (palette tuning calibrates ORM to 0.26..0.86).
+            let wet = (streak * 0.96 + seam * 0.80).clamp(0.0, 1.0);
+            let base_tone = 0.54 + 0.10 * (pid - 0.5) + 0.09 * (mott - 0.5)
+                + 0.07 * (fine - 0.5) - 0.16 * pit
+                + 0.035 * (pid2 - 0.5);
+            let mut col = [base_tone, base_tone * 1.015, base_tone * 1.06];
+            col = mix3(col, [base_tone * 1.20, base_tone * 1.22, base_tone * 1.26], chamfer * 0.20 * (1.0 - seam));
+            col = mix3(col, [0.045, 0.050, 0.060], seam * (0.78 + 0.16 * jd));
+            col = mix3(col, [0.035, 0.040, 0.050], bolt * 0.92);
+            col = mix3(col, [base_tone * 1.25, base_tone * 1.27, base_tone * 1.32], bolt_rim * 0.32);
+            col = mix3(col, [0.065, 0.080, 0.098], grime_m * 0.80);
+            if rust > 0.001 {
+                col = mix3(col, [0.44, 0.20, 0.085], rust * 0.48);
             }
-            // Ticker line along the bottom of the left panel.
-            let tick_y = 0.150f32;
-            let tr = rect(u, v, 0.075, 0.605, tick_y - 0.004, tick_y + 0.004);
-            ui_add(&mut ui, &mut ui_base, tr * 0.22, [0.50, 0.58, 0.70]);
-            for k in 0..4i32 {
-                let hk = hash_u32(k, 61, seed ^ 0xbeef);
-                let x0 = 0.085 + k as f32 * 0.128 + hk * 0.045;
-                let x1 = x0 + 0.030 + 0.035 * hk;
-                let col = if k % 2 == 0 { primary } else { secondary };
-                let seg = rect(u, v, x0, x1, tick_y - 0.008, tick_y + 0.008);
-                ui_add(&mut ui, &mut ui_base, seg * 0.72, col);
-            }
-
-            // --- Right panel: bar chart in a hairline box ---
-            let bx0 = 0.640f32;
-            let bx1 = 0.925f32;
-            let by0 = 0.135f32;
-            let by1 = 0.790f32;
-            let frame_c = mix3(primary, secondary, 0.5);
-            // Box outline (4 hairlines).
-            let ol = rect(u, v, bx0, bx1, by1 - 0.004, by1) + rect(u, v, bx0, bx1, by0, by0 + 0.004)
-                + rect(u, v, bx0, bx0 + 0.004, by0, by1) + rect(u, v, bx1 - 0.004, bx1, by0, by1);
-            ui_add(&mut ui, &mut ui_base, ol * 0.42, frame_c);
-            let nb = (*bars).clamp(3, 8) as i32;
-            let span = bx1 - bx0 - 0.050;
-            let colw = span / nb as f32;
-            let base_y = by0 + 0.022;
-            for b in 0..nb {
-                let hb = hash_u32(b, 97, seed ^ 0x3141);
-                let hb2 = hash_u32(b, 113, seed ^ 0x2718);
-                // Slight stepped curve so the chart looks like a live signal.
-                let hump = 0.22 * (((b as f32 / (nb - 1).max(1) as f32) * 2.6 + hb * 1.4 + seed as f32 * 0.01).sin() * 0.5 + 0.5);
-                let bh = 0.075 + 0.42 * (0.62 * hb + hump).min(1.0);
-                let cx = bx0 + 0.025 + (b as f32 + 0.5) * colw;
-                let hw = colw * 0.26;
-                let col = if hb2 < 0.55 { primary } else { secondary };
-                let bar = rect(u, v, cx - hw, cx + hw, base_y, base_y + bh);
-                ui_add(&mut ui, &mut ui_base, bar * (0.55 + 0.40 * hb2), col);
-                // Bright top cap.
-                let top_cap = rect(u, v, cx - hw, cx + hw, base_y + bh - 0.018, base_y + bh);
-                ui_add(&mut ui, &mut ui_base, top_cap * 0.85, mix3(col, [1.0, 1.0, 1.0], 0.4));
-                // Faint track behind each bar.
-                let track = rect(u, v, cx - hw, cx + hw, base_y, by1 - 0.024);
-                ui_add(&mut ui, &mut ui_base, track * 0.09, [0.50, 0.58, 0.70]);
-            }
-
-            // Compose the screen: scanlines modulate the glow, bezel/tube sit on top.
-            let screen = sstep(0.049, 0.053, border);
-            if bezel > 0.5 {
-                if *frame_metal {
-                    base = [0.085, 0.095, 0.115];
-                    metal = 0.88;
-                    rough = 0.30;
-                    h = 0.86;
-                } else {
-                    base = [0.045, 0.050, 0.065];
-                    metal = 0.45;
-                    rough = 0.46;
-                    h = 0.80;
-                }
-                glow = [0.0; 3];
-            } else {
-                let flick = 0.86 + 0.14 * (v * TAU * 3.0 + seed as f32 * 0.001).sin();
-                let tube_v = tube * if border > 0.038 { 0.72 + 0.28 * flick } else { 0.92 };
-                if screen > 0.002 {
-                    // Faint emissive backlight wash + crisp UI strokes. The albedo carries the vivid
-                    // neon strokes too (unlit signage and bloom read from the albedo texture).
-                    let field = 0.040 + 0.030 * sheen;
-                    let g = [
-                        (ui[0] * 1.45 + primary[0] * field + secondary[0] * field * 0.35) * scan,
-                        (ui[1] * 1.45 + primary[1] * field + secondary[1] * field * 0.35) * scan,
-                        (ui[2] * 1.45 + primary[2] * field + secondary[2] * field * 0.35) * scan,
-                    ];
-                    base = [
-                        (base[0] * screen + ui_base[0] * 0.42 + g[0] * 0.88).clamp(0.0, 1.0),
-                        (base[1] * screen + ui_base[1] * 0.42 + g[1] * 0.88).clamp(0.0, 1.0),
-                        (base[2] * screen + ui_base[2] * 0.42 + g[2] * 0.88).clamp(0.0, 1.0),
-                    ];
-                    glow = [
-                        (g[0] * 1.10).clamp(0.0, 2.0),
-                        (g[1] * 1.10).clamp(0.0, 2.0),
-                        (g[2] * 1.10).clamp(0.0, 2.0),
-                    ];
-                    h = 0.32 + 0.08 * (1.0 - screen);
-                }
-                // Border tube: hot colored neon glass with a slightly whiter core line.
-                let tube_g = tube_v * 1.35;
-                let tc = [primary[0] * 0.95, primary[1] * 0.95, primary[2] * 0.95];
-                base = mix3(base, tc, tube_v.min(1.0));
-                let core = 1.0 - sstep(0.0012, 0.0034, (border - 0.038).abs());
-                base = mix3(base, [1.0, 1.0, 1.0], core * 0.42);
-                glow = [
-                    glow[0] + primary[0] * tube_g,
-                    glow[1] + primary[1] * tube_g,
-                    glow[2] + primary[2] * tube_g,
-                ];
-                // Thin dark reveal line between bezel and tube.
-                let reveal = 1.0 - sstep(0.005, 0.009, (border - 0.028).abs());
-                base = mix3(base, [0.008, 0.010, 0.014], reveal * 0.8);
-                glow = [glow[0] * (1.0 - reveal * 0.8), glow[1] * (1.0 - reveal * 0.8), glow[2] * (1.0 - reveal * 0.8)];
-                h = h.max(0.42 * tube + 0.35 * screen);
-                rough = rough * (1.0 - tube) + 0.10 * tube;
-                metal *= 1.0 - 0.85 * tube;
-            }
-            let noise = (vnoise(u, v, 56, 56, seed ^ 0x11) - 0.5) * 0.022;
+            col = mix3(col, [0.17, 0.18, 0.20], pit * 0.42);
+            let mut h = 0.62 + 0.11 * (mott - 0.5) + 0.08 * (pid - 0.5) + 0.10 * (fine - 0.5);
+            h -= seam * 0.36 * jd;
+            h += chamfer * (1.0 - seam) * 0.06;
+            h -= pit * 0.10;
+            h -= bolt * 0.16;
+            h += bolt_rim * 0.035;
+            h -= streak * 0.02;
+            let h = h.clamp(0.0, 1.0);
+            let dry_rough = (0.90 + 0.08 * (fine - 0.5) + 0.07 * pit).clamp(0.0, 1.0);
+            let rough = (dry_rough * (1.0 - wet)).clamp(0.0, 1.0);
+            let ao = (1.0 - 0.55 * seam - 0.35 * bolt - 0.16 * pit - 0.10 * streak).clamp(0.0, 1.0);
             Sample {
-                albedo: [
-                    (base[0] + noise).clamp(0.0, 1.0),
-                    (base[1] + noise).clamp(0.0, 1.0),
-                    (base[2] + noise).clamp(0.0, 1.0),
-                ],
-                height: h.clamp(0.0, 1.0),
-                rough: rough.clamp(0.05, 1.0),
-                metal: metal.clamp(0.0, 1.0),
-                ao: (1.0 - 0.22 * bezel).clamp(0.0, 1.0),
-                emissive: [
-                    glow[0].clamp(0.0, 2.0),
-                    glow[1].clamp(0.0, 2.0),
-                    glow[2].clamp(0.0, 2.0),
-                ],
+                albedo: col,
+                height: h,
+                rough,
+                metal: 0.0,
+                ao,
+                emissive: [0.0; 3],
+            }
+        }
+        PatternLayer::IndustrialSteel {
+            ribs,
+            panel_cols,
+            panel_rows,
+            riveted,
+        } => {
+            let cols = (*panel_cols).max(1) as f32;
+            let rows = (*panel_rows).max(1) as f32;
+            let cols_i = (*panel_cols).max(1) as i32;
+            let rows_i = (*panel_rows).max(1) as i32;
+            let fx = u * cols;
+            let fy = v * rows;
+            let cx = fx.floor() as i32;
+            let cy = fy.floor() as i32;
+            let lx = fx - cx as f32;
+            let ly = fy - cy as f32;
+            let wx = cx.rem_euclid(cols_i);
+            let wy = cy.rem_euclid(rows_i);
+            let pid = hash_u32(wx, wy, seed ^ 0x517e);
+            let pid2 = hash_u32(wx, wy, seed ^ 0x2b4d);
+            let edge_x = lx.min(1.0 - lx);
+            let edge_y = ly.min(1.0 - ly);
+            let edge = edge_x.min(edge_y);
+            let jx = 1.0 - sstep(0.006, 0.015, edge_x);
+            let jy = 1.0 - sstep(0.006, 0.015, edge_y);
+            let seam = jx.max(jy);
+            let rib_count = (*ribs) as f32;
+            let wave = if rib_count > 0.5 { (u * rib_count * TAU).sin() } else { 0.0 };
+            let rib_h = wave * 0.5 + 0.5;
+            let has_ribs = if rib_count > 0.5 { 1.0 } else { 0.0 };
+            let brush = vnoise(u, v, 48, 3, seed ^ 0x1111) * 0.55
+                + vnoise(u, v, 128, 6, seed ^ 0x2222) * 0.45;
+            let wear = fbm_p(u, v, 6, 12, seed ^ 0x3333, 3);
+            // Riveted panel seams: circular raised rivets inset from the panel edges.
+            let mut riv = 0.0f32;
+            let mut riv_ring = 0.0f32;
+            if *riveted {
+                let r = 0.0062f32;
+                if edge_x < edge_y {
+                    let ex = if lx < 0.5 { 0.085 } else { 0.915 };
+                    let dx = (lx - ex) / cols;
+                    let cyy = ((ly * 4.0).floor() + 0.5) / 4.0;
+                    let dy = (ly - cyy) / rows;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    riv = 1.0 - sstep(r * 0.70, r * 1.08, d);
+                    riv_ring = sstep(r * 1.05, r * 1.25, d) * (1.0 - sstep(r * 1.25, r * 1.85, d));
+                } else {
+                    let ey = if ly < 0.5 { 0.085 } else { 0.915 };
+                    let dy = (ly - ey) / rows;
+                    let cxx = ((lx * 4.0).floor() + 0.5) / 4.0;
+                    let dx = (lx - cxx) / cols;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    riv = 1.0 - sstep(r * 0.70, r * 1.08, d);
+                    riv_ring = sstep(r * 1.05, r * 1.25, d) * (1.0 - sstep(r * 1.25, r * 1.85, d));
+                }
+            }
+            // Subtle rust edge patina + occasional drip stains.
+            let rust_n = fbm_p(u, v, 5, 5, seed ^ 0x5544, 3);
+            let edge_prox = 1.0 - sstep(0.03, 0.17, edge);
+            let rust = sstep(0.52, 0.78, rust_n) * (0.28 + 0.72 * edge_prox) * 0.62;
+            let n_sc = 16i32;
+            let sx_f = u * n_sc as f32;
+            let sci = sx_f.floor() as i32;
+            let lu = sx_f - sci as f32 - 0.5;
+            let cw = sci.rem_euclid(n_sc);
+            let hs = hash_u32(cw, 5, seed ^ 0x6a11);
+            let hs2 = hash_u32(cw, 9, seed ^ 0x7b22);
+            let streak = if hs < 0.40 {
+                let core = 1.0 - sstep(0.07, 0.18, lu.abs());
+                let fade = 1.0 - sstep(0.35 + 0.5 * hs2, 0.95, ly);
+                core * fade
+            } else {
+                0.0
+            };
+            let tone = 0.68 + 0.12 * (pid - 0.5) + 0.10 * (brush - 0.5) + 0.08 * (wear - 0.5)
+                - 0.20 * seam + 0.05 * (pid2 - 0.5)
+                + 0.12 * (rib_h - 0.5) * has_ribs;
+            let mut col = [tone * 0.93, tone * 0.97, tone * 1.05];
+            col = mix3(col, [0.13, 0.14, 0.16], seam * 0.85);
+            col = mix3(col, [tone * 1.18, tone * 1.23, tone * 1.30], riv * 0.40 + riv_ring * 0.12);
+            col = mix3(col, [0.42, 0.22, 0.11], (rust * 0.52 + streak * 0.28).clamp(0.0, 0.8));
+            let mut h = 0.48 + 0.24 * rib_h * has_ribs + 0.24 * (1.0 - has_ribs) * 0.5
+                + 0.10 * (brush - 0.5) + 0.08 * (wear - 0.5) - seam * 0.26
+                + riv * 0.15 - riv_ring * 0.035 - streak * 0.01;
+            let h = h.clamp(0.0, 1.0);
+            let rough = (0.55 + 0.20 * (wear - 0.5) - 0.12 * (brush - 0.5) + 0.24 * rust
+                + 0.12 * streak + 0.22 * seam)
+                .clamp(0.05, 1.0);
+            let metal = (0.94 - 0.60 * rust - 0.20 * seam - 0.10 * streak).clamp(0.0, 1.0);
+            let ao = (1.0 - 0.48 * seam - 0.24 * riv_ring - 0.14 * rust - 0.08 * streak).clamp(0.0, 1.0);
+            Sample {
+                albedo: col,
+                height: h,
+                rough,
+                metal,
+                ao,
+                emissive: [0.0; 3],
             }
         }
         PatternLayer::FibrousGrain {

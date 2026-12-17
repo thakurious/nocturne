@@ -93,12 +93,27 @@ fn vs_main(in: VsIn) -> VsOut {
 #define FOLIAGE_SEASON_WEATHER 1
 #endif
 #endif
+struct FsOut {
+    @location(0) color: vec4f,
+    // MRT attachment for SSR (Rgba8Unorm): rgb = world normal * 0.5 + 0.5, a = final roughness (after wetness/puddles).
+    @location(1) normal_rough: vec4f,
+}
+
+fn make_fs_out(color: vec4f, n: vec3f, rough: f32) -> FsOut {
+    var o: FsOut;
+    o.color = color;
+    let nl = length(n);
+    let sn = select(vec3f(0.0, 1.0, 0.0), n / nl, nl > 1e-4);
+    o.normal_rough = vec4f(sn * 0.5 + 0.5, clamp(rough, 0.0, 1.0));
+    return o;
+}
+
 #ifdef FOLIAGE_TWO_SIDED
 @fragment
-fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
 #else
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4f {
+fn fs_main(in: VsOut) -> FsOut {
 #endif
     // Derivatives in uniform control flow (used by every textureSampleGrad below).
     let ddx_p = dpdx(in.world);
@@ -139,11 +154,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     let ng = normalize(in.normal);
 #endif
     if (m.ids.y == 2u) {
-        return eval_interior_glass(
+        let glass = eval_interior_glass(
             m, in.world, ng, in.tangent, in.uv,
             ddx_p, ddy_p, duvdx, duvdy,
             in.pos, inst_tint.rgb, inst_emissive, inst_flags, inst_batch, inst_origin,
         );
+        return make_fs_out(glass, ng, 0.06);
     }
     var mo = eval_material(inst_material, in.world, ng, in.tangent, in.uv, ddx_p, ddy_p, duvdx, duvdy, in.color, inst_tint.rgb);
 #ifdef FOLIAGE_SEASON_WEATHER
@@ -161,14 +177,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
 #endif
 
     let dbg = G.params.y;
-    if (dbg == DEBUG_ALBEDO) { return vec4f(mo.albedo, 1.0); }
-    if (dbg == DEBUG_NORMALS) { return vec4f(mo.normal * 0.5 + 0.5, 1.0); }
-    if (dbg == DEBUG_ROUGHNESS) { return vec4f(vec3f(mo.roughness), 1.0); }
-    if (dbg == DEBUG_METALLIC) { return vec4f(vec3f(mo.metallic), 1.0); }
-    if (dbg == DEBUG_BATCH) { return vec4f(hash_color(inst_batch), 1.0); }
+    if (dbg == DEBUG_ALBEDO) { return make_fs_out(vec4f(mo.albedo, 1.0), mo.normal, mo.roughness); }
+    if (dbg == DEBUG_NORMALS) { return make_fs_out(vec4f(mo.normal * 0.5 + 0.5, 1.0), mo.normal, mo.roughness); }
+    if (dbg == DEBUG_ROUGHNESS) { return make_fs_out(vec4f(vec3f(mo.roughness), 1.0), mo.normal, mo.roughness); }
+    if (dbg == DEBUG_METALLIC) { return make_fs_out(vec4f(vec3f(mo.metallic), 1.0), mo.normal, mo.roughness); }
+    if (dbg == DEBUG_BATCH) { return make_fs_out(vec4f(hash_color(inst_batch), 1.0), mo.normal, mo.roughness); }
 
     if ((inst_flags & FLAG_UNLIT) != 0u) {
-        return vec4f(max(mo.albedo * emissive, vec3f(0.0)) * G.exposure.x, 1.0);
+        return make_fs_out(vec4f(max(mo.albedo * emissive, vec3f(0.0)) * G.exposure.x, 1.0), mo.normal, mo.roughness);
     }
 
     // Flip normals on back faces of double-sided-looking geometry is not needed (opaque, back-face culled).
@@ -208,14 +224,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
 #endif
     if (dbg >= DEBUG_SUN_SHADOW) {
         // Lighting debug views (display-referred; LightCount: blue = 0, green = 4, red = 12 or more).
-        if (dbg == DEBUG_SUN_SHADOW) { return vec4f(vec3f(sun_vis) * mix(vec3f(1.0), shadow_layer_tint(in.world, ng), 0.35), 1.0); }
+        if (dbg == DEBUG_SUN_SHADOW) { return make_fs_out(vec4f(vec3f(sun_vis) * mix(vec3f(1.0), shadow_layer_tint(in.world, ng), 0.35), 1.0), mo.normal, mo.roughness); }
         if (dbg == DEBUG_LIGHT_COUNT) {
             let c = f32(cluster_light_count(in.world));
-            return vec4f(clamp(c / 12.0, 0.0, 1.0), clamp(1.0 - abs(c - 4.0) / 6.0, 0.0, 1.0), clamp(1.0 - c / 4.0, 0.0, 1.0), 1.0);
+            return make_fs_out(vec4f(clamp(c / 12.0, 0.0, 1.0), clamp(1.0 - abs(c - 4.0) / 6.0, 0.0, 1.0), clamp(1.0 - c / 4.0, 0.0, 1.0), 1.0), mo.normal, mo.roughness);
         }
-        if (dbg == DEBUG_DIRECT_ONLY) { return vec4f(max(direct, vec3f(0.0)) * G.exposure.x, 1.0); }
-        if (dbg == DEBUG_AMBIENT_ONLY) { return vec4f(max(ambient, vec3f(0.0)) * G.exposure.x, 1.0); }
-        if (dbg == DEBUG_LOCAL_ONLY) { return vec4f(max(local, vec3f(0.0)) * G.exposure.x, 1.0); }
+        if (dbg == DEBUG_DIRECT_ONLY) { return make_fs_out(vec4f(max(direct, vec3f(0.0)) * G.exposure.x, 1.0), mo.normal, mo.roughness); }
+        if (dbg == DEBUG_AMBIENT_ONLY) { return make_fs_out(vec4f(max(ambient, vec3f(0.0)) * G.exposure.x, 1.0), mo.normal, mo.roughness); }
+        if (dbg == DEBUG_LOCAL_ONLY) { return make_fs_out(vec4f(max(local, vec3f(0.0)) * G.exposure.x, 1.0), mo.normal, mo.roughness); }
     }
     // Storm lightning flash: brief cool-white key light (diffuse + PBR specular glints on wet puddles).
     var flash_light = vec3f(0.0);
@@ -235,5 +251,5 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
 #endif
 #endif
     // Pre-exposure (docs/WAVE2.md section 4): the HDR target holds exposed radiance.
-    return vec4f(max(lo, vec3f(0.0)) * G.exposure.x, 1.0);
+    return make_fs_out(vec4f(max(lo, vec3f(0.0)) * G.exposure.x, 1.0), mo.normal, mo.roughness);
 }

@@ -205,6 +205,11 @@ fn fs_sky(in: VsOut) -> @location(0) vec4f {
     let dir = normalize(near_pt - G.camera_pos.xyz);
 
     let night = clamp(1.0 - G.exposure.w, 0.0, 1.0); // exposure.w: day factor 1 day .. 0 night (lighting.rs)
+    let cloud_cov = clamp(G.sky_zenith.w, 0.0, 1.0);
+    let precip = clamp(max(G.weather.x, G.weather.y), 0.0, 1.0);
+    // Atmospheric extinction of stars by cloud cover and falling precipitation: a heavy-rain/overcast night
+    // must never show white pinprick procedural stars punching through the storm deck.
+    let star_atten = (1.0 - smoothstep(0.25, 0.65, cloud_cov)) * (1.0 - smoothstep(0.05, 0.30, precip));
     let sun_elev_deg = degrees(asin(clamp(G.celestial_sun.y, -1.0, 1.0)));
     let star_vis = clamp((-4.0 - sun_elev_deg) / 10.0, 0.0, 1.0);
     // Angular size of this pixel (radians), for resolution-independent star points.
@@ -219,7 +224,7 @@ fn fs_sky(in: VsOut) -> @location(0) vec4f {
     // Moonlight scattered in the air hides the faintest stars near the moon.
     let moon_up = smoothstep(0.0, 0.15, G.celestial_moon.y) * night;
     let to_moon = max(dot(dir, G.celestial_moon.xyz), 0.0);
-    col += stars(dir, star_vis, px_angle) * (1.0 - 0.55 * moon_up * pow(to_moon, 6.0));
+    col += stars(dir, star_vis, px_angle) * (1.0 - 0.55 * moon_up * pow(to_moon, 6.0)) * star_atten;
     let cirrus = cirrus_layer(dir, px_angle);
     col = col * (1.0 - cirrus.a) + cirrus.rgb;
     col += sun_disc(dir) * (1.0 - cirrus.a);
@@ -228,7 +233,7 @@ fn fs_sky(in: VsOut) -> @location(0) vec4f {
     let glow = pow(to_moon, 2200.0) * 0.55 + pow(to_moon, 180.0) * 0.045 + pow(to_moon, 18.0) * 0.004;
     col += G.moon_color.xyz * glow * moon_up;
     // Overcast veil: high cloud coverage greys and mutes the sky dome (Clear's default 0.35 leaves it untouched).
-    let cov = clamp(G.sky_zenith.w, 0.0, 1.0);
+    let cov = cloud_cov;
     let veil = smoothstep(0.45, 0.95, cov);
     if (veil > 0.001) {
         let lum0 = dot(col, vec3f(0.2126, 0.7152, 0.0722));
@@ -256,6 +261,25 @@ fn fs_sky(in: VsOut) -> @location(0) vec4f {
         // Damp mist along the horizon line where the distant tree line dissolves into the storm.
         let horizon_mist = exp(-max(dir.y, 0.0) * 5.5);
         col = mix(col, vec3f(base_l) * vec3f(0.86, 0.90, 0.98) * 1.06, storm * horizon_mist * 0.55);
+    }
+    // Moody stormy night overcast canopy: under overcast/rainy nights lift the pitch-black zenith into a smoky
+    // indigo-charcoal dome grading to a misty urban-scatter horizon (zero black void behind storm clouds).
+    // The colours are linear display targets (#0b111b zenith -> #162230 horizon); dividing by exposure converts
+    // them back to scene-linear unexposed radiance so the HDR write lands on the intended canopy after exposure.
+    let overcast = max(smoothstep(0.40, 0.78, cloud_cov), smoothstep(0.15, 0.55, precip));
+    let night_overcast = night * overcast;
+    if (night_overcast > 0.001) {
+        let canopy_zenith = vec3f(0.0180, 0.0200, 0.0218);
+        let canopy_horizon = vec3f(0.0265, 0.0300, 0.0330);
+        let grad = smoothstep(0.0, 0.72, clamp(dir.y, 0.0, 1.0));
+        let base = mix(canopy_horizon, canopy_zenith, grad);
+        let inv_y = 1.0 / (max(dir.y, 0.0) + 0.35);
+        let flow = dir.xz * inv_y * 0.9 + G.wind.xy * (0.005 * G.time.x);
+        let smoke = sky_vnoise(vec3f(flow * 1.15, G.time.x * 0.008)) * 0.65
+                  + sky_vnoise(vec3f(flow * 2.45 + vec2f(2.1, 4.3), G.time.x * 0.017)) * 0.35;
+        let canopy = base * (0.84 + 0.32 * smoke);
+        let lift = canopy / max(G.exposure.x, 1e-4);
+        col = mix(col, lift, night_overcast);
     }
     // Storm lightning flash: illuminate the whole sky dome, strongest near the horizon, in cool blue-white.
     let flash = clamp(G.weather2.y, 0.0, 1.0);

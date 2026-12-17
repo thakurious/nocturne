@@ -1,7 +1,9 @@
-//! W8-2B: Fluid Real-Mocap Boss Duel Showcase — Ashen Vanguard Warrior vs Abyssal Stag-Wyvern.
+//! W8-4C: Athletic Fluid Dragon Motion, Matte Organic Skin, Zero Head-Shake & Autonomous Combat AI.
 //!
 //! Drives BOTH heroes directly from their imported glTF animation clips (`ashen_vanguard_mocap.glb`
-//! with 17 real CC0 human mocap clips and `abyssal_wyvern_mocap.glb` with 6 organic dragon clips),
+//! with 17 real CC0 human mocap clips and `abyssal_wyvern_mocap.glb` with 8 athletic dragon clips)
+//! through live autonomous reactive state machines (WyvernBrain + WarriorBrain) instead of any
+//! hardcoded timeline, with matte organic PBR skin remap and continuous look-at/tail/wing inertia,
 //! using exact `ImportedSkin` inverse-bind matrices, smooth quintic `Inertializer` transitions,
 //! incremental pelvis root-motion extraction, live ground-contact verification, dynamic `nocturne_cloth`
 //! cloak & banners, GPU `GrassField` sanctuary tufts, weathered dark-basalt flagstones & ruins,
@@ -1380,21 +1382,31 @@ fn curl_right_grip_fingers(skel: &Skeleton, pose: &mut Pose) {
     }
 }
 
-/// Keeps feet/paws cleanly grounded at `y >= sole_clearance` with ZERO sinking into the stone floor
-/// while preserving authentic airborne leaps and tucked rolls. Returns `(min_contact_y_before, lift_applied)`.
-fn enforce_ground_contact(skel: &Skeleton, pose: &mut Pose, wyvern: bool, rolling: bool) -> (f32, f32) {
+/// Measures ground clearance and returns `(min_contact_y_before, lift_needed)` WITHOUT mutating the pose.
+/// The actor applies `lift_needed` through a critically smooth spring so paws/feet are never yanked
+/// rigidly upward. For the Wyvern only grounded hind stance paws + tail tip + pelvis clearance are
+/// inspected (forepaws are authored floor-safe by Blender and may reach/lift high in claw strikes).
+fn enforce_ground_contact(skel: &Skeleton, pose: &Pose, wyvern: bool, rolling: bool) -> (f32, f32) {
     let g = fk_globals(skel, &pose.locals);
     let mut min_y = f32::INFINITY;
+    let mut lift_pelvis = 0.0f32;
     let mut lift = 0.0f32;
     if wyvern {
-        for nm in ["claw_front_l", "claw_front_r", "claw_hind_l", "claw_hind_r", "toe_front_l", "toe_front_r"] {
+        for nm in ["claw_hind_l", "claw_hind_r", "toe_hind_l", "toe_hind_r", "tail_7"] {
             if let Some(ji) = skel.joint_index(nm) {
                 min_y = min_y.min(g[ji].w_axis.y);
             }
         }
         if min_y < 0.056 {
-            lift = (0.056 - min_y).min(0.28);
+            lift = (0.056 - min_y).clamp(0.0, 0.085);
         }
+        if let Some(ji) = skel.joint_index("pelvis") {
+            let py = g[ji].w_axis.y;
+            if py < 0.50 {
+                lift_pelvis = (0.50 - py).clamp(0.0, 0.08);
+            }
+        }
+        lift = lift.max(lift_pelvis);
     } else {
         for nm in ["foot_l", "foot_r", "toe_l", "toe_r"] {
             if let Some(ji) = skel.joint_index(nm) {
@@ -1416,9 +1428,6 @@ fn enforce_ground_contact(skel: &Skeleton, pose: &mut Pose, wyvern: bool, rollin
                 lift = lift.max((0.215 - body_min).min(0.26));
             }
         }
-    }
-    if lift > 0.0 {
-        pose.locals[0].pos.y += lift;
     }
     (min_y, lift)
 }
@@ -1522,11 +1531,185 @@ fn import_materials(renderer: &mut Renderer, mats: &[ImportedMaterial]) -> Vec<M
         .collect()
 }
 
+/// W8-4C: Remaps the Abyssal Wyvern's glossy uniform PVC material into matte-leathery organic skin.
+///
+/// - Metallic (ORM B) -> 0.0 everywhere (kills the plastic/PVC specular sheen).
+/// - Roughness (ORM G) -> rich matte dragon hide driven by local albedo luminance & high-pass contrast:
+///   recessed dark scale grooves ~0.88..0.94 ultra-matte, raised ridge/horn/claw keratin ~0.62..0.74 satin,
+///   thin brownish wing membranes ~0.80..0.90 velvety matte.
+/// - Brownish wing membrane albedo texels are warmed subtly toward burnt-sienna / dark amber leather so
+///   the membranes read as organic skin catching dusk light instead of glossy black vinyl.
+/// Returns `(mean_roughness, min_roughness, max_roughness, membrane_fraction, warmed_pixels)`.
+fn refine_wyvern_organic_pbr(model: &mut ImportedModel) -> (f32, f32, f32, f32, u64) {
+    let mut sum_rough = 0.0f64;
+    let mut min_rough = 1.0f32;
+    let mut max_rough = 0.0f32;
+    let mut total_px = 0u64;
+    let mut membrane_px = 0u64;
+    let mut warmed_px = 0u64;
+
+    for m in model.materials.iter_mut() {
+        // Organic dragon hide is never metallic, regardless of texture/factor input.
+        m.metallic = 0.0;
+        m.roughness = m.roughness.clamp(0.78, 0.90);
+
+        let albedo_info = m.albedo.as_ref().map(|a| (a.width, a.height, a.pixels.clone()));
+        let Some((aw, ah, albedo)) = albedo_info else { continue };
+
+        // Build luminance map + integral image for O(1) local mean (high-pass contrast).
+        let aw = aw as usize;
+        let ah = ah as usize;
+        if aw == 0 || ah == 0 || albedo.len() < aw * ah * 4 {
+            continue;
+        }
+        let mut lum = vec![0.0f32; aw * ah];
+        for i in 0..aw * ah {
+            let r = albedo[i * 4] as f32 / 255.0;
+            let g = albedo[i * 4 + 1] as f32 / 255.0;
+            let b = albedo[i * 4 + 2] as f32 / 255.0;
+            lum[i] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        }
+        let iw = aw + 1;
+        let mut integral = vec![0.0f64; iw * (ah + 1)];
+        for y in 0..ah {
+            let mut row = 0.0f64;
+            for x in 0..aw {
+                row += lum[y * aw + x] as f64;
+                integral[(y + 1) * iw + (x + 1)] = integral[y * iw + (x + 1)] + row;
+            }
+        }
+        let box_mean = |x: usize, y: usize, rad: usize| -> f32 {
+            let x0 = x.saturating_sub(rad);
+            let y0 = y.saturating_sub(rad);
+            let x1 = (x + rad + 1).min(aw);
+            let y1 = (y + rad + 1).min(ah);
+            let a = integral[y1 * iw + x1] - integral[y0 * iw + x1] - integral[y1 * iw + x0] + integral[y0 * iw + x0];
+            let n = ((x1 - x0) * (y1 - y0)).max(1) as f64;
+            (a / n) as f32
+        };
+
+        let blend = |a: f32, b: f32, t: f32| a + (b - a) * t.clamp(0.0, 1.0);
+        let sstep = |e0: f32, e1: f32, x: f32| { let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
+
+        // Ensure an ORM texture exists, matching albedo dimensions.
+        if m.orm.is_none() {
+            m.orm = Some(TextureData::solid(aw as u32, ah as u32, TextureKind::Linear, [220, 220, 0, 128]));
+        }
+        let orm = m.orm.as_mut().unwrap();
+        if orm.pixels.len() < aw * ah * 4 || orm.width as usize != aw || orm.height as usize != ah {
+            let old_w = orm.width.max(1) as usize;
+            let old_h = orm.height.max(1) as usize;
+            let old = orm.pixels.clone();
+            let mut resized = vec![0u8; aw * ah * 4];
+            for y in 0..ah {
+                let sy = y * old_h / ah;
+                for x in 0..aw {
+                    let sx = x * old_w / aw;
+                    let si = (sy * old_w + sx) * 4;
+                    let di = (y * aw + x) * 4;
+                    if si + 3 < old.len() {
+                        resized[di..di + 4].copy_from_slice(&old[si..si + 4]);
+                    } else {
+                        resized[di..di + 4].copy_from_slice(&[220, 220, 0, 128]);
+                    }
+                }
+            }
+            orm.width = aw as u32;
+            orm.height = ah as u32;
+            orm.pixels = resized;
+        }
+
+        // Pass 1: remap organic PBR + warm thin brownish wing membrane albedo.
+        for y in 0..ah {
+            for x in 0..aw {
+                let i = y * aw + x;
+                let px = i * 4;
+                let r = albedo[px] as f32 / 255.0;
+                let g = albedo[px + 1] as f32 / 255.0;
+                let b = albedo[px + 2] as f32 / 255.0;
+                let l = lum[i];
+                let local = box_mean(x, y, 24);
+                let contrast = l - local; // > 0 raised ridges/keratin, < 0 recessed scale grooves
+
+                // Warm brownish thin membrane regions (burnt-sienna leathery undertone).
+                let warm_hue = sstep(1.08, 1.26, r / b.max(0.04)) * sstep(1.02, 1.10, g / b.max(0.04));
+                let mid_lum = sstep(0.10, 0.20, l) * (1.0 - sstep(0.48, 0.66, l));
+                let mem_w = (warm_hue * mid_lum).clamp(0.0, 1.0);
+
+                // Recessed dark scales ultra-matte; raised keratin ridges/horns/claws satin.
+                let dark_recess = (1.0 - sstep(0.12, 0.34, l)) * (1.0 - sstep(-0.005, 0.05, contrast));
+                let raised_keratin = sstep(0.045, 0.22, contrast) * sstep(0.30, 0.48, l);
+                let horn_bright = sstep(0.50, 0.68, l);
+
+                let hide = 0.795 + 0.085 * dark_recess - 0.055 * sstep(0.0, 0.15, contrast);
+                let keratin = 0.62 + 0.12 * (1.0 - sstep(0.55, 0.85, l));
+                let membrane = 0.865 - 0.055 * sstep(-0.03, 0.06, contrast);
+                let mut rough = blend(hide, keratin, (raised_keratin * 0.75 + horn_bright * 0.85).clamp(0.0, 1.0));
+                rough = blend(rough, membrane, mem_w * 0.80);
+                rough = rough.clamp(0.62, 0.94);
+
+                // Metallic = 0 everywhere; keep AO (R) and height (A) untouched.
+                orm.pixels[px + 1] = (rough * 255.0 + 0.5) as u8;
+                orm.pixels[px + 2] = 0;
+                if orm.pixels[px] == 0 {
+                    orm.pixels[px] = 220;
+                }
+
+                if mem_w > 0.35 {
+                    membrane_px += 1;
+                    // Subtle burnt-sienna / dark amber-leather warmth in the albedo texture itself.
+                    let w = mem_w * 0.55;
+                    if let Some(alb) = m.albedo.as_mut() {
+                        let rr = alb.pixels[px] as f32 / 255.0;
+                        let gg = alb.pixels[px + 1] as f32 / 255.0;
+                        let bb = alb.pixels[px + 2] as f32 / 255.0;
+                        let nr = (rr + 0.095 * w).clamp(0.0, 1.0);
+                        let ng = (gg + 0.032 * w).clamp(0.0, 1.0);
+                        let nb = (bb * (1.0 - 0.16 * w) + 0.012 * w).clamp(0.0, 1.0);
+                        if nr > rr + 0.004 || nb < bb - 0.004 {
+                            warmed_px += 1;
+                        }
+                        alb.pixels[px] = (nr * 255.0 + 0.5) as u8;
+                        alb.pixels[px + 1] = (ng * 255.0 + 0.5) as u8;
+                        alb.pixels[px + 2] = (nb * 255.0 + 0.5) as u8;
+                    }
+                }
+                sum_rough += rough as f64;
+                min_rough = min_rough.min(rough);
+                max_rough = max_rough.max(rough);
+                total_px += 1;
+            }
+        }
+    }
+
+    let mean_rough = if total_px > 0 { (sum_rough / total_px as f64) as f32 } else { 0.85 };
+    let mem_frac = if total_px > 0 { membrane_px as f32 / total_px as f32 } else { 0.0 };
+    (mean_rough, min_rough, max_rough, mem_frac, warmed_px)
+}
+
 fn load_mocap_hero(
     renderer: &mut Renderer,
     path: &str,
+    organic_wyvern: bool,
 ) -> Result<(Skeleton, BTreeMap<String, MocapClip>, SkinnedMeshId, MaterialId, usize), String> {
-    let model = nocturne_asset::load_glb_file(Path::new(path)).map_err(|e| format!("load {path}: {e}"))?;
+    let mut model = nocturne_asset::load_glb_file(Path::new(path)).map_err(|e| format!("load {path}: {e}"))?;
+    if organic_wyvern {
+        let (mean_r, min_r, max_r, mem_frac, warmed) = refine_wyvern_organic_pbr(&mut model);
+        println!(
+            "[pbr] wyvern organic refine: metallic=0.0 (all texels), roughness mean={mean_r:.3} range={min_r:.3}..{max_r:.3}, membrane_frac={mem_frac:.3}, warmed_albedo_px={warmed}"
+        );
+        if !(mean_r >= 0.74 && mean_r <= 0.93 && max_r <= 0.95 && min_r >= 0.60) {
+            return Err(format!("wyvern PBR roughness out of organic hide bounds: mean={mean_r:.3} range={min_r:.3}..{max_r:.3}"));
+        }
+        for mat in &model.materials {
+            if let Some(orm) = &mat.orm {
+                let max_metal = orm.pixels.chunks_exact(4).map(|p| p[2]).max().unwrap_or(0);
+                if max_metal != 0 {
+                    return Err(format!("wyvern ORM metallic channel not fully zeroed (max={max_metal})"));
+                }
+            }
+        }
+    }
     if model.parts.is_empty() || model.skins.is_empty() || model.materials.is_empty() {
         return Err(format!("{path}: missing part/skin/material"));
     }
@@ -1661,8 +1844,8 @@ impl World {
         });
 
         // ---- Real mocap heroes ----
-        let (w_skel, w_clips, w_skin, w_mat, w_tris) = load_mocap_hero(&mut renderer, WARRIOR_GLB)?;
-        let (y_skel, y_clips, y_skin, y_mat, y_tris) = load_mocap_hero(&mut renderer, WYVERN_GLB)?;
+        let (w_skel, w_clips, w_skin, w_mat, w_tris) = load_mocap_hero(&mut renderer, WARRIOR_GLB, false)?;
+        let (y_skel, y_clips, y_skin, y_mat, y_tris) = load_mocap_hero(&mut renderer, WYVERN_GLB, true)?;
 
         // ---- Gothic greatsword ----
         let sword_model = nocturne_asset::load_glb_file(Path::new(SWORD_GLB)).map_err(|e| format!("load sword: {e}"))?;
@@ -2038,77 +2221,156 @@ fn banner_colliders(b: &BannerGpu) -> Vec<BodyCollider> {
 // Mocap Actor & 20.0-Second Dynamic Boss Duel Choreography
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// W8-4C Autonomous Reactive Boss Duel AI (hardcoded schedules DELETED)
+// ---------------------------------------------------------------------------
+
 #[derive(Clone, Copy)]
-struct SchedEntry {
-    at_s: f32,
+struct ActionCmd {
     clip: &'static str,
     looping: bool,
     speed: f32,
     blend_s: f32,
     rm_scale: f32,
-    /// In-place forward speed along `-Z` (m/s) for locomotion loops (`Jog_Fwd_Loop`, `Sprint_Loop`, `Wyvern_Stalk_Walk`).
     fwd_speed: f32,
-    /// Lateral flank angle offset (radians) applied to facing direction during sprints/rolls.
     yaw_offset: f32,
 }
 
-/// Non-stop fluid 20.0 s Warrior choreography using REAL CC0 human mocap clips.
-const W_SCHED: &[SchedEntry] = &[
-    // Phase 1 (0.0 - 2.4 s): Charge into arena -> athletic breathing ready stance as Wyvern roars
-    SchedEntry { at_s: 0.00, clip: "Jog_Fwd_Loop", looping: true, speed: 1.05, blend_s: 0.20, rm_scale: 0.0, fwd_speed: 2.35, yaw_offset: 0.0 },
-    SchedEntry { at_s: 1.55, clip: "Sword_Idle", looping: true, speed: 1.00, blend_s: 0.24, rm_scale: 0.0, fwd_speed: 0.0, yaw_offset: 0.0 },
-    // Phase 2 (2.4 - 5.2 s): Sprint to bait double-claw -> real tucked human Roll_RM under claws -> close in
-    SchedEntry { at_s: 2.45, clip: "Sprint_Loop", looping: true, speed: 1.05, blend_s: 0.18, rm_scale: 0.0, fwd_speed: 3.10, yaw_offset: 0.36 },
-    SchedEntry { at_s: 2.95, clip: "Roll_RM", looping: false, speed: 1.02, blend_s: 0.18, rm_scale: 0.64, fwd_speed: 0.0, yaw_offset: 0.42 },
-    SchedEntry { at_s: 4.42, clip: "Jog_Fwd_Loop", looping: true, speed: 1.08, blend_s: 0.20, rm_scale: 0.0, fwd_speed: 2.45, yaw_offset: 0.0 },
-    // Phase 3 (5.2 - 8.8 s): Full-body lunging cleave #1 -> flanking sprint -> lunging cleave #2
-    SchedEntry { at_s: 5.15, clip: "Sword_Attack_RM", looping: false, speed: 1.02, blend_s: 0.20, rm_scale: 0.85, fwd_speed: 0.0, yaw_offset: 0.0 },
-    SchedEntry { at_s: 6.58, clip: "Sprint_Loop", looping: true, speed: 1.06, blend_s: 0.20, rm_scale: 0.0, fwd_speed: 3.35, yaw_offset: -0.58 },
-    SchedEntry { at_s: 7.35, clip: "Sword_Attack_RM", looping: false, speed: 1.02, blend_s: 0.18, rm_scale: 0.85, fwd_speed: 0.0, yaw_offset: 0.0 },
-    // Phase 4 (8.8 - 12.4 s): Watch boss recoil & leap -> sprint laterally & Roll_RM clear of pounce shockwave
-    SchedEntry { at_s: 8.82, clip: "Sword_Idle", looping: true, speed: 1.00, blend_s: 0.22, rm_scale: 0.0, fwd_speed: 0.0, yaw_offset: 0.0 },
-    SchedEntry { at_s: 9.65, clip: "Sprint_Loop", looping: true, speed: 1.08, blend_s: 0.18, rm_scale: 0.0, fwd_speed: 3.40, yaw_offset: 0.78 },
-    SchedEntry { at_s: 10.65, clip: "Roll_RM", looping: false, speed: 1.04, blend_s: 0.18, rm_scale: 0.58, fwd_speed: 0.0, yaw_offset: 0.62 },
-    SchedEntry { at_s: 12.08, clip: "Jog_Fwd_Loop", looping: true, speed: 1.05, blend_s: 0.20, rm_scale: 0.0, fwd_speed: 2.25, yaw_offset: 0.0 },
-    // Phase 5 (12.4 - 16.2 s): Square up -> timed weapon brace parry deflect -> press advantage
-    SchedEntry { at_s: 12.75, clip: "Sword_Idle", looping: true, speed: 1.00, blend_s: 0.20, rm_scale: 0.0, fwd_speed: 0.0, yaw_offset: 0.0 },
-    SchedEntry { at_s: 13.25, clip: "Punch_Cross", looping: false, speed: 1.00, blend_s: 0.18, rm_scale: 0.0, fwd_speed: 0.0, yaw_offset: 0.0 },
-    SchedEntry { at_s: 14.25, clip: "Jog_Fwd_Loop", looping: true, speed: 1.05, blend_s: 0.22, rm_scale: 0.0, fwd_speed: 2.35, yaw_offset: -0.14 },
-    SchedEntry { at_s: 15.20, clip: "Sword_Idle", looping: true, speed: 1.00, blend_s: 0.22, rm_scale: 0.0, fwd_speed: 0.0, yaw_offset: 0.0 },
-    // Phase 6 (16.2 - 20.0 s): Drive in -> decisive heavy cleave -> heroic breathing stance during orbit finale
-    SchedEntry { at_s: 16.15, clip: "Jog_Fwd_Loop", looping: true, speed: 1.08, blend_s: 0.18, rm_scale: 0.0, fwd_speed: 2.55, yaw_offset: 0.0 },
-    SchedEntry { at_s: 16.90, clip: "Sword_Attack_RM", looping: false, speed: 1.00, blend_s: 0.18, rm_scale: 0.85, fwd_speed: 0.0, yaw_offset: 0.0 },
-    SchedEntry { at_s: 18.42, clip: "Sword_Idle", looping: true, speed: 1.00, blend_s: 0.26, rm_scale: 0.0, fwd_speed: 0.0, yaw_offset: 0.0 },
-];
+impl ActionCmd {
+    fn loop_clip(clip: &'static str, fwd_speed: f32, yaw_offset: f32, blend_s: f32) -> Self {
+        Self { clip, looping: true, speed: 1.0, blend_s, rm_scale: 0.0, fwd_speed, yaw_offset }
+    }
+    fn once(clip: &'static str, rm_scale: f32, blend_s: f32) -> Self {
+        Self { clip, looping: false, speed: 1.0, blend_s, rm_scale, fwd_speed: 0.0, yaw_offset: 0.0 }
+    }
+}
 
-/// Non-stop fluid 20.0 s Abyssal Stag-Wyvern choreography using its 6 REAL organic clips.
-const Y_SCHED: &[SchedEntry] = &[
-    // Phase 1 (0.0 - 2.4 s): Stalk forward -> massive muscular Wyvern_Roar_WingFlare
-    SchedEntry { at_s: 0.00, clip: "Wyvern_Stalk_Walk", looping: true, speed: 1.00, blend_s: 0.20, rm_scale: 0.0, fwd_speed: 1.55, yaw_offset: 0.0 },
-    SchedEntry { at_s: 0.82, clip: "Wyvern_Roar_WingFlare", looping: false, speed: 1.00, blend_s: 0.24, rm_scale: 0.5, fwd_speed: 0.0, yaw_offset: 0.0 },
-    // Phase 2 (2.4 - 5.2 s): Double-claw swipe -> prowl/turn to track flanking warrior
-    SchedEntry { at_s: 2.55, clip: "Wyvern_DoubleClaw_Swipe", looping: false, speed: 1.00, blend_s: 0.22, rm_scale: 0.85, fwd_speed: 0.0, yaw_offset: 0.0 },
-    SchedEntry { at_s: 4.55, clip: "Wyvern_Prowl_Idle", looping: true, speed: 1.00, blend_s: 0.24, rm_scale: 0.0, fwd_speed: 0.0, yaw_offset: 0.0 },
-    // Phase 3 (5.2 - 8.8 s): Stalking pressure -> prowl -> stagger recoil from 2nd cleave
-    SchedEntry { at_s: 5.30, clip: "Wyvern_Stalk_Walk", looping: true, speed: 1.00, blend_s: 0.22, rm_scale: 0.0, fwd_speed: 1.35, yaw_offset: 0.0 },
-    SchedEntry { at_s: 6.75, clip: "Wyvern_Prowl_Idle", looping: true, speed: 1.00, blend_s: 0.24, rm_scale: 0.0, fwd_speed: 0.0, yaw_offset: 0.0 },
-    SchedEntry { at_s: 7.92, clip: "Wyvern_Stagger_Recoil", looping: false, speed: 1.00, blend_s: 0.20, rm_scale: 1.0, fwd_speed: 0.0, yaw_offset: 0.0 },
-    // Phase 4 (8.8 - 12.4 s): Coil & launch real parabolic airborne Wyvern_WingPounce_Leap!
-    SchedEntry { at_s: 9.80, clip: "Wyvern_WingPounce_Leap", looping: false, speed: 1.00, blend_s: 0.24, rm_scale: 0.95, fwd_speed: 0.0, yaw_offset: 0.0 },
-    SchedEntry { at_s: 12.05, clip: "Wyvern_Stalk_Walk", looping: true, speed: 1.00, blend_s: 0.24, rm_scale: 0.0, fwd_speed: 1.45, yaw_offset: 0.0 },
-    // Phase 5 (12.4 - 16.2 s): Ferocious claw swipe -> parried into Wyvern_Stagger_Recoil!
-    SchedEntry { at_s: 12.82, clip: "Wyvern_DoubleClaw_Swipe", looping: false, speed: 1.00, blend_s: 0.20, rm_scale: 0.85, fwd_speed: 0.0, yaw_offset: 0.0 },
-    SchedEntry { at_s: 13.78, clip: "Wyvern_Stagger_Recoil", looping: false, speed: 1.00, blend_s: 0.18, rm_scale: 1.0, fwd_speed: 0.0, yaw_offset: 0.0 },
-    SchedEntry { at_s: 15.62, clip: "Wyvern_Prowl_Idle", looping: true, speed: 1.00, blend_s: 0.24, rm_scale: 0.0, fwd_speed: 0.0, yaw_offset: 0.0 },
-    // Phase 6 (16.2 - 20.0 s): Slammed back by decisive cleave -> defiant roar during heroic finale
-    SchedEntry { at_s: 17.45, clip: "Wyvern_Stagger_Recoil", looping: false, speed: 1.00, blend_s: 0.18, rm_scale: 1.0, fwd_speed: 0.0, yaw_offset: 0.0 },
-    SchedEntry { at_s: 19.15, clip: "Wyvern_Roar_WingFlare", looping: false, speed: 1.00, blend_s: 0.25, rm_scale: 0.5, fwd_speed: 0.0, yaw_offset: 0.0 },
-];
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum YAct {
+    ProwlIdle,
+    Stalk,
+    Roar,
+    Claw,
+    Bite,
+    Backstep,
+    Pounce,
+    Stagger,
+}
+
+impl YAct {
+    fn looping(self) -> bool {
+        matches!(self, YAct::ProwlIdle | YAct::Stalk)
+    }
+    fn is_attack(self) -> bool {
+        matches!(self, YAct::Claw | YAct::Bite | YAct::Pounce)
+    }
+    fn label(self) -> &'static str {
+        match self {
+            YAct::ProwlIdle => "prowl breather",
+            YAct::Stalk => "stalking prowl",
+            YAct::Roar => "Roar_WingFlare",
+            YAct::Claw => "DoubleClaw_Swipe",
+            YAct::Bite => "Bite_Lunge",
+            YAct::Backstep => "Backstep_WingDash",
+            YAct::Pounce => "WingPounce_Leap",
+            YAct::Stagger => "Stagger_Recoil",
+        }
+    }
+}
+
+struct WyvernBrain {
+    action: YAct,
+    action_seq: u32,
+    ev: [bool; 10],
+    opening_done: bool,
+    poise: f32,
+    attack_cd: f32,
+    backstep_cd: f32,
+    roar_cd: f32,
+    circle_dir: f32,
+    circle_t: f32,
+    breather_t: f32,
+    next_bite: bool,
+    n_roar: u32,
+    n_claw: u32,
+    n_bite: u32,
+    n_backstep: u32,
+    n_pounce: u32,
+    n_stagger: u32,
+}
+
+impl WyvernBrain {
+    fn new() -> Self {
+        Self {
+            action: YAct::Stalk,
+            action_seq: 0,
+            ev: [false; 10],
+            opening_done: false,
+            poise: 100.0,
+            attack_cd: 0.0,
+            backstep_cd: 0.0,
+            roar_cd: 0.0,
+            circle_dir: 1.0,
+            circle_t: 0.0,
+            breather_t: 0.0,
+            next_bite: false,
+            n_roar: 0,
+            n_claw: 0,
+            n_bite: 0,
+            n_backstep: 0,
+            n_pounce: 0,
+            n_stagger: 0,
+        }
+    }
+}
+
+struct WarriorBrain {
+    ev: [bool; 10],
+    circle_dir: f32,
+    evade_cd: f32,
+    parry_cd: f32,
+    attack_cd: f32,
+    defended_seq: u32,
+    parry_seq: Option<u32>,
+    parry_impact_t: f32,
+    swing_connect: bool,
+    min_swing_dist: f32,
+    roar_guard_t: f32,
+    n_rolls: u32,
+    n_parries: u32,
+    n_attacks: u32,
+    n_hits: u32,
+    n_misses: u32,
+}
+
+impl WarriorBrain {
+    fn new() -> Self {
+        Self {
+            ev: [false; 10],
+            circle_dir: 1.0,
+            evade_cd: 0.0,
+            parry_cd: 0.0,
+            attack_cd: 0.0,
+            defended_seq: 0,
+            parry_seq: None,
+            parry_impact_t: 0.0,
+            swing_connect: false,
+            min_swing_dist: f32::INFINITY,
+            roar_guard_t: 0.0,
+            n_rolls: 0,
+            n_parries: 0,
+            n_attacks: 0,
+            n_hits: 0,
+            n_misses: 0,
+        }
+    }
+}
 
 struct MocapActor {
     wyvern: bool,
     clip_name: String,
     clip_time_s: f32,
+    clip_dur_s: f32,
     looping: bool,
     speed: f32,
     rm_scale: f32,
@@ -2119,29 +2381,35 @@ struct MocapActor {
     prev_root_world: Transform,
     yaw: f32,
     last_pelvis_raw: Vec3,
+    last_t: f32,
     pose: Pose,
+    render_pose: Pose,
     prev_pose: Pose,
     bones: Vec<DualQuatGpu>,
     prev_bones: Vec<DualQuatGpu>,
     min_foot_y_before_fix: f32,
     max_ground_lift_mm: f32,
+    ground_lift: f32,
     clips_played: Vec<String>,
 }
 
 impl MocapActor {
-    fn new(skel: &Skeleton, clips: &BTreeMap<String, MocapClip>, wyvern: bool, first: SchedEntry, pos: Vec3, yaw: f32) -> Result<Self, String> {
+    fn new(skel: &Skeleton, clips: &BTreeMap<String, MocapClip>, wyvern: bool, first: ActionCmd, pos: Vec3, yaw: f32) -> Result<Self, String> {
         let clip = clips.get(first.clip).ok_or_else(|| format!("missing clip {}", first.clip))?;
         let (mut pose, pelvis0) = clip.sample_pose(skel, 0.0, first.looping);
+        let rolling = !wyvern && first.clip.starts_with("Roll");
         if !wyvern {
             curl_right_grip_fingers(skel, &mut pose);
         }
-        let (min_y, lift) = enforce_ground_contact(skel, &mut pose, wyvern, first.clip.starts_with("Roll"));
+        let (min_y, lift) = enforce_ground_contact(skel, &pose, wyvern, rolling);
+        pose.locals[0].pos.y += lift;
         let root_world = Transform { pos, rot: Quat::from_rotation_y(yaw), scale: Vec3::ONE };
         let bones: Vec<DualQuatGpu> = skin_palette(skel, &pose).iter().map(dq_to_gpu).collect();
         Ok(Self {
             wyvern,
             clip_name: first.clip.to_string(),
             clip_time_s: 0.0,
+            clip_dur_s: clip.duration_s,
             looping: first.looping,
             speed: first.speed,
             rm_scale: first.rm_scale,
@@ -2152,32 +2420,53 @@ impl MocapActor {
             prev_root_world: root_world,
             yaw,
             last_pelvis_raw: pelvis0,
+            last_t: 0.0,
             pose: pose.clone(),
+            render_pose: pose.clone(),
             prev_pose: pose,
             bones: bones.clone(),
             prev_bones: bones,
             min_foot_y_before_fix: min_y,
             max_ground_lift_mm: lift * 1000.0,
+            ground_lift: lift,
             clips_played: vec![first.clip.to_string()],
         })
     }
 
-    fn switch_to(&mut self, skel: &Skeleton, clips: &BTreeMap<String, MocapClip>, entry: SchedEntry) -> Result<(), String> {
+    fn switch_to(&mut self, skel: &Skeleton, clips: &BTreeMap<String, MocapClip>, entry: ActionCmd) -> Result<(), String> {
         let clip = clips.get(entry.clip).ok_or_else(|| format!("missing clip {}", entry.clip))?;
         let (mut incoming, pelvis0) = clip.sample_pose(skel, 0.0, entry.looping);
         if !self.wyvern {
             curl_right_grip_fingers(skel, &mut incoming);
         }
-        enforce_ground_contact(skel, &mut incoming, self.wyvern, entry.clip.starts_with("Roll"));
-        self.inertializer.trigger_transition(&self.pose, &self.prev_pose, &incoming, TICK_DT, entry.blend_s);
+        let rolling = !self.wyvern && entry.clip.starts_with("Roll");
+        let _ = enforce_ground_contact(skel, &incoming, self.wyvern, rolling);
+        // Inertializer expects w0 = relative velocity (outgoing - incoming); build a
+        // velocity-compensated previous-previous pose so the quintic blend is C2 smooth
+        // with zero one-frame zigzag at the clip seam.
+        let (mut incoming_next, _) = clip.sample_pose(skel, TICK_DT * entry.speed.max(0.05), entry.looping);
+        if !self.wyvern {
+            curl_right_grip_fingers(skel, &mut incoming_next);
+        }
+        let mut pp_fake = self.prev_pose.clone();
+        for i in 0..pp_fake.locals.len().min(incoming.locals.len()) {
+            let q1q0 = (incoming_next.locals[i].rot * incoming.locals[i].rot.conjugate()).normalize();
+            pp_fake.locals[i].rot = (q1q0 * self.prev_pose.locals[i].rot).normalize();
+            if i == 0 {
+                pp_fake.locals[i].pos = self.prev_pose.locals[i].pos + (incoming_next.locals[i].pos - incoming.locals[i].pos);
+            }
+        }
+        self.inertializer.trigger_transition(&self.pose, &pp_fake, &incoming, TICK_DT, entry.blend_s);
         self.clip_name = entry.clip.to_string();
         self.clip_time_s = 0.0;
+        self.clip_dur_s = clip.duration_s;
         self.looping = entry.looping;
         self.speed = entry.speed;
         self.rm_scale = entry.rm_scale;
         self.fwd_speed = entry.fwd_speed;
         self.yaw_offset = entry.yaw_offset;
         self.last_pelvis_raw = pelvis0;
+        self.last_t = 0.0;
         if !self.clips_played.iter().any(|c| c == entry.clip) {
             self.clips_played.push(entry.clip.to_string());
         }
@@ -2186,36 +2475,47 @@ impl MocapActor {
 
     fn step(&mut self, skel: &Skeleton, clips: &BTreeMap<String, MocapClip>, dt: f32, target_pos: Vec3) {
         let Some(clip) = clips.get(&self.clip_name) else { return };
-        let prev_t = self.clip_time_s;
-        let next_t = prev_t + dt * self.speed;
+        self.clip_dur_s = clip.duration_s;
+        // Sample at the current clip time BEFORE advancing: on the tick right after a
+        // clip switch this matches the inertializer's frame-0 reference exactly, giving
+        // C1-continuous velocity handoff with zero one-frame blend zigzag.
+        let cur_t = self.clip_time_s;
+        let next_t = cur_t + dt * self.speed;
         self.clip_time_s = if self.looping {
             next_t.rem_euclid(clip.duration_s)
         } else {
             next_t.min(clip.duration_s)
         };
 
-        // Smooth facing yaw tracking toward opponent (+ optional flanking offset during sprints/rolls).
         let to_target = Vec3::new(target_pos.x - self.root_world.pos.x, 0.0, target_pos.z - self.root_world.pos.z);
-        let base_target_yaw = if to_target.length_squared() > 1e-4 {
+        let dist_to_target = to_target.length();
+        let base_target_yaw = if dist_to_target > 1e-3 {
             yaw_from_forward_neg_z(to_target)
         } else {
             self.yaw
         };
         let desired_yaw = wrap_pi(base_target_yaw + self.yaw_offset);
-        // Lock yaw mostly steady during active rolls & aerial pounce so root motion stays crisp.
-        let yaw_rate = if self.clip_name.starts_with("Roll") || self.clip_name == "Wyvern_WingPounce_Leap" {
-            0.65
-        } else if self.wyvern {
-            2.4
+        let yaw_rate = if self.wyvern {
+            match self.clip_name.as_str() {
+                "Wyvern_DoubleClaw_Swipe" => if self.clip_time_s > 0.24 && self.clip_time_s < 1.55 { 0.9 } else { 2.8 },
+                "Wyvern_Bite_Lunge" => if self.clip_time_s > 0.30 && self.clip_time_s < 1.10 { 1.2 } else { 2.8 },
+                "Wyvern_WingPounce_Leap" => if self.clip_time_s > 0.42 && self.clip_time_s < 1.68 { 0.55 } else { 2.2 },
+                "Wyvern_Backstep_WingDash" => 2.4,
+                "Wyvern_Stagger_Recoil" => 2.0,
+                _ => 2.8,
+            }
+        } else if self.clip_name.starts_with("Roll") {
+            1.35
+        } else if self.clip_name == "Sword_Attack_RM" {
+            if self.clip_time_s < 0.52 { 5.2 } else { 1.2 }
         } else {
-            5.0
+            6.5
         };
         self.yaw = smooth_turn_yaw(self.yaw, desired_yaw, yaw_rate, dt);
 
-        let (mut sampled, pelvis_raw) = clip.sample_pose(skel, self.clip_time_s, self.looping);
+        let (mut sampled, pelvis_raw) = clip.sample_pose(skel, cur_t, self.looping);
 
-        // Incremental horizontal pelvis root-motion extraction (handles loop wrap cleanly).
-        let delta_pelvis = if self.looping && next_t >= clip.duration_s {
+        let delta_pelvis = if self.looping && cur_t + clip.duration_s * 0.5 < self.last_t {
             let p_end = clip.sample_pelvis_raw(skel, clip.duration_s, false);
             let p_start = clip.sample_pelvis_raw(skel, 0.0, false);
             (p_end - self.last_pelvis_raw) + (pelvis_raw - p_start)
@@ -2223,12 +2523,10 @@ impl MocapActor {
             pelvis_raw - self.last_pelvis_raw
         };
         self.last_pelvis_raw = pelvis_raw;
+        self.last_t = cur_t;
 
-        // Smoothly taper direct forward locomotion as combatants enter tight melee range so neither
-        // walks into an invisible collision wall, while flanking arcs (`yaw_offset != 0`) keep full stride.
-        let dist_to_target = to_target.length();
         let approach_scale = if self.yaw_offset.abs() < 0.25 && self.fwd_speed > 0.0 {
-            smoothstep01((dist_to_target - 3.35) / 1.35)
+            smoothstep01((dist_to_target - 2.85) / 1.25)
         } else {
             1.0
         };
@@ -2237,23 +2535,31 @@ impl MocapActor {
         let rot = Quat::from_rotation_y(self.yaw);
         let mut new_pos = self.root_world.pos + rot * local_move;
         new_pos.y = 0.0;
-        // Keep combatants comfortably inside the flagstone sanctuary.
         let horiz = Vec2::new(new_pos.x, new_pos.z);
-        if horiz.length() > ARENA_R - 5.0 {
-            let clamped = horiz.normalize() * (ARENA_R - 5.0);
+        if horiz.length() > ARENA_R - 4.5 {
+            let clamped = horiz.normalize() * (ARENA_R - 4.5);
             new_pos.x = clamped.x;
             new_pos.z = clamped.y;
         }
 
-        // Apply quintic Inertializer decay across clip switches.
         self.inertializer.apply(&mut sampled, dt);
         if !self.wyvern {
             curl_right_grip_fingers(skel, &mut sampled);
         }
         let rolling = !self.wyvern && self.clip_name.starts_with("Roll");
-        let (min_y, lift) = enforce_ground_contact(skel, &mut sampled, self.wyvern, rolling);
+        let (min_y, lift_target) = enforce_ground_contact(skel, &sampled, self.wyvern, rolling);
         self.min_foot_y_before_fix = self.min_foot_y_before_fix.min(min_y);
-        self.max_ground_lift_mm = self.max_ground_lift_mm.max(lift * 1000.0);
+        self.max_ground_lift_mm = self.max_ground_lift_mm.max(lift_target * 1000.0);
+        if self.wyvern {
+            // Smooth springy clearance: never a rigid instantaneous upward yank during claw attacks.
+            let lift_rate = if lift_target > self.ground_lift { 12.0 } else { 6.5 };
+            self.ground_lift += (lift_target - self.ground_lift) * (1.0 - (-dt * lift_rate).exp());
+        } else {
+            self.ground_lift = lift_target;
+        }
+        if self.ground_lift > 1e-4 {
+            sampled.locals[0].pos.y += self.ground_lift;
+        }
 
         self.prev_root_world = self.root_world;
         self.root_world = Transform { pos: new_pos, rot, scale: Vec3::ONE };
@@ -2261,7 +2567,8 @@ impl MocapActor {
     }
 
     fn rebuild_gpu_bones(&mut self, skel: &Skeleton) {
-        let pal = skin_palette(skel, &self.pose);
+        let pose_ref = if self.wyvern { &self.render_pose } else { &self.pose };
+        let pal = skin_palette(skel, pose_ref);
         self.prev_bones = std::mem::take(&mut self.bones);
         self.bones = pal.iter().map(dq_to_gpu).collect();
     }
@@ -2519,14 +2826,234 @@ struct FxBurst {
     seed: u32,
 }
 
+struct FluidBoneState {
+    prev_q: Option<Quat>,
+    prev_delta: Vec3,
+    max_delta: Vec3,
+}
+
+impl Default for FluidBoneState {
+    fn default() -> Self {
+        Self { prev_q: None, prev_delta: Vec3::ZERO, max_delta: Vec3::ZERO }
+    }
+}
+
+/// Continuous live fluidity post-pass for the Wyvern:
+/// - Critically-damped live Neck/Head Look-At (neck_0..2 + head share ~30% tracking toward Warrior chest,
+///   max 1.6 rad/s, smooth fade-out during Roar/Stagger, ZERO jitter).
+/// - Smooth tail & wing-tip dynamic inertia reacting to live root yaw velocity & vertical acceleration.
+struct WyvernFluidity {
+    look_yaw: f32,
+    look_pitch: f32,
+    look_vel_yaw: f32,
+    look_vel_pitch: f32,
+    look_fade: f32,
+    prev_yaw: f32,
+    yaw_vel_s: f32,
+    prev_pelvis_y: f32,
+    initialized_y: bool,
+    vel_y: f32,
+    acc_y_s: f32,
+    tail_yaw: f32,
+    tail_yaw_v: f32,
+    tail_pitch: f32,
+    tail_pitch_v: f32,
+    wing_up: f32,
+    wing_up_v: f32,
+    head_idx: [Option<usize>; 4],
+    tail_idx: Vec<usize>,
+    wing_tip_idx: [Option<usize>; 2],
+    wing_claw_idx: [Option<usize>; 2],
+    head_state: [FluidBoneState; 4],
+    head_max_step_deg: f32,
+    head_osc_reversals: u32,
+    pelvis_world_y: f32,
+}
+
+fn crit_spring(x: &mut f32, v: &mut f32, target: f32, omega: f32, max_v: f32, dt: f32) {
+    let acc = omega * omega * (target - *x) - 2.0 * omega * (*v);
+    *v += acc * dt;
+    *v = (*v).clamp(-max_v, max_v);
+    *x += *v * dt;
+}
+
+impl WyvernFluidity {
+    fn new(skel: &Skeleton, yaw: f32) -> Self {
+        let head_idx = [
+            skel.joint_index("neck_0"),
+            skel.joint_index("neck_1"),
+            skel.joint_index("neck_2"),
+            skel.joint_index("head"),
+        ];
+        let mut tail_idx = Vec::with_capacity(8);
+        for i in 0..8 {
+            if let Some(ji) = skel.joint_index(&format!("tail_{i}")) {
+                tail_idx.push(ji);
+            }
+        }
+        Self {
+            look_yaw: 0.0,
+            look_pitch: 0.0,
+            look_vel_yaw: 0.0,
+            look_vel_pitch: 0.0,
+            look_fade: 1.0,
+            prev_yaw: yaw,
+            yaw_vel_s: 0.0,
+            prev_pelvis_y: 0.0,
+            initialized_y: false,
+            vel_y: 0.0,
+            acc_y_s: 0.0,
+            tail_yaw: 0.0,
+            tail_yaw_v: 0.0,
+            tail_pitch: 0.0,
+            tail_pitch_v: 0.0,
+            wing_up: 0.0,
+            wing_up_v: 0.0,
+            head_idx,
+            tail_idx,
+            wing_tip_idx: [skel.joint_index("wing_tip_l"), skel.joint_index("wing_tip_r")],
+            wing_claw_idx: [skel.joint_index("wing_claw_l"), skel.joint_index("wing_claw_r")],
+            head_state: [FluidBoneState::default(), FluidBoneState::default(), FluidBoneState::default(), FluidBoneState::default()],
+            head_max_step_deg: 0.0,
+            head_osc_reversals: 0,
+            pelvis_world_y: 0.0,
+        }
+    }
+
+    fn step(&mut self, world: &World, sim_y: &mut MocapActor, sim_w: &MocapActor, y_action: YAct, dt: f32, _vclock: f32) {
+        let dt = dt.max(1e-4);
+        let yg = fk_globals(&world.y_skel, &sim_y.render_pose.locals);
+        let wg = fk_globals(&world.w_skel, &sim_w.pose.locals);
+        let y_head = joint_pos_world(&world.y_skel, &yg, &sim_y.root_world, "head")
+            .unwrap_or(sim_y.root_world.pos + Vec3::Y * 2.2);
+        let w_chest = joint_pos_world(&world.w_skel, &wg, &sim_w.root_world, "chest")
+            .unwrap_or(sim_w.root_world.pos + Vec3::Y * 1.4);
+        let y_pelvis = joint_pos_world(&world.y_skel, &yg, &sim_y.root_world, "pelvis")
+            .unwrap_or(sim_y.root_world.pos + Vec3::Y * 1.0);
+        self.pelvis_world_y = y_pelvis.y;
+
+        // ---- 1. Critically-damped live Neck/Head Look-At toward Warrior's chest (~30% shared) ----
+        let to_t = w_chest - y_head;
+        let hdist = Vec2::new(to_t.x, to_t.z).length().max(0.05);
+        let desired_yaw = (-to_t.x).atan2(-to_t.z);
+        let yaw_err = wrap_pi(desired_yaw - sim_y.yaw);
+        let pitch_err = (to_t.y / hdist).atan();
+        let want_fade = if matches!(y_action, YAct::Roar | YAct::Stagger) { 0.0 } else { 1.0 };
+        self.look_fade += (want_fade - self.look_fade) * (1.0 - (-dt * 5.0).exp());
+        let share_yaw = 0.30 * self.look_fade * yaw_err.clamp(-0.80, 0.80);
+        let share_pitch = 0.30 * self.look_fade * pitch_err.clamp(-0.45, 0.45);
+        crit_spring(&mut self.look_yaw, &mut self.look_vel_yaw, share_yaw, 6.5, 1.6, dt);
+        crit_spring(&mut self.look_pitch, &mut self.look_vel_pitch, share_pitch, 6.5, 1.6, dt);
+        let share_w = [0.22f32, 0.26, 0.26, 0.26];
+        for i in 0..4 {
+            if let Some(ji) = self.head_idx[i] {
+                let ry = self.look_yaw * share_w[i];
+                let rx = self.look_pitch * share_w[i];
+                let delta = Quat::from_rotation_x(rx) * Quat::from_rotation_y(ry);
+                let cur = &mut sim_y.render_pose.locals[ji];
+                cur.rot = (delta * cur.rot).normalize();
+            }
+        }
+
+        // ---- 2. Smooth tail & wing-tip dynamic inertia ----
+        let yaw_vel = wrap_pi(sim_y.yaw - self.prev_yaw) / dt;
+        self.prev_yaw = sim_y.yaw;
+        self.yaw_vel_s += (yaw_vel.clamp(-8.0, 8.0) - self.yaw_vel_s) * (1.0 - (-dt * 9.0).exp());
+        if !self.initialized_y {
+            self.prev_pelvis_y = self.pelvis_world_y;
+            self.initialized_y = true;
+        }
+        let vy = (self.pelvis_world_y - self.prev_pelvis_y) / dt;
+        let ay = ((vy - self.vel_y) / dt).clamp(-30.0, 30.0);
+        self.prev_pelvis_y = self.pelvis_world_y;
+        self.vel_y += (vy - self.vel_y) * (1.0 - (-dt * 12.0).exp());
+        self.acc_y_s += (ay - self.acc_y_s) * (1.0 - (-dt * 10.0).exp());
+
+        let tail_yaw_target = (self.yaw_vel_s * 0.42).clamp(-0.24, 0.24);
+        let tail_pitch_target = (self.acc_y_s * 0.010).clamp(-0.15, 0.15);
+        crit_spring(&mut self.tail_yaw, &mut self.tail_yaw_v, tail_yaw_target, 5.2, 2.2, dt);
+        crit_spring(&mut self.tail_pitch, &mut self.tail_pitch_v, tail_pitch_target, 5.2, 2.2, dt);
+        let n_tail = self.tail_idx.len().max(1) as f32;
+        let mut w_sum = 0.0f32;
+        for i in 0..self.tail_idx.len() {
+            w_sum += 0.35 + 1.20 * (i as f32 / (n_tail - 1.0).max(1.0));
+        }
+        for (i, &ji) in self.tail_idx.iter().enumerate() {
+            let w = (0.35 + 1.20 * (i as f32 / (n_tail - 1.0).max(1.0))) / w_sum.max(1e-4);
+            let rx = self.tail_pitch * w;
+            let ry = self.tail_yaw * w;
+            let delta = Quat::from_rotation_x(rx) * Quat::from_rotation_y(ry);
+            let cur = &mut sim_y.render_pose.locals[ji];
+            cur.rot = (delta * cur.rot).normalize();
+        }
+
+        let wing_target = (-self.acc_y_s * 0.0075).clamp(-0.14, 0.14);
+        crit_spring(&mut self.wing_up, &mut self.wing_up_v, wing_target, 6.0, 2.5, dt);
+        for (side, idx_opt) in self.wing_tip_idx.iter().enumerate() {
+            if let Some(ji) = *idx_opt {
+                let sign = if side == 0 { -1.0 } else { 1.0 };
+                let rz = self.wing_up * sign;
+                let cur = &mut sim_y.render_pose.locals[ji];
+                cur.rot = (Quat::from_rotation_z(rz) * cur.rot).normalize();
+            }
+        }
+        for (side, idx_opt) in self.wing_claw_idx.iter().enumerate() {
+            if let Some(ji) = *idx_opt {
+                let sign = if side == 0 { -1.0 } else { 1.0 };
+                let rz = self.wing_up * 0.65 * sign;
+                let cur = &mut sim_y.render_pose.locals[ji];
+                cur.rot = (Quat::from_rotation_z(rz) * cur.rot).normalize();
+            }
+        }
+
+        // ---- 3. Live head anti-jitter telemetry (max frame-to-frame angular delta & oscillation) ----
+        for i in 0..4 {
+            if let Some(ji) = self.head_idx[i] {
+                let q = sim_y.render_pose.locals[ji].rot.normalize();
+                if let Some(prev) = self.head_state[i].prev_q {
+                    let mut dq = q * prev.conjugate();
+                    if dq.w < 0.0 {
+                        dq = -dq;
+                    }
+                    let xyz = Vec3::new(dq.x, dq.y, dq.z);
+                    let s = xyz.length();
+                    let ang_deg = (2.0 * s.atan2(dq.w.max(1e-9))).to_degrees();
+                    self.head_max_step_deg = self.head_max_step_deg.max(ang_deg);
+                    let rv = if s > 1e-9 { xyz * (ang_deg / s) } else { Vec3::ZERO };
+                    for c in 0..3 {
+                        let cur = rv[c];
+                        let prev_d = self.head_state[i].prev_delta[c];
+                        if cur * prev_d < 0.0 {
+                            let m = self.head_state[i].max_delta[c].abs().max(cur.abs()).max(prev_d.abs());
+                            if m > 0.12 && cur.abs() > 0.40 * m && prev_d.abs() > 0.40 * m {
+                                self.head_osc_reversals += 1;
+                            }
+                        }
+                        if cur.abs() > self.head_state[i].max_delta[c].abs() {
+                            self.head_state[i].max_delta[c] = cur;
+                        }
+                    }
+                    self.head_state[i].prev_delta = rv;
+                }
+                self.head_state[i].prev_q = Some(q);
+            }
+        }
+    }
+}
+
 struct Sim {
     w: MocapActor,
     y: MocapActor,
+    y_brain: WyvernBrain,
+    w_brain: WarriorBrain,
+    fluid: WyvernFluidity,
     cclock: f32,
     vclock: f32,
     hitstop_left: f32,
-    w_sched_i: usize,
-    y_sched_i: usize,
+    y_dist_m: f32,
+    w_dist_m: f32,
+    prev_y_pos: Vec3,
+    prev_w_pos: Vec3,
     // cloth (separate cloak & banner worlds so cloak aerodynamics never distort banners)
     cloak_cloth: ClothWorld,
     banner_cloth: ClothWorld,
@@ -2548,7 +3075,6 @@ struct Sim {
     bursts: Vec<FxBurst>,
     cues: Vec<AudioCue>,
     trauma: f32,
-    flags: BTreeMap<&'static str, bool>,
     flash_extra: f32,
     flash_pos: Vec3,
     // telemetry landmarks
@@ -2556,7 +3082,6 @@ struct Sim {
     parry_vtime: f32,
     cleave_impact_pos: Option<Vec3>,
     cleave_impact_vtime: f32,
-    pounce_land_vtime: f32,
     events: Vec<String>,
     hitstops_triggered: u32,
     min_separation_m: f32,
@@ -2566,22 +3091,10 @@ struct Sim {
 
 impl Sim {
     fn new(world: &World) -> Result<Self, String> {
-        let w = MocapActor::new(
-            &world.w_skel,
-            &world.w_clips,
-            false,
-            W_SCHED[0],
-            Vec3::new(0.0, 0.0, 5.8),
-            0.0,
-        )?;
-        let y = MocapActor::new(
-            &world.y_skel,
-            &world.y_clips,
-            true,
-            Y_SCHED[0],
-            Vec3::new(0.0, 0.0, -5.2),
-            PI,
-        )?;
+        let w_cmd = ActionCmd::loop_clip("Jog_Fwd_Loop", 2.40, 0.0, 0.20);
+        let y_cmd = ActionCmd::loop_clip("Wyvern_Stalk_Walk", 2.45, 0.0, 0.20);
+        let w = MocapActor::new(&world.w_skel, &world.w_clips, false, w_cmd, Vec3::new(0.0, 0.0, 5.8), 0.0)?;
+        let y = MocapActor::new(&world.y_skel, &world.y_clips, true, y_cmd, Vec3::new(0.0, 0.0, -5.2), PI)?;
 
         let mut rest0 = Vec::new();
         let pins0 = cloak_capture(
@@ -2598,8 +3111,6 @@ impl Sim {
         let colliders0 = cloak_colliders(&world.w_skel, &w.pose, &w.root_world, false);
         let cmesh = build_tapered_cloth(CLOAK_COLS, CLOAK_ROWS, CLOAK_W_TOP, CLOAK_W_HEM, CLOAK_HEIGHT, Vec3::ZERO);
 
-        // Gentle realistic 1.6-2.2 m/s swirling evening breeze so the mantle drapes naturally
-        // down the knight's back at rest and billows dynamically from real sprints, rolls & slashes.
         let cloak_wind = WindField::new(Vec3::new(1.30, -0.05, 0.55), 0.32, 0.85, 0.58, 0.4);
         let banner_wind = WindField::new(Vec3::new(1.45, 0.04, 0.85), 0.36, 0.90, 0.65, 0.4);
         let mut cloak_cloth = ClothWorld::new(cloak_wind);
@@ -2630,21 +3141,28 @@ impl Sim {
             banner_cloth.set_garment_colliders(h, Some(banner_colliders(b)))?;
             banners.push(h);
         }
-        // Warm-start settle (30 ticks) so frame 0 already has a natural gravity-draped cloak and banners.
         for _ in 0..30 {
             let _ = cloak_cloth.set_pin_targets(cloak, &pins0);
             let _ = cloak_cloth.step(TICK_DT);
             let _ = banner_cloth.step(TICK_DT);
         }
 
+        let y_yaw = y.yaw;
+        let w_pos = w.root_world.pos;
+        let y_pos = y.root_world.pos;
         let mut sim = Self {
             w,
             y,
+            y_brain: WyvernBrain::new(),
+            w_brain: WarriorBrain::new(),
+            fluid: WyvernFluidity::new(&world.y_skel, y_yaw),
             cclock: 0.0,
             vclock: 0.0,
             hitstop_left: 0.0,
-            w_sched_i: 1,
-            y_sched_i: 1,
+            y_dist_m: 0.0,
+            w_dist_m: 0.0,
+            prev_y_pos: y_pos,
+            prev_w_pos: w_pos,
             cloak_cloth,
             banner_cloth,
             cloak,
@@ -2663,14 +3181,12 @@ impl Sim {
             bursts: Vec::new(),
             cues: Vec::new(),
             trauma: 0.0,
-            flags: BTreeMap::new(),
             flash_extra: 0.0,
             flash_pos: Vec3::ZERO,
             parry_clash_pos: None,
             parry_vtime: 0.0,
             cleave_impact_pos: None,
             cleave_impact_vtime: 0.0,
-            pounce_land_vtime: 0.0,
             events: Vec::new(),
             hitstops_triggered: 0,
             min_separation_m: f32::INFINITY,
@@ -2681,13 +3197,12 @@ impl Sim {
         Ok(sim)
     }
 
-    fn flag_once(&mut self, key: &'static str) -> bool {
-        if *self.flags.get(key).unwrap_or(&false) {
-            false
-        } else {
-            self.flags.insert(key, true);
-            true
-        }
+    fn combat_dist(&self) -> f32 {
+        Vec2::new(
+            self.w.root_world.pos.x - self.y.root_world.pos.x,
+            self.w.root_world.pos.z - self.y.root_world.pos.z,
+        )
+        .length()
     }
 
     fn add_burst(&mut self, kind: FxKind, pos: Vec3, dir: Vec3, intensity: f32, seed: u32) {
@@ -2721,21 +3236,413 @@ impl Sim {
         }
     }
 
-    fn apply_schedule(&mut self, world: &World, ct: f32) {
-        while let Some(&entry) = W_SCHED.get(self.w_sched_i) {
-            if ct + 1e-5 < entry.at_s {
-                break;
-            }
-            let _ = self.w.switch_to(&world.w_skel, &world.w_clips, entry);
-            self.w_sched_i += 1;
+    fn start_y_action(&mut self, world: &World, act: YAct, cmd: ActionCmd) {
+        let _ = self.y.switch_to(&world.y_skel, &world.y_clips, cmd);
+        let b = &mut self.y_brain;
+        b.action = act;
+        b.action_seq += 1;
+        b.ev = [false; 10];
+        b.breather_t = 0.0;
+    }
+
+    fn force_wyvern_stagger(&mut self, world: &World, cause: &str) {
+        let cmd = ActionCmd::once("Wyvern_Stagger_Recoil", 1.0, 0.12);
+        let _ = self.y.switch_to(&world.y_skel, &world.y_clips, cmd);
+        let b = &mut self.y_brain;
+        b.action = YAct::Stagger;
+        b.action_seq += 1;
+        b.ev = [false; 10];
+        b.n_stagger += 1;
+        b.poise = 100.0;
+        b.breather_t = 0.0;
+        b.circle_t = 0.0;
+        b.attack_cd = 0.65;
+        self.w_brain.parry_seq = None;
+        self.events.push(format!(
+            "{:.2}s Wyvern STAGGERED ({cause}) -> Wyvern_Stagger_Recoil +1.6m knockback",
+            self.vclock
+        ));
+    }
+
+    fn set_w_loop(&mut self, world: &World, clip: &'static str, fwd_speed: f32, yaw_offset: f32, blend_s: f32) {
+        if self.w.clip_name != clip {
+            let cmd = ActionCmd::loop_clip(clip, fwd_speed, yaw_offset, blend_s);
+            let _ = self.w.switch_to(&world.w_skel, &world.w_clips, cmd);
+        } else {
+            self.w.fwd_speed = fwd_speed;
+            self.w.yaw_offset = yaw_offset;
+            self.w.speed = 1.0;
         }
-        while let Some(&entry) = Y_SCHED.get(self.y_sched_i) {
-            if ct + 1e-5 < entry.at_s {
-                break;
+    }
+
+    fn wyvern_decide(&mut self, world: &World, dist: f32) {
+        if !self.y_brain.opening_done {
+            if self.cclock >= 0.85 {
+                let cmd = ActionCmd::once("Wyvern_Roar_WingFlare", 0.92, 0.24);
+                self.start_y_action(world, YAct::Roar, cmd);
+                self.y_brain.opening_done = true;
+                self.y_brain.n_roar += 1;
+                self.y_brain.roar_cd = 7.5;
+                self.events.push(format!("{:.2}s Wyvern AI -> Wyvern_Roar_WingFlare (opening dominance)", self.vclock));
             }
-            let _ = self.y.switch_to(&world.y_skel, &world.y_clips, entry);
-            self.y_sched_i += 1;
+            return;
         }
+        // 1. Active defence: Warrior pressing inside sword reach -> wing-leap backstep!
+        if dist < 3.2 && self.y_brain.backstep_cd <= 0.0 {
+            let cmd = ActionCmd::once("Wyvern_Backstep_WingDash", 1.0, 0.14);
+            self.start_y_action(world, YAct::Backstep, cmd);
+            self.y_brain.n_backstep += 1;
+            self.y_brain.backstep_cd = 2.1;
+            self.y_brain.circle_t = 0.0;
+            self.events.push(format!(
+                "{:.2}s Wyvern AI -> Wyvern_Backstep_WingDash defensive 3.4m wing-leap (pressed at {:.2}m)",
+                self.vclock, dist
+            ));
+            return;
+        }
+        // 2. Far range (> 7.8 m): dynamic aerial pounce aimed at Warrior's live position.
+        if dist > 7.8 && self.y_brain.attack_cd <= 0.0 {
+            let rm = ((dist - 1.6) / 4.4).clamp(0.72, 1.0);
+            let cmd = ActionCmd::once("Wyvern_WingPounce_Leap", rm, 0.20);
+            self.start_y_action(world, YAct::Pounce, cmd);
+            self.y_brain.n_pounce += 1;
+            self.y_brain.attack_cd = 0.85;
+            self.events.push(format!(
+                "{:.2}s Wyvern AI -> Wyvern_WingPounce_Leap aimed pounce from {:.2}m (rm {:.2})",
+                self.vclock, dist, rm
+            ));
+            return;
+        }
+        // 3. Dominance mid-range roar once both lunge types have been showcased (creates shockwave spacing).
+        if self.y_brain.roar_cd <= 0.0
+            && self.y_brain.attack_cd <= 0.0
+            && self.y_brain.n_claw >= 1
+            && self.y_brain.n_bite >= 1
+            && dist > 4.2
+            && dist < 6.9
+        {
+            let cmd = ActionCmd::once("Wyvern_Roar_WingFlare", 0.90, 0.22);
+            self.start_y_action(world, YAct::Roar, cmd);
+            self.y_brain.n_roar += 1;
+            self.y_brain.roar_cd = 8.5;
+            self.events.push(format!("{:.2}s Wyvern AI -> dominance Wyvern_Roar_WingFlare", self.vclock));
+            return;
+        }
+        // 4. Close-mid range (3.2..7.4 m): alternate explosive DoubleClaw lunge & Bite snap lunge.
+        if dist >= 3.2 && dist <= 7.4 && self.y_brain.attack_cd <= 0.0 {
+            if self.y_brain.next_bite {
+                let rm = ((dist - 1.9) / 2.6).clamp(0.68, 1.0);
+                let cmd = ActionCmd::once("Wyvern_Bite_Lunge", rm, 0.16);
+                self.start_y_action(world, YAct::Bite, cmd);
+                self.y_brain.n_bite += 1;
+                self.events.push(format!(
+                    "{:.2}s Wyvern AI -> Wyvern_Bite_Lunge serpentine snap from {:.2}m (rm {:.2})",
+                    self.vclock, dist, rm
+                ));
+            } else {
+                let rm = ((dist - 2.1) / 2.9).clamp(0.66, 1.0);
+                let cmd = ActionCmd::once("Wyvern_DoubleClaw_Swipe", rm, 0.16);
+                self.start_y_action(world, YAct::Claw, cmd);
+                self.y_brain.n_claw += 1;
+                self.events.push(format!(
+                    "{:.2}s Wyvern AI -> Wyvern_DoubleClaw_Swipe 2.9m lunge from {:.2}m (rm {:.2})",
+                    self.vclock, dist, rm
+                ));
+            }
+            self.y_brain.next_bite = !self.y_brain.next_bite;
+            self.y_brain.attack_cd = 0.85;
+            return;
+        }
+        // 5. Otherwise prowl/circle to set up spacing for the next strike.
+        if self.y_brain.action != YAct::Stalk {
+            self.y_brain.circle_dir = -self.y_brain.circle_dir;
+            let dir = self.y_brain.circle_dir;
+            let cmd = ActionCmd::loop_clip("Wyvern_Stalk_Walk", 2.15, dir * 1.2, 0.20);
+            self.start_y_action(world, YAct::Stalk, cmd);
+            self.y_brain.circle_t = 0.42;
+        } else {
+            self.y_brain.circle_t = 0.32;
+        }
+    }
+
+    fn update_wyvern_ai(&mut self, world: &World, dt: f32) {
+        self.y_brain.attack_cd = (self.y_brain.attack_cd - dt).max(0.0);
+        self.y_brain.backstep_cd = (self.y_brain.backstep_cd - dt).max(0.0);
+        self.y_brain.roar_cd = (self.y_brain.roar_cd - dt).max(0.0);
+        self.y_brain.circle_t = (self.y_brain.circle_t - dt).max(0.0);
+        self.y_brain.breather_t = (self.y_brain.breather_t - dt).max(0.0);
+        let act = self.y_brain.action;
+        let yt = self.y.clip_time_s;
+        let ydur = self.y.clip_dur_s.max(0.05);
+        let dist = self.combat_dist();
+
+        if !act.looping() {
+            if yt >= ydur - 0.025 {
+                match act {
+                    YAct::Backstep => {
+                        self.y_brain.circle_dir = -self.y_brain.circle_dir;
+                        let dir = self.y_brain.circle_dir;
+                        let cmd = ActionCmd::loop_clip("Wyvern_Stalk_Walk", 2.15, dir * 1.25, 0.20);
+                        self.start_y_action(world, YAct::Stalk, cmd);
+                        self.y_brain.circle_t = 0.52;
+                        self.y_brain.backstep_cd = 1.65;
+                    }
+                    YAct::Stagger => {
+                        let dir = self.y_brain.circle_dir;
+                        let cmd = ActionCmd::loop_clip("Wyvern_Stalk_Walk", 2.05, dir * 0.9, 0.22);
+                        self.start_y_action(world, YAct::Stalk, cmd);
+                        self.y_brain.circle_t = 0.34;
+                    }
+                    _ => {
+                        // < 0.4 s prowl breather = real punish recovery window before next decision.
+                        let cmd = ActionCmd::loop_clip("Wyvern_Prowl_Idle", 0.0, 0.0, 0.20);
+                        self.start_y_action(world, YAct::ProwlIdle, cmd);
+                        self.y_brain.breather_t = 0.34;
+                    }
+                }
+            }
+            return;
+        }
+
+        match act {
+            YAct::ProwlIdle => {
+                if self.y_brain.breather_t > 0.0 {
+                    return;
+                }
+                self.wyvern_decide(world, dist);
+            }
+            YAct::Stalk => {
+                if self.y_brain.circle_t > 0.0 {
+                    let radial_err = dist - 5.9;
+                    let ang = if radial_err > 0.8 {
+                        0.72
+                    } else if radial_err < -0.8 {
+                        1.95
+                    } else {
+                        1.38
+                    };
+                    let dir = self.y_brain.circle_dir;
+                    self.y.fwd_speed = 2.15;
+                    self.y.yaw_offset = dir * ang;
+                } else {
+                    self.y.fwd_speed = 2.45;
+                    self.y.yaw_offset = 0.0;
+                    self.wyvern_decide(world, dist);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Returns `Some((attack_action, impact_clip_time))` during the Wyvern's live telegraph window.
+    fn wyvern_threat_window(&self) -> Option<(YAct, f32)> {
+        let t = self.y.clip_time_s;
+        match self.y_brain.action {
+            YAct::Claw if (0.14..=0.30).contains(&t) => Some((YAct::Claw, 0.55)),
+            YAct::Bite if (0.14..=0.38).contains(&t) => Some((YAct::Bite, 0.72)),
+            YAct::Pounce if (0.22..=0.44).contains(&t) => Some((YAct::Pounce, 1.56)),
+            _ => None,
+        }
+    }
+
+    /// Remaining seconds during which the Wyvern is stationary/vulnerable (recovery, breather, stagger).
+    fn wyvern_vuln_remaining(&self) -> f32 {
+        let t = self.y.clip_time_s;
+        let d = self.y.clip_dur_s.max(0.1);
+        match self.y_brain.action {
+            YAct::Stagger => {
+                if t >= 0.58 {
+                    (d - t).max(0.0) + 0.34
+                } else {
+                    0.0
+                }
+            }
+            YAct::ProwlIdle => self.y_brain.breather_t.max(0.0),
+            YAct::Claw => {
+                if t >= 1.45 {
+                    (d - t).max(0.0) + 0.34
+                } else {
+                    0.0
+                }
+            }
+            YAct::Bite => {
+                if t >= 1.05 {
+                    (d - t).max(0.0) + 0.34
+                } else {
+                    0.0
+                }
+            }
+            YAct::Pounce => {
+                if t >= 1.72 {
+                    (d - t).max(0.0) + 0.34
+                } else {
+                    0.0
+                }
+            }
+            YAct::Roar => {
+                if t >= 1.95 {
+                    (d - t).max(0.0) + 0.34
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        }
+    }
+
+    fn update_warrior_ai(&mut self, world: &World, dt: f32) {
+        self.w_brain.evade_cd = (self.w_brain.evade_cd - dt).max(0.0);
+        self.w_brain.parry_cd = (self.w_brain.parry_cd - dt).max(0.0);
+        self.w_brain.attack_cd = (self.w_brain.attack_cd - dt).max(0.0);
+        self.w_brain.roar_guard_t = (self.w_brain.roar_guard_t - dt).max(0.0);
+        let dist = self.combat_dist();
+        let w_clip = self.w.clip_name.clone();
+        let w_t = self.w.clip_time_s;
+        let w_dur = self.w.clip_dur_s.max(0.05);
+        let y_act = self.y_brain.action;
+        let y_t = self.y.clip_time_s;
+        let y_seq = self.y_brain.action_seq;
+
+        // 1. Non-looping Warrior actions (Roll_RM, Sword_Attack_RM) play out fully.
+        if !self.w.looping {
+            if w_t >= w_dur - 0.025 {
+                if w_clip == "Sword_Attack_RM" {
+                    self.w_brain.attack_cd = 0.10;
+                }
+                self.set_w_loop(world, "Sword_Idle", 0.0, 0.0, 0.20);
+            }
+            return;
+        }
+
+        // 2. Active parry brace: hold guard until the claw/bite impact resolves.
+        if let Some(pseq) = self.w_brain.parry_seq {
+            let still_same = pseq == y_seq && matches!(y_act, YAct::Bite | YAct::Claw);
+            if still_same && y_t < self.w_brain.parry_impact_t + 0.25 {
+                self.set_w_loop(world, "Sword_Idle", 0.0, 0.0, 0.12);
+                return;
+            }
+            self.w_brain.parry_seq = None;
+        }
+
+        // 3. Live threat reaction: flanking/under Roll_RM or head-on Golden Parry at impact.
+        if let Some((tact, impact_t)) = self.wyvern_threat_window() {
+            if self.w_brain.defended_seq != y_seq && self.w_brain.evade_cd <= 0.0 && dist < 8.8 {
+                let can_parry = self.w_brain.parry_cd <= 0.0 && dist < 5.4;
+                if tact == YAct::Bite && can_parry {
+                    let cmd = ActionCmd::loop_clip("Sword_Idle", 0.0, 0.0, 0.10);
+                    let _ = self.w.switch_to(&world.w_skel, &world.w_clips, cmd);
+                    self.w_brain.parry_seq = Some(y_seq);
+                    self.w_brain.parry_impact_t = impact_t;
+                    self.w_brain.defended_seq = y_seq;
+                    self.w_brain.evade_cd = 0.60;
+                    self.w_brain.parry_cd = 2.4;
+                    self.w_brain.ev = [false; 10];
+                    self.add_cue("parry_ready", 0.9, "warrior");
+                    self.events.push(format!(
+                        "{:.2}s Warrior AI -> head-on parry brace vs Wyvern {}",
+                        self.vclock,
+                        tact.label()
+                    ));
+                    return;
+                } else {
+                    let side = if self.w_brain.circle_dir >= 0.0 { 1.0 } else { -1.0 };
+                    let cmd = ActionCmd {
+                        clip: "Roll_RM",
+                        looping: false,
+                        speed: 1.04,
+                        blend_s: 0.14,
+                        rm_scale: 0.66,
+                        fwd_speed: 0.0,
+                        yaw_offset: side * 1.32,
+                    };
+                    let _ = self.w.switch_to(&world.w_skel, &world.w_clips, cmd);
+                    self.w_brain.defended_seq = y_seq;
+                    self.w_brain.circle_dir = -self.w_brain.circle_dir;
+                    self.w_brain.evade_cd = 1.15;
+                    self.w_brain.n_rolls += 1;
+                    self.w_brain.ev = [false; 10];
+                    self.add_cue("dodge_roll_side", 0.9, "warrior");
+                    self.events.push(format!(
+                        "{:.2}s Warrior AI -> Roll_RM lateral flank evade vs Wyvern {}",
+                        self.vclock,
+                        tact.label()
+                    ));
+                    return;
+                }
+            }
+        }
+
+        // 4. Roar shockwave pressure: yield ground to 9 m then brace guard head-on
+        //    (guard lingers briefly so Wyvern's <0.4 s breather opens into an aimed pounce).
+        if y_act == YAct::Roar && y_t > 0.30 && y_t < 2.08 {
+            self.w_brain.roar_guard_t = 0.60;
+            if dist < 8.75 {
+                self.set_w_loop(world, "Sprint_Loop", 3.05, PI * 0.97, 0.16);
+            } else {
+                self.set_w_loop(world, "Sword_Idle", 0.0, 0.0, 0.18);
+            }
+            return;
+        }
+        if self.w_brain.roar_guard_t > 0.0 && dist > 6.0 {
+            self.set_w_loop(world, "Sword_Idle", 0.0, 0.0, 0.18);
+            return;
+        }
+
+        // 5. Punish live Recovery / Stagger windows with genuine in-reach Sword_Attack_RM hits.
+        let vuln_rem = self.wyvern_vuln_remaining();
+        if vuln_rem > 0.0 {
+            if vuln_rem >= 0.62 && self.w_brain.attack_cd <= 0.0 && dist <= 4.35 {
+                let cmd = ActionCmd {
+                    clip: "Sword_Attack_RM",
+                    looping: false,
+                    speed: 1.02,
+                    blend_s: 0.14,
+                    rm_scale: 0.85,
+                    fwd_speed: 0.0,
+                    yaw_offset: 0.0,
+                };
+                let _ = self.w.switch_to(&world.w_skel, &world.w_clips, cmd);
+                self.w_brain.n_attacks += 1;
+                self.w_brain.ev = [false; 10];
+                self.w_brain.swing_connect = false;
+                self.events.push(format!(
+                    "{:.2}s Warrior AI -> Sword_Attack_RM punish at {:.2}m (window {:.2}s)",
+                    self.vclock, dist, vuln_rem
+                ));
+                return;
+            }
+            if dist > 4.05 {
+                let (clip, spd) = if dist > 5.8 { ("Sprint_Loop", 3.15) } else { ("Jog_Fwd_Loop", 2.45) };
+                self.set_w_loop(world, clip, spd, 0.0, 0.16);
+                return;
+            }
+            if dist < 3.9 {
+                self.set_w_loop(world, "Jog_Fwd_Loop", 2.10, self.w_brain.circle_dir * 1.65, 0.18);
+                return;
+            }
+        }
+
+        // 6. Between exchanges: Souls-like circling at 4.5..6.5 m matched to live spacing.
+        let target_r = if y_act == YAct::Backstep { 6.0 } else { 5.55 };
+        let radial_err = dist - target_r;
+        let (clip, spd, yaw_mag) = if radial_err > 1.0 {
+            if dist > 8.0 {
+                ("Sprint_Loop", 3.0, 0.60)
+            } else {
+                ("Jog_Fwd_Loop", 2.45, 0.62)
+            }
+        } else if radial_err < -0.9 {
+            ("Jog_Fwd_Loop", 2.25, 2.05)
+        } else {
+            ("Jog_Fwd_Loop", 2.05, 1.38)
+        };
+        let yaw_off = self.w_brain.circle_dir * yaw_mag;
+        self.set_w_loop(world, clip, spd, yaw_off, 0.18);
+    }
+
+    fn update_ai(&mut self, world: &World, dt: f32) {
+        self.update_wyvern_ai(world, dt);
+        self.update_warrior_ai(world, dt);
     }
 
     /// Prevents combatants from interpenetrating while keeping crisp melee strike distance (`~3.1–3.8 m`).
@@ -2746,8 +3653,7 @@ impl Sim {
             self.w.root_world.pos.z - self.y.root_world.pos.z,
         );
         let dist = delta.length();
-        // Allow slightly tighter flank clearance during tucked shoulder-rolls and airborne leap.
-        let min_sep = if self.w.clip_name.starts_with("Roll") || self.y.clip_name == "Wyvern_WingPounce_Leap" {
+        let min_sep = if self.w.clip_name.starts_with("Roll") || self.y_brain.action == YAct::Pounce {
             2.65
         } else {
             3.15
@@ -2772,175 +3678,247 @@ impl Sim {
             self.trauma = (self.trauma - 0.7 * TICK_DT).max(0.0);
             return;
         }
-        let ct = self.cclock;
-        self.apply_schedule(world, ct);
-
         let y_pos_before = self.y.root_world.pos;
         let w_pos_before = self.w.root_world.pos;
+        self.update_ai(world, TICK_DT);
         self.w.step(&world.w_skel, &world.w_clips, TICK_DT, y_pos_before);
         self.y.step(&world.y_skel, &world.y_clips, TICK_DT, w_pos_before);
         self.resolve_separation();
 
         self.cclock += TICK_DT;
-        self.process_choreography_events(world);
+        self.y.render_pose = self.y.pose.clone();
+        self.fluid.step(world, &mut self.y, &self.w, self.y_brain.action, TICK_DT, self.vclock);
+        self.process_combat_events(world);
         self.step_cloth(world);
         self.w.rebuild_gpu_bones(&world.w_skel);
         self.y.rebuild_gpu_bones(&world.y_skel);
         self.update_trails(world);
+
+        self.y_dist_m += Vec2::new(
+            self.y.root_world.pos.x - self.prev_y_pos.x,
+            self.y.root_world.pos.z - self.prev_y_pos.z,
+        )
+        .length();
+        self.w_dist_m += Vec2::new(
+            self.w.root_world.pos.x - self.prev_w_pos.x,
+            self.w.root_world.pos.z - self.prev_w_pos.z,
+        )
+        .length();
+        self.prev_y_pos = self.y.root_world.pos;
+        self.prev_w_pos = self.w.root_world.pos;
+
         self.trauma = (self.trauma - 1.05 * TICK_DT).max(0.0);
         self.flash_extra = (self.flash_extra - 2.4 * TICK_DT).max(0.0);
     }
 
-    fn process_choreography_events(&mut self, world: &World) {
-        let ct = self.cclock;
+    fn process_combat_events(&mut self, world: &World) {
         let seed = 13000 + (self.vclock * 1000.0) as u32;
         let yg = fk_globals(&world.y_skel, &self.y.pose.locals);
-        let (_, sword_tip) = sword_blade_endpoints(world, &self.w);
-        let y_chest = joint_pos_world(&world.y_skel, &yg, &self.y.root_world, "chest").unwrap_or(self.y.root_world.pos + Vec3::Y * 1.4);
+        let y_chest = joint_pos_world(&world.y_skel, &yg, &self.y.root_world, "chest")
+            .unwrap_or(self.y.root_world.pos + Vec3::Y * 1.4);
+        let y_pelvis = joint_pos_world(&world.y_skel, &yg, &self.y.root_world, "pelvis")
+            .unwrap_or(self.y.root_world.pos + Vec3::Y * 1.0);
         let y_mouth = socket_or_joint_world(&world.y_skel, &yg, &self.y.root_world, "mouth_vfx")
             .unwrap_or(y_chest + Vec3::Y * 0.8);
         let y_claw_r = joint_pos_world(&world.y_skel, &yg, &self.y.root_world, "claw_front_r").unwrap_or(y_chest);
         let y_claw_l = joint_pos_world(&world.y_skel, &yg, &self.y.root_world, "claw_front_l").unwrap_or(y_chest);
+        let (sword_base, sword_tip) = sword_blade_endpoints(world, &self.w);
+        let dist = self.combat_dist();
+        let yt = self.y.clip_time_s;
+        let act = self.y_brain.action;
+        let y_seq = self.y_brain.action_seq;
 
         // Rhythmic footstep cues during Warrior jog/sprint and Wyvern stalk walk.
         if (self.w.clip_name == "Jog_Fwd_Loop" || self.w.clip_name == "Sprint_Loop") && self.vclock >= self.next_step_sound_w {
             let period = if self.w.clip_name == "Sprint_Loop" { 0.30 } else { 0.42 };
             self.next_step_sound_w = self.vclock + period;
             let left = ((self.vclock / period) as u32) % 2 == 0;
-            self.add_cue(if left { "sprint_step_l" } else { "sprint_step_r" }, 0.72, "warrior");
-            self.add_burst(FxKind::DustSmall, self.w.root_world.pos + Vec3::Y * 0.05, Vec3::Y, 0.42, seed + 1);
+            self.add_cue(if left { "sprint_step_l" } else { "sprint_step_r" }, 0.68, "warrior");
+            self.add_burst(FxKind::DustSmall, self.w.root_world.pos + Vec3::Y * 0.05, Vec3::Y, 0.38, seed + 1);
         }
         if self.y.clip_name == "Wyvern_Stalk_Walk" && self.vclock >= self.next_step_sound_y {
-            self.next_step_sound_y = self.vclock + 0.72;
-            self.add_cue("wyvern_prowl_breath", 0.55, "wyvern");
-            self.add_burst(FxKind::DustSmall, Vec3::new(y_claw_r.x, 0.06, y_claw_r.z), Vec3::Y, 0.65, seed + 2);
+            self.next_step_sound_y = self.vclock + 0.56;
+            self.add_cue("wyvern_prowl_breath", 0.5, "wyvern");
+            self.add_burst(FxKind::DustSmall, Vec3::new(y_claw_r.x, 0.06, y_claw_r.z), Vec3::Y, 0.55, seed + 2);
         }
 
-        // Phase 1: Wyvern opening Roar + Wing Flare!
-        if ct >= 1.52 && self.flag_once("opening_roar") {
-            let dir = (self.w.root_world.pos - y_mouth).normalize_or_zero();
-            self.add_burst(FxKind::RoarMotes, y_mouth, dir, 1.15, seed + 10);
-            self.add_burst(FxKind::WingGust, self.y.root_world.pos + Vec3::Y * 1.4, Vec3::NEG_Y, 0.9, seed + 11);
-            self.add_cue("wyvern_rear_roar", 1.15, "wyvern");
-            self.add_cue("wyvern_wing_downbeat", 0.85, "wyvern");
-            self.trauma = (self.trauma + 0.42).min(1.0);
-            self.flash_extra = 0.35;
-            self.flash_pos = y_mouth;
-            self.events.push(format!("{:.2}s Wyvern_Roar_WingFlare unleashed", self.vclock));
+        // ---- Parry deflect resolution (timed to the exact live claw/bite impact frame) ----
+        let mut parried_now = false;
+        if let Some(pseq) = self.w_brain.parry_seq {
+            if pseq == y_seq && matches!(act, YAct::Claw | YAct::Bite) && yt >= self.w_brain.parry_impact_t && dist < 5.6 {
+                let blade_mid = sword_base.lerp(sword_tip, 0.55);
+                let claw_hit = if act == YAct::Bite { y_mouth } else { y_claw_r };
+                let clash = blade_mid.lerp(claw_hit, 0.25);
+                let clash = Vec3::new(clash.x, clash.y.clamp(0.95, 1.75), clash.z);
+                self.parry_clash_pos = Some(clash);
+                self.parry_vtime = self.vclock;
+                self.add_burst(FxKind::ParryBurst, clash, (claw_hit - sword_tip).normalize_or_zero(), 1.25, seed + 65);
+                self.add_cue("parry_clang", 1.20, "impact");
+                self.add_cue("wyvern_poise_break_roar", 1.0, "wyvern");
+                self.trigger_hitstop(0.065);
+                self.trauma = (self.trauma + 0.55).min(1.0);
+                self.flash_extra = 1.0;
+                self.flash_pos = clash;
+                self.w_brain.parry_seq = None;
+                self.w_brain.n_parries += 1;
+                self.events.push(format!(
+                    "{:.2}s Golden Parry Deflect clash (65ms hit-stop) -> Wyvern stagger",
+                    self.vclock
+                ));
+                self.force_wyvern_stagger(world, "parried strike");
+                parried_now = true;
+            }
         }
 
-        // Phase 2: Wyvern Double-Claw Swipe + Warrior Roll_RM underneath!
-        if ct >= 3.05 && self.flag_once("swipe1_r") {
-            self.add_burst(FxKind::DustBig, Vec3::new(y_claw_r.x, 0.08, y_claw_r.z), Vec3::Y, 0.95, seed + 20);
-            self.add_cue("wyvern_claw_slam", 1.0, "wyvern");
-            self.add_cue("dodge_roll_fwd", 0.9, "warrior");
-            self.trauma = (self.trauma + 0.25).min(1.0);
-            self.events.push(format!("{:.2}s Wyvern claw #1 swipe / Warrior Roll_RM dive", self.vclock));
-        }
-        if ct >= 3.72 && self.flag_once("swipe1_l") {
-            self.add_burst(FxKind::DustBig, Vec3::new(y_claw_l.x, 0.08, y_claw_l.z), Vec3::Y, 1.0, seed + 21);
-            self.add_cue("wyvern_claw_rend", 1.0, "wyvern");
-            self.trauma = (self.trauma + 0.24).min(1.0);
+        // ---- Wyvern live action FX events ----
+        if !parried_now {
+            match act {
+                YAct::Roar => {
+                    if !self.y_brain.ev[0] && yt >= 0.72 {
+                        self.y_brain.ev[0] = true;
+                        let dir = (self.w.root_world.pos - y_mouth).normalize_or_zero();
+                        self.add_burst(FxKind::RoarMotes, y_mouth, dir, 1.15, seed + 10);
+                        self.add_burst(FxKind::WingGust, self.y.root_world.pos + Vec3::Y * 1.4, Vec3::NEG_Y, 0.95, seed + 11);
+                        self.add_cue("wyvern_rear_roar", 1.15, "wyvern");
+                        self.add_cue("wyvern_wing_downbeat", 0.85, "wyvern");
+                        self.trauma = (self.trauma + 0.42).min(1.0);
+                        self.flash_extra = 0.35;
+                        self.flash_pos = y_mouth;
+                        self.events.push(format!("{:.2}s Wyvern_Roar_WingFlare unleashed", self.vclock));
+                    }
+                    if !self.y_brain.ev[1] && yt >= 1.56 {
+                        self.y_brain.ev[1] = true;
+                        let gp = Vec3::new((y_claw_l.x + y_claw_r.x) * 0.5, 0.08, (y_claw_l.z + y_claw_r.z) * 0.5);
+                        self.add_burst(FxKind::DustBig, gp, Vec3::Y, 1.0, seed + 12);
+                        self.add_cue("wyvern_claw_slam", 1.0, "wyvern");
+                        self.trauma = (self.trauma + 0.24).min(1.0);
+                        self.events.push(format!("{:.2}s Wyvern heavy forepaw slam (-0.7 m forward lunge)", self.vclock));
+                    }
+                }
+                YAct::Claw => {
+                    if !self.y_brain.ev[0] && yt >= 0.46 {
+                        self.y_brain.ev[0] = true;
+                        self.add_burst(FxKind::DustBig, Vec3::new(y_claw_r.x, 0.08, y_claw_r.z), Vec3::Y, 0.95, seed + 20);
+                        self.add_cue("wyvern_claw_slam", 1.0, "wyvern");
+                        self.trauma = (self.trauma + 0.22).min(1.0);
+                    }
+                    if !self.y_brain.ev[1] && yt >= 0.98 {
+                        self.y_brain.ev[1] = true;
+                        self.add_burst(FxKind::DustBig, Vec3::new(y_claw_l.x, 0.08, y_claw_l.z), Vec3::Y, 1.0, seed + 21);
+                        self.add_cue("wyvern_claw_rend", 1.0, "wyvern");
+                        self.trauma = (self.trauma + 0.22).min(1.0);
+                    }
+                }
+                YAct::Bite => {
+                    if !self.y_brain.ev[0] && yt >= 0.40 {
+                        self.y_brain.ev[0] = true;
+                        self.add_burst(FxKind::WingGust, self.y.root_world.pos + Vec3::Y * 1.1, Vec3::NEG_Y, 0.95, seed + 33);
+                        self.add_cue("wyvern_wing_downbeat", 0.9, "wyvern");
+                        self.add_cue("wyvern_pounce_launch", 0.85, "wyvern");
+                        self.events.push(format!("{:.2}s Wyvern_Bite_Lunge serpentine snap launch (2.6 m)", self.vclock));
+                    }
+                    if !self.y_brain.ev[1] && yt >= 0.68 {
+                        self.y_brain.ev[1] = true;
+                        self.add_burst(FxKind::DustSmall, y_mouth, Vec3::NEG_Y, 0.7, seed + 34);
+                        self.add_cue("wyvern_bite_snap", 1.05, "wyvern");
+                        self.trauma = (self.trauma + 0.16).min(1.0);
+                    }
+                }
+                YAct::Backstep => {
+                    if !self.y_brain.ev[0] && yt >= 0.34 {
+                        self.y_brain.ev[0] = true;
+                        let gust_p = self.y.root_world.pos + Vec3::Y * 1.25;
+                        self.add_burst(FxKind::WingGust, gust_p, Vec3::new(0.0, 0.25, 1.0), 1.15, seed + 44);
+                        self.add_cue("wyvern_backstep_gust", 1.1, "wyvern");
+                        self.add_cue("wyvern_wing_downbeat", 1.0, "wyvern");
+                    }
+                    if !self.y_brain.ev[1] && yt >= 1.08 {
+                        self.y_brain.ev[1] = true;
+                        let gp = Vec3::new((y_claw_l.x + y_claw_r.x) * 0.5, 0.08, (y_claw_l.z + y_claw_r.z) * 0.5);
+                        self.add_burst(FxKind::DustBig, gp, Vec3::Y, 0.95, seed + 45);
+                        self.add_cue("wyvern_pounce_land", 0.75, "wyvern");
+                        self.trauma = (self.trauma + 0.28).min(1.0);
+                        self.events.push(format!("{:.2}s Wyvern_Backstep_WingDash deep landing slide", self.vclock));
+                    }
+                }
+                YAct::Pounce => {
+                    if !self.y_brain.ev[0] && yt >= 0.50 {
+                        self.y_brain.ev[0] = true;
+                        self.add_burst(FxKind::WingGust, self.y.root_world.pos + Vec3::Y * 1.2, Vec3::NEG_Y, 1.2, seed + 50);
+                        self.add_cue("wyvern_wing_downbeat", 1.1, "wyvern");
+                        self.add_cue("wyvern_pounce_launch", 1.0, "wyvern");
+                        self.events.push(format!("{:.2}s Wyvern_WingPounce_Leap airborne launch", self.vclock));
+                    }
+                    if !self.y_brain.ev[1] && yt >= 1.54 {
+                        self.y_brain.ev[1] = true;
+                        let gp = Vec3::new((y_claw_r.x + y_claw_l.x) * 0.5, 0.08, (y_claw_r.z + y_claw_l.z) * 0.5);
+                        self.add_burst(FxKind::SlamImpact, gp, Vec3::Y, 1.25, seed + 55);
+                        self.add_burst(FxKind::DustBig, gp, Vec3::Y, 1.35, seed + 56);
+                        self.add_cue("wyvern_pounce_land", 1.15, "wyvern");
+                        self.trauma = 0.95;
+                        self.flash_extra = 0.45;
+                        self.flash_pos = gp + Vec3::Y * 0.6;
+                        self.events.push(format!("{:.2}s Wyvern_WingPounce_Leap shockwave landing", self.vclock));
+                    }
+                }
+                YAct::Stagger => {
+                    if !self.y_brain.ev[0] && yt >= 0.12 {
+                        self.y_brain.ev[0] = true;
+                        self.add_cue("wyvern_stagger_recover", 0.8, "wyvern");
+                    }
+                }
+                _ => {}
+            }
         }
 
-        // Phase 3a: Warrior Cleave #1 (`Sword_Attack_RM`) + 55 ms hit-stop!
-        if ct >= 5.56 && self.flag_once("cleave1_whoosh") {
-            self.add_cue("greatsword_swing_heavy", 1.0, "warrior");
-        }
-        if ct >= 5.68 && self.flag_once("cleave1_hit") {
-            let impact = sword_tip.lerp(y_chest, 0.42);
-            self.add_burst(FxKind::SparksHeavy, impact, (impact - y_chest).normalize_or_zero(), 1.15, seed + 30);
-            self.add_cue("hit_heavy_armor_1", 1.05, "impact");
-            self.trigger_hitstop(0.055);
-            self.trauma = (self.trauma + 0.36).min(1.0);
-            self.flash_extra = 0.65;
-            self.flash_pos = impact;
-            self.events.push(format!("{:.2}s Warrior Sword_Attack_RM cleave #1 hit (55ms hit-stop)", self.vclock));
-        }
-
-        // Phase 3b: Warrior Cleave #2 (`Sword_Attack_RM`) + 55 ms hit-stop -> staggers Wyvern!
-        if ct >= 7.74 && self.flag_once("cleave2_whoosh") {
-            self.add_cue("greatsword_backhand", 1.05, "warrior");
-        }
-        if ct >= 7.88 && self.flag_once("cleave2_hit") {
-            let impact = sword_tip.lerp(y_chest, 0.45);
-            let impact = Vec3::new(impact.x, impact.y.max(0.85), impact.z);
-            self.cleave_impact_pos = Some(impact);
-            self.cleave_impact_vtime = self.vclock;
-            self.add_burst(FxKind::SlamImpact, impact, Vec3::Y, 1.0, seed + 40);
-            self.add_burst(FxKind::SparksHeavy, impact, (impact - y_chest).normalize_or_zero(), 1.35, seed + 41);
-            self.add_cue("lions_claw_impact_boom", 1.05, "impact");
-            self.add_cue("wyvern_poise_break_roar", 0.95, "wyvern");
-            self.trigger_hitstop(0.055);
-            self.trauma = (self.trauma + 0.52).min(1.0);
-            self.flash_extra = 0.80;
-            self.flash_pos = impact;
-            self.events.push(format!("{:.2}s Warrior Sword_Attack_RM cleave #2 staggers Wyvern (55ms hit-stop)", self.vclock));
-        }
-
-        // Phase 4: Wyvern Airborne Wing-Pounce Leap & Thunderous Shockwave Landing!
-        if ct >= 10.42 && self.flag_once("pounce_launch") {
-            self.add_burst(FxKind::WingGust, self.y.root_world.pos + Vec3::Y * 1.2, Vec3::NEG_Y, 1.2, seed + 50);
-            self.add_cue("wyvern_wing_downbeat", 1.1, "wyvern");
-            self.add_cue("wyvern_pounce_launch", 1.0, "wyvern");
-            self.events.push(format!("{:.2}s Wyvern_WingPounce_Leap airborne launch", self.vclock));
-        }
-        if ct >= 10.70 && self.flag_once("pounce_dodge") {
-            self.add_cue("dodge_roll_side", 0.9, "warrior");
-        }
-        if ct >= 11.35 && self.flag_once("pounce_land") {
-            let gp = Vec3::new(y_claw_r.x * 0.5 + y_claw_l.x * 0.5, 0.08, y_claw_r.z * 0.5 + y_claw_l.z * 0.5);
-            self.pounce_land_vtime = self.vclock;
-            self.add_burst(FxKind::SlamImpact, gp, Vec3::Y, 1.25, seed + 55);
-            self.add_burst(FxKind::DustBig, gp, Vec3::Y, 1.35, seed + 56);
-            self.add_cue("wyvern_pounce_land", 1.15, "wyvern");
-            self.trauma = 0.95;
-            self.flash_extra = 0.45;
-            self.flash_pos = gp + Vec3::Y * 0.6;
-            self.events.push(format!("{:.2}s Wyvern_WingPounce_Leap shockwave landing", self.vclock));
-        }
-
-        // Phase 5: Wyvern Swipe vs Warrior Blinding Golden Parry Deflect + 65 ms hit-stop!
-        if ct >= 13.30 && self.flag_once("parry_ready") {
-            self.add_cue("parry_ready", 0.9, "warrior");
-            self.add_cue("wyvern_claw_slam", 0.95, "wyvern");
-        }
-        if ct >= 13.52 && self.flag_once("parry_clang") {
-            let (sword_base, sword_tip_p) = sword_blade_endpoints(world, &self.w);
-            let blade_mid = sword_base.lerp(sword_tip_p, 0.55);
-            let clash = blade_mid.lerp(y_claw_r, 0.25);
-            let clash = Vec3::new(clash.x, clash.y.clamp(0.95, 1.55), clash.z);
-            self.parry_clash_pos = Some(clash);
-            self.parry_vtime = self.vclock;
-            self.add_burst(FxKind::ParryBurst, clash, (y_claw_r - sword_tip).normalize_or_zero(), 1.25, seed + 65);
-            self.add_cue("parry_clang", 1.20, "impact");
-            self.add_cue("wyvern_poise_break_roar", 1.0, "wyvern");
-            self.trigger_hitstop(0.065);
-            self.trauma = (self.trauma + 0.55).min(1.0);
-            self.flash_extra = 1.0;
-            self.flash_pos = clash;
-            self.events.push(format!("{:.2}s Golden Parry Deflect clash (65ms hit-stop) -> Wyvern stagger", self.vclock));
-        }
-
-        // Phase 6: Decisive Heavy Cleave into Staggered Boss + Heroic Finale!
-        if ct >= 17.30 && self.flag_once("final_whoosh") {
-            self.add_cue("greatsword_swing_heavy", 1.1, "warrior");
-        }
-        if ct >= 17.44 && self.flag_once("final_cleave_hit") {
-            let impact = sword_tip.lerp(y_chest, 0.40);
-            self.add_burst(FxKind::Pierce, impact, (impact - y_chest).normalize_or_zero(), 1.30, seed + 75);
-            self.add_burst(FxKind::SparksHeavy, impact, Vec3::Y, 1.20, seed + 76);
-            self.add_cue("riposte_pierce_impact", 1.15, "impact");
-            self.add_cue("wyvern_stagger_recover", 0.9, "wyvern");
-            self.trigger_hitstop(0.060);
-            self.trauma = (self.trauma + 0.48).min(1.0);
-            self.flash_extra = 0.85;
-            self.flash_pos = impact;
-            self.events.push(format!("{:.2}s Decisive Sword_Attack_RM heavy cleave finale (60ms hit-stop)", self.vclock));
-        }
-        if ct >= 19.35 && self.flag_once("finale_roar") {
-            self.add_burst(FxKind::RoarMotes, y_mouth, (self.w.root_world.pos - y_mouth).normalize_or_zero(), 0.9, seed + 85);
-            self.add_cue("wyvern_rear_roar", 0.85, "wyvern");
+        // ---- Warrior greatsword swing events & REAL physical blade-vs-torso hit detection ----
+        if self.w.clip_name == "Sword_Attack_RM" {
+            if !self.w_brain.ev[0] && self.w.clip_time_s >= 0.34 {
+                self.w_brain.ev[0] = true;
+                let tag = if self.w_brain.n_attacks % 2 == 0 { "greatsword_backhand" } else { "greatsword_swing_heavy" };
+                self.add_cue(tag, 1.0, "warrior");
+            }
+            if self.w.clip_time_s >= 0.40 && self.w.clip_time_s <= 0.86 && !self.w_brain.swing_connect {
+                let d = segment_segment_dist(sword_base, sword_tip, y_pelvis, y_chest);
+                self.w_brain.min_swing_dist = self.w_brain.min_swing_dist.min(d);
+                if d < 1.15 {
+                    self.w_brain.swing_connect = true;
+                    self.w_brain.n_hits += 1;
+                    let hit_n = self.w_brain.n_hits;
+                    let impact = sword_tip.lerp(y_chest, 0.45);
+                    let impact = Vec3::new(impact.x, impact.y.clamp(0.85, 1.85), impact.z);
+                    self.cleave_impact_pos = Some(impact);
+                    self.cleave_impact_vtime = self.vclock;
+                    if hit_n % 2 == 0 {
+                        self.add_burst(FxKind::SlamImpact, impact, Vec3::Y, 1.0, seed + 40);
+                        self.add_burst(FxKind::SparksHeavy, impact, (impact - y_chest).normalize_or_zero(), 1.35, seed + 41);
+                        self.add_cue("lions_claw_impact_boom", 1.05, "impact");
+                        self.add_cue("wyvern_poise_break_roar", 0.95, "wyvern");
+                    } else {
+                        self.add_burst(FxKind::SparksHeavy, impact, (impact - y_chest).normalize_or_zero(), 1.15, seed + 30);
+                        self.add_cue("hit_heavy_armor_1", 1.05, "impact");
+                    }
+                    self.trigger_hitstop(0.055);
+                    self.trauma = (self.trauma + 0.38).min(1.0);
+                    self.flash_extra = 0.72;
+                    self.flash_pos = impact;
+                    self.events.push(format!(
+                        "{:.2}s Warrior Sword_Attack_RM blade HIT #{} (55ms hit-stop, blade-torso {:.2}m)",
+                        self.vclock, hit_n, d
+                    ));
+                    self.y_brain.poise -= 55.0;
+                    if self.y_brain.poise <= 0.0 {
+                        self.add_burst(FxKind::Pierce, impact, (impact - y_chest).normalize_or_zero(), 1.25, seed + 76);
+                        self.add_cue("riposte_pierce_impact", 1.0, "impact");
+                        self.force_wyvern_stagger(world, "greatsword poise break");
+                    }
+                }
+            }
+            if !self.w_brain.ev[1] && self.w.clip_time_s > 0.86 && !self.w_brain.swing_connect {
+                self.w_brain.ev[1] = true;
+                self.w_brain.n_misses += 1;
+                self.events.push(format!("{:.2}s Warrior Sword_Attack_RM MISSED (blade missed Wyvern torso)", self.vclock));
+            }
         }
     }
 
@@ -2960,9 +3938,6 @@ impl Sim {
         let colliders = cloak_colliders(&world.w_skel, &self.w.pose, &self.w.root_world, rolling);
         let _ = self.cloak_cloth.set_pin_targets(self.cloak, &pins);
         let _ = self.cloak_cloth.set_garment_colliders(self.cloak, Some(colliders.clone()));
-        // Gentle 1.6-2.2 m/s ambient swirling breeze; during rapid somersault rolls and deep lunging
-        // cleaves add a clean rearward aerodynamic slipstream so the mantle streams behind his
-        // backplate instead of dropping forward under a bent-over torso.
         let back = self.w.root_world.rot * Vec3::Z;
         let roll_slip = if rolling {
             back * 2.8
@@ -2985,7 +3960,6 @@ impl Sim {
         }
         self.cloak_colliders = colliders;
         if let Some(pos) = self.cloak_cloth.positions(self.cloak) {
-            // Measure cloak natural drape angle from vertical (-Y) for audit verification!
             let top_mid = pos[CLOAK_COLS / 2];
             let hem_mid = pos[(CLOAK_ROWS - 1) * CLOAK_COLS + CLOAK_COLS / 2];
             let v = hem_mid - top_mid;
@@ -3033,14 +4007,14 @@ impl Sim {
         let sword_boost = if self.w.clip_name == "Sword_Attack_RM" { 1.25 } else { 0.35 };
         self.tr_sword.push_frame(base, tip, now, TICK_DT, sword_boost);
 
-        let yg = fk_globals(&world.y_skel, &self.y.pose.locals);
+        let yg = fk_globals(&world.y_skel, &self.y.render_pose.locals);
         let claw_pts = |side: &str| -> (Vec3, Vec3) {
             let toe = joint_pos_world(&world.y_skel, &yg, &self.y.root_world, &format!("toe_front_{side}")).unwrap_or(self.y.root_world.pos);
             let claw = joint_pos_world(&world.y_skel, &yg, &self.y.root_world, &format!("claw_front_{side}")).unwrap_or(toe + Vec3::NEG_Z * 0.2);
             let dir = (claw - toe).normalize_or_zero();
             (toe.lerp(claw, 0.35), claw + dir * 0.32)
         };
-        let claw_boost = if self.y.clip_name == "Wyvern_DoubleClaw_Swipe" { 1.2 } else { 0.4 };
+        let claw_boost = if self.y_brain.action.is_attack() { 1.2 } else { 0.4 };
         let (rb, rt) = claw_pts("r");
         let (lb, lt) = claw_pts("l");
         self.tr_claw_r.push_frame(rb, rt, now, TICK_DT, claw_boost);
@@ -3060,6 +4034,24 @@ impl Sim {
         out
     }
 }
+
+fn point_segment_dist(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    let t = if len2 > 1e-8 { ((p - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    (a + ab * t - p).length()
+}
+
+fn segment_segment_dist(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> f32 {
+    let mut d = f32::INFINITY;
+    for k in 0..=10 {
+        let t = k as f32 / 10.0;
+        let p = a0.lerp(a1, t);
+        d = d.min(point_segment_dist(p, b0, b1));
+    }
+    d
+}
+
 
 // ---------------------------------------------------------------------------
 // Stateless Procedural Particle Effects (Braziers, Embers, Sparks, Parry, Dust)
@@ -3641,44 +4633,6 @@ fn shake_camera(cam: Camera, trauma: f32, t: f32) -> Camera {
     out
 }
 
-/// Relative cinematic orbit keyframe anchored to the live Warrior-Wyvern duel axis.
-struct RelCamKey {
-    t: f32,
-    /// Angle (deg) around the midpoint relative to the Wyvern->Warrior vector (`0` = behind Warrior, `90` = right side profile).
-    orbit_deg: f32,
-    dist_m: f32,
-    eye_y: f32,
-    tgt_y: f32,
-    /// 0.0 = Warrior, 0.5 = midpoint, 1.0 = Wyvern.
-    focus_wyvern: f32,
-    fov_deg: f32,
-}
-
-const REL_CAM_KEYS: &[RelCamKey] = &[
-    // Phase 1: Grand opening standoff sweep -> dramatic low angle on Wyvern roar
-    RelCamKey { t: 0.00, orbit_deg: 34.0,  dist_m: 11.4, eye_y: 3.10, tgt_y: 1.85, focus_wyvern: 0.52, fov_deg: 50.0 },
-    RelCamKey { t: 1.55, orbit_deg: 54.0,  dist_m: 8.6,  eye_y: 2.05, tgt_y: 2.35, focus_wyvern: 0.62, fov_deg: 46.0 },
-    RelCamKey { t: 2.40, orbit_deg: 72.0,  dist_m: 7.4,  eye_y: 1.70, tgt_y: 1.75, focus_wyvern: 0.50, fov_deg: 46.0 },
-    // Phase 2: Low kinetic side-profile tracking Roll_RM underneath DoubleClaw_Swipe
-    RelCamKey { t: 3.45, orbit_deg: 88.0,  dist_m: 6.8,  eye_y: 1.08, tgt_y: 1.25, focus_wyvern: 0.42, fov_deg: 48.0 },
-    RelCamKey { t: 4.80, orbit_deg: 68.0,  dist_m: 6.4,  eye_y: 1.55, tgt_y: 1.35, focus_wyvern: 0.45, fov_deg: 46.0 },
-    // Phase 3: Tight hero-action angles on Warrior's double Sword_Attack_RM cleaves
-    RelCamKey { t: 5.75, orbit_deg: 46.0,  dist_m: 5.9,  eye_y: 1.48, tgt_y: 1.35, focus_wyvern: 0.44, fov_deg: 45.0 },
-    RelCamKey { t: 6.90, orbit_deg: -38.0, dist_m: 6.3,  eye_y: 1.72, tgt_y: 1.40, focus_wyvern: 0.46, fov_deg: 46.0 },
-    RelCamKey { t: 7.95, orbit_deg: -62.0, dist_m: 6.4,  eye_y: 1.32, tgt_y: 1.45, focus_wyvern: 0.52, fov_deg: 46.0 },
-    // Phase 4: Wide dramatic low-up shot capturing Wyvern's airborne WingPounce_Leap & Warrior roll!
-    RelCamKey { t: 9.80, orbit_deg: -76.0, dist_m: 8.2,  eye_y: 1.45, tgt_y: 1.95, focus_wyvern: 0.55, fov_deg: 50.0 },
-    RelCamKey { t: 11.05, orbit_deg: -88.0, dist_m: 9.4, eye_y: 1.28, tgt_y: 2.30, focus_wyvern: 0.58, fov_deg: 52.0 },
-    RelCamKey { t: 12.15, orbit_deg: -64.0, dist_m: 7.4, eye_y: 1.65, tgt_y: 1.55, focus_wyvern: 0.48, fov_deg: 48.0 },
-    // Phase 5: Crisp 3/4 side profile on the blinding Golden Parry Deflect!
-    RelCamKey { t: 13.55, orbit_deg: 82.0,  dist_m: 6.9,  eye_y: 1.62, tgt_y: 1.48, focus_wyvern: 0.48, fov_deg: 44.0 },
-    RelCamKey { t: 15.00, orbit_deg: 52.0,  dist_m: 6.8,  eye_y: 1.78, tgt_y: 1.50, focus_wyvern: 0.50, fov_deg: 46.0 },
-    // Phase 6: Over-the-shoulder cloak view on decisive cleave -> sweeping heroic dark-fantasy orbit finale!
-    RelCamKey { t: 17.45, orbit_deg: -28.0, dist_m: 6.1,  eye_y: 1.75, tgt_y: 1.40, focus_wyvern: 0.46, fov_deg: 45.0 },
-    RelCamKey { t: 18.80, orbit_deg: 32.0,  dist_m: 8.2,  eye_y: 2.10, tgt_y: 1.75, focus_wyvern: 0.52, fov_deg: 46.0 },
-    RelCamKey { t: 20.00, orbit_deg: 78.0,  dist_m: 10.2, eye_y: 2.55, tgt_y: 1.95, focus_wyvern: 0.54, fov_deg: 47.0 },
-];
-
 struct CameraSmoother {
     eye: Vec3,
     target: Vec3,
@@ -3692,39 +4646,31 @@ impl CameraSmoother {
     }
 
     fn eval_target(sim: &Sim, t: f32) -> (Vec3, Vec3, f32) {
-        let keys = REL_CAM_KEYS;
-        let t = t.clamp(keys[0].t, keys[keys.len() - 1].t);
-        let mut i = 0usize;
-        while i + 2 < keys.len() && t > keys[i + 1].t {
-            i += 1;
-        }
-        let k0 = &keys[i];
-        let k1 = &keys[i + 1];
-        let u = smoothstep01((t - k0.t) / (k1.t - k0.t).max(1e-5));
-        let lerp = |a: f32, b: f32| a + (b - a) * u;
-        let orbit = lerp(k0.orbit_deg, k1.orbit_deg).to_radians();
-        let dist = lerp(k0.dist_m, k1.dist_m);
-        let eye_y = lerp(k0.eye_y, k1.eye_y);
-        let tgt_y = lerp(k0.tgt_y, k1.tgt_y);
-        let focus_y = lerp(k0.focus_wyvern, k1.focus_wyvern);
-        let fov = lerp(k0.fov_deg, k1.fov_deg);
-
         let wp = sim.w.root_world.pos;
         let yp = sim.y.root_world.pos;
-        let axis = Vec3::new(wp.x - yp.x, 0.0, wp.z - yp.z);
-        let axis_dir = if axis.length_squared() > 1e-4 { axis.normalize() } else { Vec3::Z };
-        let mid = wp.lerp(yp, focus_y);
-        let offset = Quat::from_rotation_y(orbit) * (axis_dir * dist);
+        let sep = Vec2::new(wp.x - yp.x, wp.z - yp.z).length();
+        let mid = wp.lerp(yp, 0.50);
+        // Smooth slow cinematic pendulum orbit around the live midpoint, always framing both combatants.
+        let orbit = (0.34 * t + 0.55).sin() * 56.0f32.to_radians()
+            + (0.17 * t + 1.10).sin() * 14.0f32.to_radians()
+            + 0.52;
+        // Keep the orbit distance strictly in the 9.5..11.5 m showcase band, widening gently with spacing.
+        let dist = (9.7 + 0.17 * sep.clamp(0.0, 10.5)).clamp(9.5, 11.5);
+        // Follow the Wyvern's real vertical leap (pelvis world height above grounded stand).
+        let lev = (sim.fluid.pelvis_world_y - 0.95).clamp(0.0, 1.8);
+        let eye_y = 2.55 + 0.62 * lev + 0.18 * (0.31 * t + 0.4).sin();
+        let tgt_y = 1.55 + 0.55 * lev;
+        let offset = Vec3::new(orbit.cos(), 0.0, orbit.sin()) * dist;
         let mut eye = Vec3::new(mid.x + offset.x, eye_y, mid.z + offset.z);
         // Keep camera safely inside the sanctuary columns.
         let eh = Vec2::new(eye.x, eye.z);
-        if eh.length() > 21.5 {
-            let c = eh.normalize() * 21.5;
+        if eh.length() > 21.0 {
+            let c = eh.normalize() * 21.0;
             eye.x = c.x;
             eye.z = c.y;
         }
         let target = Vec3::new(mid.x, tgt_y, mid.z);
-        (eye, target, fov)
+        (eye, target, 49.5 + 2.0 * lev.min(1.0))
     }
 
     fn update(&mut self, sim: &Sim, t: f32, dt: f32) -> Camera {
@@ -3735,7 +4681,7 @@ impl CameraSmoother {
             self.fov_deg = raw_fov;
             self.initialized = true;
         } else {
-            let alpha = 1.0 - (-dt * 4.2).exp();
+            let alpha = 1.0 - (-dt * 3.6).exp();
             self.eye = self.eye.lerp(raw_eye, alpha);
             self.target = self.target.lerp(raw_tgt, alpha);
             self.fov_deg += (raw_fov - self.fov_deg) * alpha;
@@ -3817,14 +4763,27 @@ const STILL_TAGS: [&str; 8] = [
 
 fn should_capture(tag: &str, sim: &Sim) -> bool {
     match tag {
-        "01_arena_standoff" => sim.cclock >= 0.65,
-        "02_closeup_hands_greatsword" => sim.cclock >= 2.05,
-        "03_wyvern_roar_wing_flare" => sim.cclock >= 1.72,
-        "04_dodge_roll_under_claws" => sim.cclock >= 3.45,
-        "05_lions_claw_mid_flip" => sim.cclock >= 5.66,
-        "06_lions_claw_impact_hitstop" => sim.cleave_impact_pos.is_some() && sim.vclock >= sim.cleave_impact_vtime + 0.03,
-        "07_parry_deflect_clash" => sim.parry_clash_pos.is_some() && sim.vclock >= sim.parry_vtime + 0.03,
-        "08_riposte_and_cloak_back" => sim.cclock >= 18.60,
+        "01_arena_standoff" => sim.cclock >= 0.70,
+        "02_closeup_hands_greatsword" => sim.cclock >= 2.20,
+        "03_wyvern_roar_wing_flare" => {
+            sim.y_brain.action == YAct::Roar && sim.y.clip_time_s >= 0.98 && sim.y.clip_time_s <= 1.40
+        }
+        "04_dodge_roll_under_claws" => {
+            sim.w.clip_name.starts_with("Roll")
+                && sim.y_brain.action == YAct::Claw
+                && sim.y.clip_time_s >= 0.38
+                && sim.y.clip_time_s <= 1.10
+        }
+        "05_lions_claw_mid_flip" => {
+            sim.w.clip_name == "Sword_Attack_RM" && sim.w.clip_time_s >= 0.32 && sim.w.clip_time_s <= 0.50
+        }
+        "06_lions_claw_impact_hitstop" => {
+            sim.cleave_impact_pos.is_some() && sim.vclock >= sim.cleave_impact_vtime + 0.03
+        }
+        "07_parry_deflect_clash" => {
+            sim.parry_clash_pos.is_some() && sim.vclock >= sim.parry_vtime + 0.03
+        }
+        "08_riposte_and_cloak_back" => sim.cclock >= 18.55,
         _ => false,
     }
 }
@@ -4108,6 +5067,16 @@ fn synth_soundtrack(cues: &[AudioCue], duration: f32, wav_path: &Path) -> Result
             "wyvern_pounce_launch" => {
                 sfx_roar(&mut buf, t, 0.72 * inten, 0.9, 96.0, 126.0, false, seed);
             }
+            "wyvern_bite_snap" => {
+                add_band_noise(&mut buf, t - 0.03, 0.10, 0.78 * inten, 0.2, 2200.0, 1600.0, 380.0, 1.6, &env_arch(1.5), seed);
+                add_saw(&mut buf, t, 0.28, 0.85 * inten, 0.15, 150.0, 62.0, 4, 0.0, 0.0, &|u| (1.0 - u).powf(2.4), seed + 1);
+                sfx_roar(&mut buf, t, 0.36 * inten, 0.42, 120.0, 88.0, false, seed + 2);
+            }
+            "wyvern_backstep_gust" => {
+                add_band_noise(&mut buf, t, 0.55, 0.78 * inten, 0.22, 180.0, 340.0, 95.0, 0.85, &env_arch(1.25), seed);
+                add_saw(&mut buf, t + 0.02, 0.46, 0.85 * inten, 0.1, 84.0, 40.0, 3, 0.0, 0.0, &env_arch(1.4), seed + 1);
+                add_band_noise(&mut buf, t + 0.05, 0.35, 0.32 * inten, 0.15, 1200.0, 900.0, 300.0, 1.2, &env_arch(1.5), seed + 2);
+            }
             "wyvern_pounce_land" => {
                 sfx_impact_boom(&mut buf, t, 1.0 * inten, seed, true);
                 sfx_footstep(&mut buf, t, 0.85 * inten, 0.2, true, seed + 4);
@@ -4262,6 +5231,21 @@ struct VideoReport {
     warrior_max_ground_lift_mm: f32,
     wyvern_max_ground_lift_mm: f32,
     min_separation_m: f32,
+    y_dist_m: f32,
+    w_dist_m: f32,
+    y_backsteps: u32,
+    y_claw: u32,
+    y_bite: u32,
+    y_pounces: u32,
+    y_roars: u32,
+    y_staggers: u32,
+    w_rolls: u32,
+    w_parries: u32,
+    w_attacks: u32,
+    w_hits: u32,
+    w_misses: u32,
+    head_max_step_deg: f32,
+    head_osc_reversals: u32,
 }
 
 fn run_video(world: &mut World) -> Result<VideoReport, String> {
@@ -4349,6 +5333,9 @@ fn run_video(world: &mut World) -> Result<VideoReport, String> {
     }
     let _ = std::fs::remove_file(&tmp_mp4);
 
+    print_sim_metrics(&sim, "video");
+    validate_sim_invariants(&sim)?;
+
     let free_verts = (CLOAK_ROWS - 1) * CLOAK_COLS;
     Ok(VideoReport {
         audio_cues: sim.cues.clone(),
@@ -4375,6 +5362,21 @@ fn run_video(world: &mut World) -> Result<VideoReport, String> {
         warrior_max_ground_lift_mm: sim.w.max_ground_lift_mm,
         wyvern_max_ground_lift_mm: sim.y.max_ground_lift_mm,
         min_separation_m: sim.min_separation_m,
+        y_dist_m: sim.y_dist_m,
+        w_dist_m: sim.w_dist_m,
+        y_backsteps: sim.y_brain.n_backstep,
+        y_claw: sim.y_brain.n_claw,
+        y_bite: sim.y_brain.n_bite,
+        y_pounces: sim.y_brain.n_pounce,
+        y_roars: sim.y_brain.n_roar,
+        y_staggers: sim.y_brain.n_stagger,
+        w_rolls: sim.w_brain.n_rolls,
+        w_parries: sim.w_brain.n_parries,
+        w_attacks: sim.w_brain.n_attacks,
+        w_hits: sim.w_brain.n_hits,
+        w_misses: sim.w_brain.n_misses,
+        head_max_step_deg: sim.fluid.head_max_step_deg,
+        head_osc_reversals: sim.fluid.head_osc_reversals,
     })
 }
 
@@ -4402,7 +5404,7 @@ fn write_telemetry(
 ) -> Result<(), String> {
     let mut j = String::with_capacity(4096);
     let _ = writeln!(j, "{{");
-    let _ = writeln!(j, "  \"showcase\": \"W8-2B Fluid Real-Mocap Boss Duel (Ashen Vanguard vs Abyssal Stag-Wyvern)\",");
+    let _ = writeln!(j, "  \"showcase\": \"W8-4C Athletic Fluid Dragon Boss Duel (Autonomous Reactive AI, Matte Organic PBR, Zero Head-Shake)\",");
     let _ = writeln!(
         j,
         "  \"duration_s\": {:.1}, \"fps\": {}, \"frames\": {}, \"video_size\": [{}, {}], \"stills_size\": [{}, {}],",
@@ -4442,6 +5444,12 @@ fn write_telemetry(
         );
         let _ = writeln!(
             j,
+            "  \"combat_ai\": {{\"driver\": \"autonomous_reactive_state_machines\", \"wyvern_total_distance_m\": {:.2}, \"warrior_total_distance_m\": {:.2}, \"wyvern_backsteps\": {}, \"wyvern_claw_lunges\": {}, \"wyvern_bite_lunges\": {}, \"wyvern_pounces\": {}, \"wyvern_roars\": {}, \"wyvern_staggers\": {}, \"warrior_roll_dodges\": {}, \"warrior_parries\": {}, \"warrior_sword_attacks\": {}, \"warrior_sword_hits\": {}, \"warrior_sword_misses\": {}, \"wyvern_head_max_frame_delta_deg\": {:.3}, \"wyvern_head_oscillation_reversals\": {}}},",
+            v.y_dist_m, v.w_dist_m, v.y_backsteps, v.y_claw, v.y_bite, v.y_pounces, v.y_roars, v.y_staggers,
+            v.w_rolls, v.w_parries, v.w_attacks, v.w_hits, v.w_misses, v.head_max_step_deg, v.head_osc_reversals
+        );
+        let _ = writeln!(
+            j,
             "  \"audio\": {{\"wav\": \"{}/boss_duel_audio.wav\", \"sample_rate\": 48000, \"channels\": 2, \"duration_s\": {:.2}, \"peak\": {:.4}, \"rms\": {:.4}, \"cue_count\": {}}},",
             OUT_DIR, DURATION, v.audio_peak, v.audio_rms, v.audio_cues.len()
         );
@@ -4471,11 +5479,56 @@ fn write_telemetry(
     Ok(())
 }
 
+fn print_sim_metrics(sim: &Sim, prefix: &str) {
+    let min_swing = if sim.w_brain.min_swing_dist.is_finite() { sim.w_brain.min_swing_dist } else { -1.0 };
+    println!(
+        "[{prefix}] AI METRICS: wyvern_dist={:.2}m warrior_dist={:.2}m | backsteps={} claw_lunges={} bite_lunges={} pounces={} roars={} staggers={} | roll_dodges={} parries={} sword_attacks={} sword_hits={} sword_misses={} min_blade_torso={:.2}m | wyvern_head_max_delta={:.3} deg/frame osc_reversals={} | min_sep={:.2}m hitstops={} cues={}",
+        sim.y_dist_m, sim.w_dist_m, sim.y_brain.n_backstep, sim.y_brain.n_claw, sim.y_brain.n_bite,
+        sim.y_brain.n_pounce, sim.y_brain.n_roar, sim.y_brain.n_stagger,
+        sim.w_brain.n_rolls, sim.w_brain.n_parries, sim.w_brain.n_attacks, sim.w_brain.n_hits, sim.w_brain.n_misses,
+        min_swing, sim.fluid.head_max_step_deg, sim.fluid.head_osc_reversals,
+        sim.min_separation_m, sim.hitstops_triggered, sim.cues.len()
+    );
+}
+
+fn validate_sim_invariants(sim: &Sim) -> Result<(), String> {
+    let mut errs: Vec<String> = Vec::new();
+    if sim.y_dist_m < 18.0 {
+        errs.push(format!("wyvern total distance {:.2} m < 18.0 m", sim.y_dist_m));
+    }
+    if sim.fluid.head_max_step_deg >= 4.5 {
+        errs.push(format!("wyvern head max frame delta {:.3} deg/frame >= 4.5", sim.fluid.head_max_step_deg));
+    }
+    if sim.fluid.head_osc_reversals > 0 {
+        errs.push(format!("wyvern head oscillation reversals {} != 0", sim.fluid.head_osc_reversals));
+    }
+    if sim.w_brain.n_misses > 0 {
+        errs.push(format!("warrior swung at empty air {} time(s)", sim.w_brain.n_misses));
+    }
+    if sim.w_brain.n_hits == 0 {
+        errs.push("warrior landed 0 real sword hits".to_string());
+    }
+    if sim.w_brain.n_parries == 0 {
+        errs.push("warrior timed 0 parries".to_string());
+    }
+    if sim.w_brain.n_rolls == 0 {
+        errs.push("warrior performed 0 evasive rolls".to_string());
+    }
+    if sim.y_brain.n_backstep == 0 {
+        errs.push("wyvern performed 0 defensive backsteps".to_string());
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("AI/motion invariants failed: {}", errs.join("; ")))
+    }
+}
+
 fn run_probe_sim(world: &World) -> Result<(), String> {
     let mut sim = Sim::new(world)?;
-    println!("[probe]   v     c   | warrior clip       t    pos(x,z)        | wyvern clip             t    pos(x,z)        | sep   pelvisY(W,Y)");
+    println!("[probe]   v     c   | warrior clip          t    pos(x,z)        | wyvern clip                 t    pos(x,z)        | sep   pelvisY(W,Y)");
     for step in 0..1210usize {
-        if step % 15 == 0 {
+        if step % 30 == 0 {
             let wp = sim.w.root_world.pos;
             let yp = sim.y.root_world.pos;
             let sep = Vec2::new(wp.x - yp.x, wp.z - yp.z).length();
@@ -4489,13 +5542,18 @@ fn run_probe_sim(world: &World) -> Result<(), String> {
         sim.tick(world);
     }
     println!(
-        "[probe] cloak_pen_max={:.4}mm over1mm={} idle_drape={:.1}deg action_billow={:.1}deg min_sep={:.2}m hitstops={} cues={}",
+        "[probe] cloak_pen_max={:.4}mm over1mm={} idle_drape={:.1}deg action_billow={:.1}deg",
         sim.cloak_pen_max_mm, sim.cloak_pen_over_1mm, sim.cloak_drape_angle_idle_deg,
-        sim.cloak_drape_angle_action_deg, sim.min_separation_m, sim.hitstops_triggered, sim.cues.len()
+        sim.cloak_drape_angle_action_deg
     );
+    println!("[probe] wyvern clips played: {:?}", sim.y.clips_played);
+    println!("[probe] warrior clips played: {:?}", sim.w.clips_played);
     for e in &sim.events {
         println!("  event: {e}");
     }
+    print_sim_metrics(&sim, "probe");
+    validate_sim_invariants(&sim)?;
+    println!("[probe] ALL W8-4C AI/MOTION INVARIANTS PASS");
     Ok(())
 }
 

@@ -15,6 +15,7 @@ pub mod prepass;
 pub mod shadows;
 pub mod shafts;
 pub mod sky;
+pub mod ssr;
 pub mod taa;
 pub mod ui;
 pub mod water;

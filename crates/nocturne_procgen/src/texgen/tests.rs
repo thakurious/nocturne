@@ -160,3 +160,89 @@ fn op_scatter_clusters_heavy_tailed_and_clustered() {
     let drawn: Vec<f32> = f.d.iter().copied().filter(|&v| v > 0.01).collect();
     assert!(!drawn.is_empty());
 }
+
+#[test]
+fn cyber_palette_weathered_textures_and_vivid_neon_signage() {
+    use crate::grammar::presets::cyberpunk_materials;
+    let mats = cyberpunk_materials();
+    // Weathered cyber concrete: wide wet-vs-dry roughness range and high texture contrast.
+    for name in ["cyber_concrete_dark", "cyber_concrete_light", "cyber_sidewalk_concrete"] {
+        let bp = mats.iter().find(|b| b.name == name).expect(name);
+        let set = synthesize_material(bp, 256);
+        let t0 = std::time::Instant::now();
+        let hi = synthesize_material(bp, 512);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(ms < 160.0, "{name} @512 took {ms:.1} ms");
+        let mut rmin = 1.0f32;
+        let mut rmax = 0.0f32;
+        let mut amin = 1.0f32;
+        let mut amax = 0.0f32;
+        let mut lum_sum = 0.0f32;
+        let n = 256usize;
+        for y in 0..n as u32 {
+            for x in 0..n as u32 {
+                let o = set.orm.get(x, y);
+                let r = o[1] as f32 / 255.0;
+                rmin = rmin.min(r);
+                rmax = rmax.max(r);
+                let a = hi.albedo.get(x * 2, y * 2);
+                let lum = (a[0] as f32 + a[1] as f32 + a[2] as f32) / (3.0 * 255.0);
+                amin = amin.min(lum);
+                amax = amax.max(lum);
+                lum_sum += lum;
+            }
+        }
+        let mean = lum_sum / (n * n) as f32;
+        eprintln!(
+            "{name}: rough {rmin:.2}..{rmax:.2}, albedo lum {amin:.2}..{amax:.2} mean {mean:.2}, 512 {ms:.1} ms"
+        );
+        // Final ORM roughness is scaled by 1.34 in the showcase palette tuning.
+        assert!(rmin * 1.34 <= 0.30, "{name}: wet roughness too dry {rmin}");
+        assert!(rmax * 1.34 >= 0.78, "{name}: dry roughness too smooth {rmax}");
+        assert!(amax - amin > 0.28, "{name}: concrete albedo lacks contrast");
+    }
+    // Vivid neon signage: dark metal housing + saturated neon strokes, never pale white panels.
+    for name in [
+        "cyber_neon_magenta",
+        "cyber_neon_cyan",
+        "cyber_neon_amber",
+        "cyber_neon_vermilion",
+    ] {
+        let bp = mats.iter().find(|b| b.name == name).expect(name);
+        let set = synthesize_material(bp, 256);
+        assert!(set.emissive_mask.is_some(), "{name} must emit");
+        let mut dark_frac = 0.0f32;
+        let mut bright_count = 0.0f32;
+        let mut sat_sum = 0.0f32;
+        let n = 256usize;
+        for y in 0..n as u32 {
+            for x in 0..n as u32 {
+                let p = set.albedo.get(x, y);
+                let r = p[0] as f32 / 255.0;
+                let g = p[1] as f32 / 255.0;
+                let b = p[2] as f32 / 255.0;
+                let mx = r.max(g).max(b);
+                let mn = r.min(g).min(b);
+                if mx < 0.16 {
+                    dark_frac += 1.0;
+                } else if mx > 0.75 {
+                    bright_count += 1.0;
+                    sat_sum += (mx - mn) / mx.max(1e-4);
+                }
+            }
+        }
+        let total = (n * n) as f32;
+        dark_frac /= total;
+        let bright_frac = bright_count / total;
+        let avg_sat = sat_sum / bright_count.max(1.0);
+        eprintln!(
+            "{name}: dark housing {:.0}%, bright strokes {:.0}%, stroke saturation {:.2}",
+            dark_frac * 100.0,
+            bright_frac * 100.0,
+            avg_sat
+        );
+        assert!(dark_frac > 0.45, "{name}: housing not dark enough ({dark_frac:.2})");
+        assert!(bright_frac > 0.04, "{name}: no bright neon strokes");
+        assert!(avg_sat > 0.55, "{name}: neon strokes pale/desaturated ({avg_sat:.2})");
+    }
+}

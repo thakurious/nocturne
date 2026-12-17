@@ -78,13 +78,13 @@ fn build_bollard(rule: &StreetFurnitureRule, metallic_style: bool) -> PropKit {
     let metal = rule.metal_mat;
     let accent = rule.emissive_mat;
     if metallic_style {
-        rm.add_bevel_box(metal, Vec3::new(0.0, 0.14, 0.0), Vec3::new(0.22, 0.14, 0.22), 0.04, &Mat4::IDENTITY);
-        rm.add_frustum(metal, Vec3::new(0.0, 0.28, 0.0), 0.17, 0.14, 0.42, 8);
-        rm.add_cyl(metal, Vec3::new(0.0, 0.70, 0.0), 0.15, 0.06, 8);
-        rm.add_cyl(metal, Vec3::new(0.0, 0.76, 0.0), 0.13, 0.16, 8);
-        rm.add_cone(metal, Vec3::new(0.0, 0.92, 0.0), 0.14, 0.10, 8);
-        rm.add_cyl(accent, Vec3::new(0.0, 0.72, 0.0), 0.155, 0.045, 8);
-        rm.add_box(metal, Vec3::new(-0.19, 0.02, -0.19), Vec3::new(0.19, 0.10, 0.19));
+        // Sleek dark-steel cyber bollard with twin glowing LED ring bands.
+        rm.add_cyl(metal, Vec3::new(0.0, 0.0, 0.0), 0.21, 0.12, 8);
+        rm.add_frustum(metal, Vec3::new(0.0, 0.12, 0.0), 0.165, 0.135, 0.78, 8);
+        rm.add_cyl(metal, Vec3::new(0.0, 0.90, 0.0), 0.145, 0.05, 8);
+        rm.add_cone(metal, Vec3::new(0.0, 0.95, 0.0), 0.15, 0.09, 8);
+        rm.add_cyl(accent, Vec3::new(0.0, 0.58, 0.0), 0.172, 0.045, 8);
+        rm.add_cyl(accent, Vec3::new(0.0, 0.72, 0.0), 0.166, 0.040, 8);
     } else {
         rm.add_bevel_box(rule.stone_mat, Vec3::new(0.0, 0.10, 0.0), Vec3::new(0.24, 0.10, 0.24), 0.03, &Mat4::IDENTITY);
         rm.add_frustum(rule.stone_mat, Vec3::new(0.0, 0.20, 0.0), 0.18, 0.15, 0.60, 8);
@@ -218,62 +218,41 @@ fn build_street_lamp(rule: &StreetFurnitureRule, stone_based: bool) -> PropKit {
 }
 
 fn build_neon_pylon(rule: &StreetFurnitureRule) -> PropKit {
+    // Slender tapered metallic gooseneck cyber streetlamp: thin steel pole, angled cantilever
+    // arm, downward-facing glowing LED luminaire head and a slim neon accent strip.
     let mut rm = SlotMeshes::new();
     let metal = rule.metal_mat;
     let glow = rule.emissive_mat;
-    // Stepped plinth + angled mast.
-    rm.add_bevel_box(metal, Vec3::new(0.0, 0.18, 0.0), Vec3::new(0.42, 0.18, 0.42), 0.05, &Mat4::IDENTITY);
-    rm.add_bevel_box(metal, Vec3::new(0.0, 0.48, 0.0), Vec3::new(0.28, 0.14, 0.28), 0.04, &Mat4::IDENTITY);
-    rm.add_box(metal, Vec3::new(-0.12, 0.62, -0.12), Vec3::new(0.12, 4.9, 0.12));
-    // Ribbed housing segments.
-    for i in 0..5 {
-        let y = 0.9 + i as f32 * 0.78;
-        rm.add_bevel_box(metal, Vec3::new(0.0, y, 0.0), Vec3::new(0.20, 0.18, 0.20), 0.03, &Mat4::IDENTITY);
-    }
-    // Vertical neon light stacks on four faces.
-    for k in 0..4 {
-        let a = TAU * k as f32 / 4.0;
-        let nx = a.cos();
-        let nz = a.sin();
-        for j in 0..4 {
-            let y = 1.15 + j as f32 * 0.88;
-            let (sx, sz) = if k % 2 == 0 {
-                (0.20, 0.48)
-            } else {
-                (0.48, 0.20)
-            };
-            let ex = nx * 0.21;
-            let ez = nz * 0.21;
-            let bx = if k == 0 {
-                Vec3::new(0.18, y, -0.05)
-            } else if k == 2 {
-                Vec3::new(-0.26, y, -0.05)
-            } else if k == 1 {
-                Vec3::new(-0.05, y, 0.18)
-            } else {
-                Vec3::new(-0.05, y, -0.26)
-            };
-            let _ = (ex, ez, sx, sz);
-            rm.add_box(glow, bx, bx + Vec3::new(0.08, 0.62, 0.08));
-        }
-    }
-    // Holographic sign frame + horizontal bar.
-    rm.add_bevel_box(metal, Vec3::new(0.0, 4.15, 0.0), Vec3::new(0.62, 0.42, 0.10), 0.04, &Mat4::IDENTITY);
-    rm.add_box(glow, Vec3::new(-0.50, 3.86, 0.11), Vec3::new(0.50, 4.44, 0.15));
-    rm.add_box(metal, Vec3::new(-0.55, 4.50, -0.08), Vec3::new(0.55, 4.60, 0.08));
-    // Crossarm + beacon + antenna.
-    rm.add_box(metal, Vec3::new(-0.72, 4.95, -0.05), Vec3::new(0.72, 5.05, 0.05));
-    rm.add_cyl(metal, Vec3::new(0.0, 5.05, 0.0), 0.06, 0.9, 6);
-    rm.add_bevel_box(glow, Vec3::new(0.0, 6.02, 0.0), Vec3::new(0.11, 0.14, 0.11), 0.04, &Mat4::IDENTITY);
-    for sx in [-0.68f32, 0.68] {
-        rm.add_box(glow, Vec3::new(sx - 0.07, 4.78, -0.06), Vec3::new(sx + 0.07, 5.02, 0.06));
-    }
+    // Flared base plate + bolted collar.
+    rm.add_cyl(metal, Vec3::new(0.0, 0.0, 0.0), 0.24, 0.10, 8);
+    rm.add_frustum(metal, Vec3::new(0.0, 0.10, 0.0), 0.18, 0.11, 0.55, 8);
+    // Slim tapered pole (~6.4 m) with a recessed tech seam strip and base LED ring.
+    rm.add_frustum(metal, Vec3::new(0.0, 0.65, 0.0), 0.085, 0.048, 5.75, 8);
+    rm.add_cyl(metal, Vec3::new(0.0, 0.62, 0.0), 0.105, 0.08, 8);
+    rm.add_cyl(glow, Vec3::new(0.0, 0.74, 0.0), 0.088, 0.045, 8);
+    rm.add_box(metal, Vec3::new(-0.018, 0.85, 0.062), Vec3::new(0.018, 5.95, 0.088));
+    // Angled gooseneck cantilever arm reaching out over the street (+Z).
+    let a0 = Vec3::new(0.0, 6.30, 0.0);
+    let a1 = Vec3::new(0.0, 6.78, 0.36);
+    let a2 = Vec3::new(0.0, 6.92, 1.12);
+    let a3 = Vec3::new(0.0, 6.84, 1.86);
+    let a4 = Vec3::new(0.0, 6.70, 2.06);
+    rm.merge_mesh(metal, &prims::strut_cyl(a0, a1, 0.046, 5), &Mat4::IDENTITY);
+    rm.merge_mesh(metal, &prims::strut_cyl(a1, a2, 0.044, 5), &Mat4::IDENTITY);
+    rm.merge_mesh(metal, &prims::strut_cyl(a2, a3, 0.040, 5), &Mat4::IDENTITY);
+    rm.merge_mesh(metal, &prims::strut_cyl(a3, a4, 0.036, 5), &Mat4::IDENTITY);
+    // Neck collar and streamlined luminaire head housing.
+    rm.add_bevel_box(metal, Vec3::new(0.0, 6.68, 2.0), Vec3::new(0.085, 0.075, 0.10), 0.02, &Mat4::IDENTITY);
+    rm.add_bevel_box(metal, Vec3::new(0.0, 6.62, 2.06), Vec3::new(0.155, 0.050, 0.34), 0.02, &Mat4::IDENTITY);
+    // Downward-facing glowing LED luminaire lens + small top status strip.
+    rm.add_box(glow, Vec3::new(-0.105, 6.565, 1.80), Vec3::new(0.105, 6.592, 2.30));
+    rm.add_box(glow, Vec3::new(-0.018, 6.675, 1.86), Vec3::new(0.018, 6.692, 2.24));
     PropKit {
         kind: PropKind::NeonPylon,
-        parts: to_parts("neon_pylon", rm, &[(glow, 3.0)]),
-        colliders: vec![(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.42, 1.0, 0.42))],
+        parts: to_parts("gooseneck_lamp", rm, &[(glow, 2.6)]),
+        colliders: vec![(Vec3::new(0.0, 0.6, 0.0), Vec3::new(0.22, 0.6, 0.22))],
         banners: Vec::new(),
-        light_anchor: Some(Vec3::new(0.0, 4.2, 0.3)),
+        light_anchor: Some(Vec3::new(0.0, 6.30, 2.05)),
         casts_shadow: true,
     }
 }

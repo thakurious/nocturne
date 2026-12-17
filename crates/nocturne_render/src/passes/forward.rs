@@ -6,7 +6,7 @@ use super::*;
 use crate::culling::{batches_for_variant, MaterialVariant};
 use crate::shader;
 use crate::skinning::skinned_vertex_buffers;
-use crate::targets::{DEPTH_FORMAT, HDR_FORMAT};
+use crate::targets::{DEPTH_FORMAT, HDR_FORMAT, SSR_NORMAL_FORMAT};
 
 pub struct ForwardPass {
     /// Indexed by `MaterialVariant`: opaque, cut-out, two-sided, cut-out two-sided.
@@ -18,7 +18,7 @@ pub struct ForwardPass {
 fn make_forward_pipeline(device: &wgpu::Device, layouts: &BindLayouts, module: &wgpu::ShaderModule, label: &str, cull_back: bool) -> wgpu::RenderPipeline {
     let layout = layouts.pipeline_layout(device, label, true, true, true, None);
     let bufs = mesh_vertex_buffers();
-    let targets = [color_target(HDR_FORMAT, None)];
+    let targets = [color_target(HDR_FORMAT, None), color_target(SSR_NORMAL_FORMAT, None)];
     let mut primitive = scene_primitive();
     if !cull_back {
         primitive.cull_mode = None;
@@ -39,7 +39,7 @@ fn make_forward_pipeline(device: &wgpu::Device, layouts: &BindLayouts, module: &
 fn make_skinned_forward_pipeline(device: &wgpu::Device, layouts: &BindLayouts, skin_layout: &wgpu::BindGroupLayout, module: &wgpu::ShaderModule, label: &str, cull_back: bool) -> wgpu::RenderPipeline {
     let layout = layouts.pipeline_layout(device, label, true, true, true, Some(skin_layout));
     let bufs = skinned_vertex_buffers();
-    let targets = [color_target(HDR_FORMAT, None)];
+    let targets = [color_target(HDR_FORMAT, None), color_target(SSR_NORMAL_FORMAT, None)];
     let mut primitive = scene_primitive();
     if !cull_back {
         primitive.cull_mode = None;
@@ -86,12 +86,25 @@ impl ForwardPass {
         let t = ctx.targets;
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("forward"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &t.scene_color().view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-            })],
+            color_attachments: &[
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &t.scene_color().view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                }),
+                // MRT: world normal + final (post-wetness/puddle) roughness for the SSR pass. Cleared to
+                // roughness 1 (alpha) so pixels not written by forward never trigger reflection marching.
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &t.ssr_normal_rough.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 0.5, b: 0.5, a: 1.0 }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                }),
+            ],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &t.depth.view,
                 depth_ops: None, // read-only
