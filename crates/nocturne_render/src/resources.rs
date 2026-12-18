@@ -394,13 +394,15 @@ pub(crate) fn pack_mesh(mesh: &MeshData) -> (Vec<Vertex>, Vec<u32>, Aabb, Vec3, 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct MaterialGpu {
     pub base_color: [f32; 4],
+    /// rgb = emissive colour, w = clearcoat lobe weight 0..1 (packed into the unused alpha slot so the
+    /// 96-byte GPU struct stays unchanged).
     pub emissive: [f32; 4],
-    /// x roughness factor, y metallic factor, z uv_scale
+    /// x roughness factor, y metallic factor, z uv_scale, w hero flag
     pub params: [f32; 4],
     /// x texture layer, y kind (0 standard, 1 terrain, 2 interior glass), z triplanar, w detail layer
     pub ids: [u32; 4],
     /// Terrain layer material ids (kind == 1) or packed f32 bits for InteriorGlass (kind == 2):
-    /// x = room_depth, y = lit_ratio, z = mullion_width, w = 0.
+    /// x = room_depth, y = lit_ratio, z = mullion_width, w = clearcoat_roughness f32 bits.
     pub terrain: [u32; 4],
     /// x detail_scale, y detail_strength, z parallax height scale
     pub detail: [f32; 4],
@@ -419,7 +421,8 @@ pub struct MatKnobsGpu {
 
 impl MatKnobsGpu {
     pub fn from_settings(m: &crate::settings::MaterialSettings) -> Self {
-        Self { a: [m.detail as u32 as f32, m.hex_tiling, m.macro_variation, m.dust], b: [m.skirt, m.ablate as f32, 0.0, 0.0], c: [m.ground_y, m.ground_radius, m.skirt_height, 0.0], d: [crate::types::foliage_transmission_scale(), 0.0, 0.0, 0.0] }
+        let weathering = if m.weathering.is_finite() { m.weathering.clamp(0.0, 1.0) } else { 0.0 };
+        Self { a: [m.detail as u32 as f32, m.hex_tiling, m.macro_variation, m.dust], b: [m.skirt, m.ablate as f32, 0.0, 0.0], c: [m.ground_y, m.ground_radius, m.skirt_height, 0.0], d: [crate::types::foliage_transmission_scale(), weathering, 0.0, 0.0] }
     }
 }
 
@@ -674,11 +677,27 @@ pub struct ImportedMaterialDesc<'a> {
     pub alpha_cutoff: Option<f32>,
     /// Draw both faces.
     pub double_sided: bool,
+    /// Secondary top dielectric clearcoat lobe weight `0.0..=1.0` (`0.0` = off).
+    pub clearcoat: f32,
+    /// Perceptual roughness of the clearcoat lobe, clamped `0.04..=1.0` (default 0.08).
+    pub clearcoat_roughness: f32,
 }
 
 impl<'a> ImportedMaterialDesc<'a> {
     pub fn factors(base_color: [f32; 4], roughness: f32, metallic: f32) -> Self {
-        Self { albedo: None, normal: None, orm: None, base_color, roughness, metallic, emissive: [0.0; 3], alpha_cutoff: None, double_sided: false }
+        Self {
+            albedo: None,
+            normal: None,
+            orm: None,
+            base_color,
+            roughness,
+            metallic,
+            emissive: [0.0; 3],
+            alpha_cutoff: None,
+            double_sided: false,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.08,
+        }
     }
 }
 
@@ -1212,8 +1231,10 @@ impl MaterialTable {
             }
         }
         self.stats.cache = st;
-        let (kind, terrain) = match desc.kind {
-            MaterialKind::Standard => (0, [0; 4]),
+        let clearcoat = if desc.clearcoat.is_finite() { desc.clearcoat.clamp(0.0, 1.0) } else { 0.0 };
+        let clearcoat_roughness = if desc.clearcoat_roughness.is_finite() { desc.clearcoat_roughness.clamp(0.04, 1.0) } else { 0.08 };
+        let (kind, mut terrain) = match desc.kind {
+            MaterialKind::Standard => (0, [0u32; 4]),
             MaterialKind::Terrain { layers } => {
                 let c = |m: MaterialId| if m.0 < self.count { m.0 } else { 0 };
                 (1, [c(layers[0]), c(layers[1]), c(layers[2]), 0])
@@ -1228,9 +1249,10 @@ impl MaterialTable {
                 ],
             ),
         };
+        terrain[3] = clearcoat_roughness.to_bits();
         let g = MaterialGpu {
             base_color: desc.base_color,
-            emissive: [desc.emissive[0], desc.emissive[1], desc.emissive[2], 0.0],
+            emissive: [desc.emissive[0], desc.emissive[1], desc.emissive[2], clearcoat],
             params: [desc.roughness, desc.metallic, desc.uv_scale, 0.0],
             ids: [layer, kind, (desc.triplanar || kind == 1) as u32, DETAIL_LAYER],
             terrain,
@@ -1371,12 +1393,14 @@ impl MaterialTable {
             Some(l) => (l, 1.0),
             None => (self.ensure_flat_layer(device, queue, layout), 0.0),
         };
+        let clearcoat = if d.clearcoat.is_finite() { d.clearcoat.clamp(0.0, 1.0) } else { 0.0 };
+        let clearcoat_roughness = if d.clearcoat_roughness.is_finite() { d.clearcoat_roughness.clamp(0.04, 1.0) } else { 0.08 };
         let g = MaterialGpu {
             base_color: d.base_color,
-            emissive: [d.emissive[0], d.emissive[1], d.emissive[2], 0.0],
+            emissive: [d.emissive[0], d.emissive[1], d.emissive[2], clearcoat],
             params: [d.roughness, d.metallic, 1.0, hero],
             ids: [layer, 0, 0, DETAIL_LAYER],
-            terrain: [0; 4],
+            terrain: [0, 0, 0, clearcoat_roughness.to_bits()],
             detail: [0.0, 0.0, 0.0, d.alpha_cutoff.unwrap_or(0.0)],
         };
         let id = self.count;

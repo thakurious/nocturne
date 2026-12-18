@@ -32,7 +32,16 @@ fn brdf_cos(n: vec3f, v: vec3f, l: vec3f, s: Surface) -> vec3f {
     let spec = d_ggx(n_dot_h, a) * v_smith_ggx(n_dot_v, n_dot_l, a) * f * s.energy_comp;
     // Energy conservation: light that was specularly reflected is not also diffusely reflected.
     let kd = (vec3f(1.0) - f) * s.diffuse;
-    return (kd / PI + spec) * n_dot_l;
+    let base = kd / PI + spec;
+    // Matte / uncoated surfaces skip the clearcoat lobe entirely (zero cost, bit-identical to single-layer PBR).
+    if (s.clearcoat <= 0.0) { return base * n_dot_l; }
+    // Top dielectric clearcoat: GGX D, height-correlated Smith V, dielectric F0 = 0.04. The coat transmits
+    // (1 - clearcoat * F_coat) of the light into the base layer so energy is conserved across both layers.
+    let ac = s.clearcoat_roughness * s.clearcoat_roughness;
+    let fc = f_schlick(vec3f(0.04), v_dot_h);
+    let coat = d_ggx(n_dot_h, ac) * v_smith_ggx(n_dot_v, n_dot_l, ac) * fc * s.clearcoat;
+    let transmitted = vec3f(1.0) - fc * s.clearcoat;
+    return (base * transmitted + coat) * n_dot_l;
 }
 
 // Environment BRDF (uses the split-sum terms cached in Surface).

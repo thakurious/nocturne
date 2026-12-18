@@ -268,15 +268,65 @@ fn contact_noise(p: vec2f) -> f32 {
     return fract(52.9829189 * fract(0.06711056 * q.x + 0.00583715 * q.y));
 }
 
+// Shared short screen-space contact-shadow marcher towards a light direction `l` (unit, surface -> light).
+// `reach` is the world-space ray length, `steps` the number of taps. The caller has set LIGHT_FRAG.
+// Stepping in screen space between the projected endpoints avoids a per-step clip-space divide; the depth
+// overlap test is evaluated in inverse-depth space (both reverse-Z depth and 1/view-z are linear along the
+// projected segment), so six taps cost only two divides total.
+fn contact_shadow_march(world_pos: vec3f, world_normal: vec3f, view_depth: f32, l: vec3f, reach: f32, steps: u32, lift_base: f32) -> f32 {
+    let ndl = dot(world_normal, l);
+    if (ndl <= 0.02 || view_depth > 48.0) {
+        return 1.0;
+    }
+    // Start just off the surface (more at grazing light, where the surface itself would otherwise occlude).
+    let lift = (lift_base + 0.0025 * view_depth) * (1.0 + 2.0 * (1.0 - ndl));
+    let p0 = world_pos + world_normal * lift;
+    let c0 = G.view_proj * vec4f(p0, 1.0);
+    let c1 = G.view_proj * vec4f(p0 + l * reach, 1.0);
+    let near = max(G.camera_pos.w, 1e-4);
+    if (c0.w <= near || c1.w <= near) {
+        return 1.0; // degenerate or the ray leaves through the near plane
+    }
+    let dims = G.render_size.xy;
+    let inv_near = 1.0 / near;
+    let s0 = vec2f(c0.x / c0.w * 0.5 + 0.5, 0.5 - c0.y / c0.w * 0.5) * dims;
+    let s1 = vec2f(c1.x / c1.w * 0.5 + 0.5, 0.5 - c1.y / c1.w * 0.5) * dims;
+    let inv_z0 = 1.0 / c0.w;
+    let inv_z1 = 1.0 / c1.w;
+    let jitter = contact_noise(LIGHT_FRAG.xy);
+    var occ = 0.0;
+    for (var i = 0u; i < steps; i = i + 1u) {
+        let t = (f32(i) + jitter) / f32(steps);
+        let px = mix(s0, s1, t);
+        if (px.x < 0.0 || px.y < 0.0 || px.x >= dims.x || px.y >= dims.y) {
+            break;
+        }
+        let scene_d = textureLoad(prepass_depth, vec2i(px), 0);
+        let scene_inv_z = scene_d * inv_near; // 1 / scene view depth (reverse-Z depth = near / z)
+        let ray_inv_z = mix(inv_z0, inv_z1, t); // 1 / ray view depth, linear in screen space
+        let gap = scene_inv_z - ray_inv_z; // positive when the ray is behind the visible surface
+        let ray_z = mix(c0.w, c1.w, t);
+        // Occluded when the ray is behind the visible surface, but not so far behind that the surface is clearly a
+        // different, nearer object with unknown thickness (the weapon, a post in front of a far wall).
+        let thickness = 0.05 + reach * 0.6 + 0.01 * ray_z;
+        let tolerance = 0.002 + 0.0012 * ray_z;
+        let scale = scene_inv_z * ray_inv_z;
+        if (gap > tolerance * scale && gap < thickness * scale) {
+            // Hits near the start are the firmest; fade only the very last of the short reach to hide the hard
+            // end of the ray without weakening the 3 cm contact seam.
+            occ = 1.0 - smoothstep(0.88, 1.0, t);
+            break;
+        }
+    }
+    // Fade with distance and at grazing light, where the result is noise rather than information.
+    let fade = (1.0 - smoothstep(28.8, 48.0, view_depth)) * smoothstep(0.02, 0.2, ndl);
+    return 1.0 - occ * fade;
+}
+
 fn contact_shadow(world_pos: vec3f, world_normal: vec3f, view_depth: f32) -> f32 {
     let q = G.quality.y;
     let far = 48.0;
     if (q == 0u || view_depth > far) {
-        return 1.0;
-    }
-    let l = G.sun_dir.xyz;
-    let ndl = dot(world_normal, l);
-    if (ndl <= 0.02) {
         return 1.0;
     }
     var steps = 6u;
@@ -284,42 +334,24 @@ fn contact_shadow(world_pos: vec3f, world_normal: vec3f, view_depth: f32) -> f32
     if (q >= 3u) { steps = 12u; }
     // World-space reach: grows with distance so the ray always covers a useful number of pixels.
     let reach = clamp(view_depth * 0.035, 0.06, 0.75);
-    // Start just off the surface (more at grazing light, where the surface itself would otherwise occlude).
-    let lift = (0.004 + 0.0025 * view_depth) * (1.0 + 2.0 * (1.0 - ndl));
-    let p0 = world_pos + world_normal * lift;
-    let c0 = G.view_proj * vec4f(p0, 1.0);
-    let c1 = G.view_proj * vec4f(p0 + l * reach, 1.0);
-    if (c1.w <= G.camera_pos.w) {
-        return 1.0; // the ray leaves through the near plane
+    return contact_shadow_march(world_pos, world_normal, view_depth, G.sun_dir.xyz, reach, steps, 0.004);
+}
+
+// Local-light contact shadow: a short 6-step screen-space ray (~0.35 m reach) towards the brightest local light,
+// catching sub-texel contact seams (curbs, tires, crate bases) that the 512px local shadow tiles cannot resolve.
+// Same quality gate as the sun contact shadow (G.quality.y == 0 = off). Caller has set LIGHT_FRAG.
+fn local_contact_shadow(world_pos: vec3f, world_normal: vec3f, ldir: vec3f, view_depth: f32) -> f32 {
+    if (G.quality.y == 0u || view_depth > 48.0) {
+        return 1.0;
     }
-    let near = G.camera_pos.w;
-    let jitter = contact_noise(LIGHT_FRAG.xy);
-    let dims = G.render_size.xy;
-    var occ = 0.0;
-    for (var i = 0u; i < steps; i = i + 1u) {
-        let t = (f32(i) + jitter) / f32(steps);
-        let c = mix(c0, c1, t);
-        let ndc = c.xyz / c.w;
-        let uv = ndc.xy * vec2f(0.5, -0.5) + 0.5;
-        if (any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0))) {
-            break;
-        }
-        let scene_d = textureLoad(prepass_depth, vec2i(uv * dims), 0);
-        // Reverse-Z infinite projection: view depth = near / d.
-        let ray_z = c.w;
-        let scene_z = near / max(scene_d, 1e-7);
-        let behind = ray_z - scene_z;
-        // Occluded when the ray is behind the visible surface, but not so far behind that the surface is clearly a
-        // different, nearer object with unknown thickness (the weapon, a post in front of a far wall).
-        let thickness = 0.05 + reach * 0.6 + 0.01 * ray_z;
-        let tolerance = 0.002 + 0.0012 * ray_z;
-        if (behind > tolerance && behind < thickness) {
-            // Hits near the start are the firmest; hits at the far end fade out to hide the ray's finite length.
-            occ = 1.0 - smoothstep(0.55, 1.0, t);
-            break;
-        }
+    // When GTAO has data, pixels the AO pass sees as fully open cannot have a screen-space occluder within the
+    // 0.35 m contact ray (AO radius is larger), so skip the 6-tap march there. With GTAO off the stub is 1x1 and
+    // the march always runs, so contact shadows never depend on GTAO being enabled.
+    let ao_dims = textureDimensions(ao_tex);
+    if (ao_dims.x > 1u) {
+        let ao_val = textureSampleLevel(ao_tex, lin_samp, LIGHT_FRAG.xy * G.render_size.zw, 0.0).a;
+        if (ao_val > 0.97) { return 1.0; }
     }
-    // Fade with distance and at grazing light, where the result is noise rather than information.
-    let fade = (1.0 - smoothstep(far * 0.6, far, view_depth)) * smoothstep(0.02, 0.2, ndl);
-    return 1.0 - occ * fade;
+    let reach = 0.35;
+    return contact_shadow_march(world_pos, world_normal, view_depth, ldir, reach, 6u, 0.003);
 }

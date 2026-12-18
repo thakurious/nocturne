@@ -58,6 +58,7 @@ struct VfogUniformGpu {
     grid: Vec4,
     cfg: Vec4,
     weather: Vec4,
+    fog_tuning: Vec4,
 }
 
 const CS: wgpu::ShaderStages = wgpu::ShaderStages::COMPUTE;
@@ -437,6 +438,12 @@ impl VolumetricFogPass {
             grid: Vec4::new(dims.0 as f32, dims.1 as f32, dims.2 as f32, aspect),
             cfg: Vec4::new(VFOG_NEAR, VFOG_FAR, exposure, if history_ok { 1.0 } else { 0.0 }),
             weather: Vec4::new(g.weather.x, g.weather.y, g.weather.z, g.weather2.y),
+            fog_tuning: Vec4::new(
+                if env.volumetric_ambient_scale.is_finite() { env.volumetric_ambient_scale.clamp(0.0, 4.0) } else { 1.0 },
+                0.0,
+                0.0,
+                0.0,
+            ),
         };
         ctx.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&u));
         self.rebuild_cache(ctx, shadow_map, local_atlas, shadow_sampler, shadow_uniform, light_buf, cluster_buf);

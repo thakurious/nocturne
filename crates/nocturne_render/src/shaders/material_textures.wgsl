@@ -22,7 +22,7 @@
 #include "lib/hash_noise.wgsl"
 
 // Material quality knobs (RenderSettings::material). a = (detail 0|1, hex tiling, macro variation, dust), b = (skirt, ablate bits, 0, 0),
-// c = (floor height y, compound radius m, skirt height m, 0).
+// c = (floor height y, compound radius m, skirt height m, 0), d = (foliage transmission scale, weathering 0..1, 0, 0).
 struct MatKnobs { a: vec4f, b: vec4f, c: vec4f, d: vec4f }
 @group(2) @binding(4) var<uniform> MK: MatKnobs;
 
@@ -40,6 +40,8 @@ struct MatOut {
     roughness: f32,
     metallic: f32,
     ao: f32,
+    clearcoat: f32,
+    clearcoat_roughness: f32,
 }
 
 struct Layer {
@@ -243,15 +245,33 @@ fn apply_detail(m: Material, o_in: MatOut, p: vec3f, ng: vec3f, t: vec4f, uv: ve
     return o;
 }
 
+// Derive scale factor for material texture derivatives. Under temporal upscaling (render_scale < 1) the render
+// resolution footprint is smaller than the output, so applying a clean negative mip bias of log2(scale) - 0.25
+// (i.e. scaling the UV derivatives by scale * 2^-0.25) keeps photogrammetry cracks, pavers and brick mortar
+// razor sharp at grazing angles instead of blurring into smooth mud.
+fn taa_derivative_scale() -> f32 {
+    let rs = clamp(G.render_size.x / max(G.output_size.x, 1.0), 0.25, 1.0);
+    return select(1.0, 0.84089641525 * rs, rs < 0.999);
+}
+
 // Evaluate a material at a fragment (texture sampling + parallax + detail), see `eval_material` for the overlays.
 //   n: interpolated geometric world normal (unit)   t: world tangent (xyz unit, w = bitangent sign)
 //   vcol: vertex colour. Standard: rgb = albedo tint. Terrain: rgb = layer weights. Alpha multiplies AO (all kinds).
-fn eval_material_core(mid: u32, p: vec3f, n: vec3f, t: vec4f, uv: vec2f, ddx_p: vec3f, ddy_p: vec3f,
-                      duvdx: vec2f, duvdy: vec2f, vcol: vec4f, tint: vec3f) -> MatOut {
+fn eval_material_core(mid: u32, p: vec3f, n: vec3f, t: vec4f, uv: vec2f, raw_ddx_p: vec3f, raw_ddy_p: vec3f,
+                      raw_duvdx: vec2f, raw_duvdy: vec2f, vcol: vec4f, tint: vec3f) -> MatOut {
+    let dscale = taa_derivative_scale();
+    let ddx_p = raw_ddx_p * dscale;
+    let ddy_p = raw_ddy_p * dscale;
+    let duvdx = raw_duvdx * dscale;
+    let duvdy = raw_duvdy * dscale;
     let m = materials[mid];
+    let cc_raw = bitcast<f32>(m.terrain.w);
+    let clearcoat = clamp(m.emissive.w, 0.0, 1.0);
+    let clearcoat_roughness = select(0.08, clamp(cc_raw, 0.04, 1.0), cc_raw == cc_raw);
     var o: MatOut;
     if ((u32(MK.b.y) & 8u) != 0u) {   // profiling floor: no texture fetches at all
         o.albedo = vec3f(0.3); o.normal = n; o.roughness = 0.6; o.metallic = 0.0; o.ao = 1.0;
+        o.clearcoat = clearcoat; o.clearcoat_roughness = clearcoat_roughness;
         return o;
     }
     let to_eye = G.camera_pos.xyz - p;
@@ -300,6 +320,8 @@ fn eval_material_core(mid: u32, p: vec3f, n: vec3f, t: vec4f, uv: vec2f, ddx_p: 
         o.roughness = o_orm.g * rough_f * m.params.x;
         o.metallic = o_orm.b * metal_f * m.params.y;
         o.ao = o_orm.r * vcol.a;
+        o.clearcoat = clearcoat;
+        o.clearcoat_roughness = clearcoat_roughness;
         return apply_detail(m, o, p, n, t, uv, duvdx, duvdy, ddx_p, ddy_p, true, dist);
     }
     var l: Layer;
@@ -317,6 +339,8 @@ fn eval_material_core(mid: u32, p: vec3f, n: vec3f, t: vec4f, uv: vec2f, ddx_p: 
     o.roughness = l.orm.g * m.params.x;
     o.metallic = l.orm.b * m.params.y;
     o.ao = l.orm.r * vcol.a;
+    o.clearcoat = clearcoat;
+    o.clearcoat_roughness = clearcoat_roughness;
     return apply_detail(m, o, p, n, t, uv, duvdx, duvdy, ddx_p, ddy_p, tri, dist);
 }
 
@@ -389,6 +413,97 @@ fn world_overlays(o_in: MatOut, p: vec3f, ng: vec3f, ddx_p: vec3f, ddy_p: vec3f,
             o.albedo = mix(o.albedo, o.albedo * 0.55 + ground * 0.45, skirt);
             o.roughness = mix(o.roughness, max(o.roughness, 0.88), skirt * 0.7);
             o.ao = o.ao * (1.0 - 0.25 * skirt);
+        }
+    }
+    return o;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Generic procedural weathering & micro-relief (RenderSettings::material.weathering or weather-driven wetness).
+// Skipped entirely (zero texture fetches) when the opt-in knob is zero and the weather is dry. Everything is
+// world-space so static geometry never swims, and highly metallic/glossy surfaces stay clean.
+//   - high-frequency porous roughness breakup (+-0.05..0.09 at 5-15 cm) and subtle micro-relief normal tilt
+//   - vertical rain-runoff streaks on steep walls: stain darkening + roughness drop only along trickle channels
+//   - bottom-up damp contact grime in the lowest 0.75 m above the floor line (MK.c.x = ground_y)
+
+fn weathering_strength() -> f32 {
+    let opt = clamp(MK.d.y, 0.0, 1.0);
+    let wet = clamp(G.weather.z, 0.0, 1.0);
+    let rain = clamp(G.weather.x, 0.0, 1.0);
+    let driven = select(0.0, clamp(0.55 + 0.45 * max(wet, rain), 0.0, 1.0), wet > 0.05 || rain > 0.05);
+    return max(opt, driven);
+}
+
+const GRAIN_SCALE: f32 = 1.35;
+
+fn eval_surface_weathering(o_in: MatOut, p: vec3f, ng: vec3f, ddx_p: vec3f, ddy_p: vec3f) -> MatOut {
+    var o = o_in;
+    let strength = weathering_strength();
+    if (strength <= 0.001) { return o; }
+    let wet = clamp(G.weather.z, 0.0, 1.0);
+    let rain = clamp(G.weather.x, 0.0, 1.0);
+    let porosity = (1.0 - clamp(o.metallic, 0.0, 1.0)) * smoothstep(0.22, 0.72, o.roughness);
+    let steep = 1.0 - smoothstep(0.32, 0.55, abs(ng.y));
+    if (porosity <= 0.015) { return o; }
+
+    // One world-space grunge fetch drives the micro-grain, micro-relief tilt and grime breakup masks.
+    let uv = grunge_uv(p, ng);
+    let dx = grunge_dx(ddx_p, ng);
+    let dy = grunge_dx(ddy_p, ng);
+    let grain_tex = textureSampleGrad(tex_grunge, mat_samp, uv * GRAIN_SCALE, dx * GRAIN_SCALE, dy * GRAIN_SCALE);
+    let grain = grain_tex.g * 0.62 + grain_tex.b * 0.38; // 8 + 24 cells per tile: ~5-15 cm breakup
+    let rough_var = (grain - 0.5) * 2.0 * 0.085 * porosity * strength;
+    o.roughness = clamp(o.roughness + rough_var, 0.045, 1.0);
+
+    // Micro-relief normal tilt from the two independent grunge channels (no extra fetch / hash noise).
+    // Projected into the local tangent plane: ~10 cm surface grain breaks up flat specular highlights.
+    let h_tan = normalize(vec3f(-ng.z, 0.0, ng.x) + vec3f(1e-4, 0.0, 0.0));
+    var e1 = vec3f(1.0, 0.0, 0.0);
+    var e2 = vec3f(0.0, 0.0, 1.0);
+    if (abs(ng.y) <= 0.6) {
+        e1 = h_tan;
+        e2 = vec3f(0.0, 1.0, 0.0);
+    }
+    let sl = vec2f(grain_tex.g - 0.5, grain_tex.b - 0.5) * 2.0;
+    let raw_tilt = e1 * sl.x + e2 * sl.y;
+    let wet_film = 1.0 - 0.55 * clamp(max(wet, rain), 0.0, 1.0);
+    let tilt = (raw_tilt - ng * dot(raw_tilt, ng)) * (0.06 * porosity * strength * wet_film);
+    o.normal = normalize(o.normal - tilt);
+
+    // Steep walls: vertical rain-runoff streaks. One anisotropically stretched multi-frequency grunge fetch
+    // (A = 12 cells, G = 8, B = 24) creates narrow wet trickle channels over matte stained pores.
+    if (steep > 0.01) {
+        let use_z = abs(ng.x) > abs(ng.z);
+        let wall_u = select(p.x, p.z, use_z);
+        let du_dx = select(ddx_p.x, ddx_p.z, use_z);
+        let du_dy = select(ddy_p.x, ddy_p.z, use_z);
+        let uv1 = vec2f(wall_u * 0.45, p.y * 0.038 + 0.11);
+        let d1x = vec2f(du_dx * 0.45, ddx_p.y * 0.038);
+        let d1y = vec2f(du_dy * 0.45, ddy_p.y * 0.038);
+        let s1 = textureSampleGrad(tex_grunge, mat_samp, uv1, d1x, d1y);
+        let streak = s1.a * 0.55 + s1.g * 0.30 + s1.b * 0.15;
+        let stain = smoothstep(0.36, 0.72, streak);
+        let trickle = smoothstep(0.56, 0.74, streak);
+        let wall_k = steep * strength * porosity;
+        o.albedo *= mix(1.0, 0.72, stain * wall_k);
+        let wet_drive = clamp(max(max(wet, rain), clamp(MK.d.y, 0.0, 1.0)), 0.0, 1.0);
+        let channel_k = trickle * wall_k * (0.35 + 0.65 * wet_drive);
+        o.roughness = mix(o.roughness, min(o.roughness, 0.14), channel_k);
+    }
+
+    // Bottom-up damp contact grime: organic dirt anchored on the lowest 0.75 m above the floor line.
+    let h = p.y - MK.c.x;
+    if (h > -0.05 && h < 0.78) {
+        let band = (1.0 - smoothstep(0.0, 0.75, max(h, 0.0))) * smoothstep(-0.04, 0.025, h);
+        let vertical = 1.0 - smoothstep(0.72, 0.94, abs(ng.y));
+        let splash = clamp(max(smoothstep(0.10, 0.40, wet), clamp(MK.d.y, 0.0, 1.0)), 0.0, 1.0);
+        let breakup = 0.55 + 0.45 * (0.55 * grain + 0.45 * grain_tex.r);
+        let grime = band * vertical * strength * splash * breakup;
+        if (grime > 0.001) {
+            let dirt = vec3f(0.030, 0.024, 0.016);
+            o.albedo = mix(o.albedo, o.albedo * 0.58 + dirt, grime * 0.72);
+            o.roughness = mix(o.roughness, min(o.roughness, 0.45), grime * 0.40);
+            o.ao = o.ao * (1.0 - 0.14 * grime);
         }
     }
     return o;
@@ -542,10 +657,15 @@ fn eval_weather_tracks(o_in: MatOut, p: vec3f, ng: vec3f, ddx_p: vec3f, ddy_p: v
     let up = clamp(ng.y, 0.0, 1.0);
     if (wet > 0.001) {
         let porosity = (1.0 - o.metallic) * clamp(o.roughness, 0.2, 1.0);
-        o.albedo *= mix(vec3f(1.0), vec3f(0.48), porosity * wet);
+        // Steep walls stay mostly matte between the vertical runoff trickle channels (handled by the weathering
+        // pass above): only the channel itself turns glossy wet, so dry wall patches never look uniformly dammed.
+        let steep = 1.0 - smoothstep(0.45, 0.70, abs(ng.y));
+        let runoff_steep = steep * select(0.0, 1.0, wet > 0.05 || clamp(MK.d.y, 0.0, 1.0) > 0.0);
+        let wet_eff = wet * mix(1.0, 0.22, runoff_steep);
+        o.albedo *= mix(vec3f(1.0), vec3f(0.48), porosity * wet_eff);
         let damp_base = select(0.25 + 0.06 * g_break, 0.29 + 0.06 * g_break, is_ground);
         let damp_rough = clamp(damp_base + (g_macro - 0.5) * 0.05, 0.24, 0.38);
-        o.roughness = mix(o.roughness, min(o.roughness, damp_rough), wet * (0.60 + 0.38 * up));
+        o.roughness = mix(o.roughness, min(o.roughness, damp_rough), wet_eff * (0.60 + 0.38 * up));
     }
 
     // ---- organic domain-warped puddles on flat upward faces, gated OFF green vegetated ground ----
@@ -636,8 +756,11 @@ fn eval_material(mid: u32, p: vec3f, n: vec3f, t: vec4f, uv: vec2f, ddx_p: vec3f
     let m = materials[mid];
     let is_terrain = m.ids.y == 1u;
     let is_ground = is_terrain || m.ids.z == 1u;
+    let dscale = taa_derivative_scale();
+    let s_ddx = ddx_p * dscale;
+    let s_ddy = ddy_p * dscale;
     if (MK.a.z + MK.a.w + MK.b.x > 0.0) {
-        o = world_overlays(o, p, n, ddx_p, ddy_p, is_terrain, is_ground, dist);
+        o = world_overlays(o, p, n, s_ddx, s_ddy, is_terrain, is_ground, dist);
     }
     if (is_ground) {
         // Apply seasonal foliage tint to vegetated (green) terrain turf so autumn/winter meadow borders
@@ -648,6 +771,9 @@ fn eval_material(mid: u32, p: vec3f, n: vec3f, t: vec4f, uv: vec2f, ddx_p: vec3f
         let tinted = season_foliage_tint(o.albedo, G.foliage_season_tint.rgb);
         o.albedo = mix(o.albedo, tinted, veg_mask * 0.88);
     }
-    o = eval_weather_tracks(o, p, n, ddx_p, ddy_p, dist, is_ground);
+    if (weathering_strength() > 0.001) {
+        o = eval_surface_weathering(o, p, n, s_ddx, s_ddy);
+    }
+    o = eval_weather_tracks(o, p, n, s_ddx, s_ddy, dist, is_ground);
     return o;
 }

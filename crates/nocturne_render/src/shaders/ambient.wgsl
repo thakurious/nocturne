@@ -186,5 +186,19 @@ fn ambient_light(n: vec3f, v: vec3f, s: Surface, ao: f32) -> vec3f {
     let h = clamp(1.0 + dot(r, s.ng), 0.0, 1.0);
     let specular = spec_env * ebrdf * s.energy_comp * spec_occ * h * h;
 
-    return diffuse + specular;
+    if (s.clearcoat <= 0.0) { return diffuse + specular; }
+    // Environment reflection of the top clearcoat layer: split-sum dielectric DFG at F0 = 0.04 along its own
+    // sharper reflection direction, attenuating the base layers by the coat's reflected energy.
+    let cc = s.clearcoat;
+    let rc = s.clearcoat_roughness;
+    let rc2 = rc * rc;
+    let coat_dfg = dfg_approx(rc, n_dot_v);
+    let coat_f = clamp(vec3f(0.04) * coat_dfg.x + vec3f(coat_dfg.y), vec3f(0.0), vec3f(1.0));
+    let coat_dir = normalize(mix(r, n, rc2));
+    let coat_env = mix(ambient_radiance(coat_dir, rc), ambient_cube_irradiance(coat_dir) / PI, clamp(rc2 * 1.5, 0.0, 1.0)) * sky_seen;
+    let coat_occ = clamp(pow(n_dot_v + ao, exp2(-16.0 * rc - 1.0)) - 1.0 + ao, 0.0, 1.0);
+    let coat_h = clamp(1.0 + dot(r, s.ng), 0.0, 1.0);
+    let coat_spec = coat_env * coat_f * coat_occ * coat_h * coat_h * cc;
+    let transmitted = vec3f(1.0) - coat_f * cc;
+    return (diffuse + specular) * transmitted + coat_spec;
 }

@@ -11,6 +11,9 @@ struct Surface {
     ng: vec3f,          // geometric (unperturbed) world normal, for horizon occlusion
     energy_comp: vec3f, // multiple-scattering energy compensation factor (>= 1) applied to specular
     dfg: vec2f,         // split-sum environment BRDF scale/bias for this (roughness, NdotV)
+    // Two-layer clearcoat (appended at the end per the Surface contract):
+    clearcoat: f32,           // 0..1 coat weight (0 = off, skip the lobe cleanly)
+    clearcoat_roughness: f32, // perceptual coat roughness, clamped >= 0.04
 }
 
 // Karis' analytic split-sum approximation (no LUT): returns (scale, bias) so that F_env = f0 * scale + bias.
@@ -22,7 +25,7 @@ fn dfg_approx(roughness: f32, n_dot_v: f32) -> vec2f {
     return vec2f(-1.04, 1.04) * a004 + r.zw;
 }
 
-fn make_surface(albedo: vec3f, roughness: f32, metallic: f32, ao: f32, ng: vec3f, n_dot_v: f32) -> Surface {
+fn make_surface_coated(albedo: vec3f, roughness: f32, metallic: f32, ao: f32, ng: vec3f, n_dot_v: f32, clearcoat: f32, clearcoat_roughness: f32) -> Surface {
     var s: Surface;
     s.albedo = albedo;
     s.roughness = clamp(roughness, 0.045, 1.0);
@@ -35,5 +38,11 @@ fn make_surface(albedo: vec3f, roughness: f32, metallic: f32, ao: f32, ng: vec3f
     // Fdez-Aguera 2019: add back the energy lost by ignoring multiple scattering between microfacets.
     let e = s.dfg.x + s.dfg.y;
     s.energy_comp = vec3f(1.0) + s.f0 * (1.0 / max(e, 1e-3) - 1.0);
+    s.clearcoat = clamp(clearcoat, 0.0, 1.0);
+    s.clearcoat_roughness = clamp(clearcoat_roughness, 0.04, 1.0);
     return s;
+}
+
+fn make_surface(albedo: vec3f, roughness: f32, metallic: f32, ao: f32, ng: vec3f, n_dot_v: f32) -> Surface {
+    return make_surface_coated(albedo, roughness, metallic, ao, ng, n_dot_v, 0.0, 0.08);
 }

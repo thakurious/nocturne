@@ -251,6 +251,8 @@ fn prepare(gpu: &nocturne_render::Gpu) -> Result<Prepared, String> {
                 emissive: mat.emissive,
                 alpha_cutoff: mat.alpha_cutoff,
                 double_sided: mat.double_sided,
+                clearcoat: 0.0,
+                clearcoat_roughness: 0.08,
             };
             mats.push(scene.renderer.create_imported_material(&desc));
         }

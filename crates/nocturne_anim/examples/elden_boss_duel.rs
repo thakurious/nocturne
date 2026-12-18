@@ -1525,6 +1525,8 @@ fn import_materials(renderer: &mut Renderer, mats: &[ImportedMaterial]) -> Vec<M
                 emissive: m.emissive,
                 alpha_cutoff: m.alpha_cutoff,
                 double_sided: m.double_sided,
+                clearcoat: 0.0,
+                clearcoat_roughness: 0.08,
             };
             renderer.create_imported_material(&desc)
         })

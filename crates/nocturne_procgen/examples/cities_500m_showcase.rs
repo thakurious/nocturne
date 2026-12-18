@@ -481,6 +481,8 @@ fn load_signage_assets(renderer: &mut Renderer) -> SignageAssets {
             emissive: [CYBER_SIGN_EMISSIVE; 3],
             alpha_cutoff: None,
             double_sided: false,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.08,
         };
         sign_mat = Some(renderer.create_imported_material(&desc));
         eprintln!("[cyber:signage] loaded 2048x2048 graphic signage atlas (albedo+emissive+orm) as hero material");
@@ -501,6 +503,8 @@ fn load_signage_assets(renderer: &mut Renderer) -> SignageAssets {
             emissive: [0.0; 3],
             alpha_cutoff: Some(0.42),
             double_sided: false,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.08,
         };
         marking_mat = Some(renderer.create_imported_material(&desc));
         eprintln!("[cyber:signage] loaded 2048x2048 street-markings atlas (alpha-cutout hero material)");

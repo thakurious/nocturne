@@ -205,12 +205,14 @@ fn fs_main(in: VsOut) -> FsOut {
     let ao = ao_ss * mo.ao;
 #endif
 
-    let s = make_surface(mo.albedo, mo.roughness, mo.metallic, ao, ng, max(dot(n, v), 1e-3));
+    let s = make_surface_coated(mo.albedo, mo.roughness, mo.metallic, ao, ng, max(dot(n, v), 1e-3), mo.clearcoat, mo.clearcoat_roughness);
 
     // Key light (sun or moon), local lights, ambient: kept separate so the lighting debug views can isolate them.
     let sun_l = G.sun_dir.xyz;
     var sun_vis = sun_shadow(in.world, ng, view_depth);
-    if (sun_vis > 0.01 && (inst_flags & FLAG_VIEWMODEL) == 0u) {
+    // Skip the contact-shadow march entirely when the key light contributes nothing (moonless/indoor night):
+    // local lights still get their own contact shadow inside eval_local_lights.
+    if (sun_vis > 0.01 && dot(G.sun_illum.xyz, vec3f(1.0)) > 1e-8 && (inst_flags & FLAG_VIEWMODEL) == 0u) {
         sun_vis *= contact_shadow(in.world, ng, view_depth);
     }
     let direct = brdf_cos(n, v, sun_l, s) * G.sun_illum.xyz * sun_vis;

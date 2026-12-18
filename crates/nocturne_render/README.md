@@ -795,3 +795,88 @@ identical constants (`g = 0.75 / -0.25`, back weight `0.35`, `powder(sigma_t * 0
   - Verified full suite: 119 unit + 3 atmosphere_and_lut + 7 foliage + 5 headless + 3 hiz_ssr + 3 interior +
     4 shader_stdlib + 5 skinning + 2 ssr_and_night_sky + 3 volumetric_shadows + 31 water + 7 weather_tracks = 192
     passed, 1 ignored doc-test, 0 warnings, 0 wgpu validation errors, 0 unsafe.
+
+## W9 Track C1: Engine photorealism pass (two-layer clearcoat, weathering, contact grounding & true blacks)
+
+100% engine-generic, data-driven shading upgrades (no game/map assumptions) that eliminate the
+"smooth plastic / floating props / milky lifted blacks" look for any 3D scene. All new behavior is
+backward-compatible by default (clearcoat 0, weathering 0 + dry weather, volumetric ambient scale 1.0,
+existing LUT presets untouched unless opted in).
+
+- **Two-layer PBR clearcoat (`src/types.rs`, `src/resources.rs`, `shaders/surface.wgsl`, `shaders/pbr.wgsl`,
+  `shaders/ambient.wgsl`, `shaders/forward.wgsl`):**
+  - `MaterialDesc::{clearcoat: f32, clearcoat_roughness: f32}` and
+    `ImportedMaterialDesc::{clearcoat: f32, clearcoat_roughness: f32}` (defaults `0.0` / `0.08`; roughness
+    clamped `0.04..=1.0`). Packed into the existing 96-byte `MaterialGpu` without new buffers or layout
+    changes: `Material.emissive.w = clearcoat`, `Material.terrain.w = clearcoat_roughness` f32 bits.
+  - `Surface` appends `clearcoat` / `clearcoat_roughness` at the end (existing `make_surface` callers stay
+    compatible; `make_surface_coated` is used by the forward pass). Direct lighting evaluates a physically
+    energy-conserving top dielectric clearcoat layer (GGX D + height-correlated Smith V + Schlick Fresnel
+    F0 = 0.04) and attenuates the base diffuse/specular by `(1 - clearcoat * F_coat)`. Ambient lighting
+    evaluates the coat split-sum dielectric DFG/RDG reflection with its own sharper reflection direction and
+    attenuates the base indirect layers by the coat reflectance. With `clearcoat <= 0.0` both paths early-out
+    cleanly (exact single-layer PBR output, zero lobe cost).
+- **Micro-grain breakup & procedural weathering (`src/settings.rs`, `src/resources.rs`,
+  `shaders/material_textures.wgsl`):**
+  - New `MaterialSettings::weathering: f32` (`0.0..=1.0`, default `0.0`; packed into `MatKnobs.d.y`).
+    The pass also runs automatically on steep surfaces when weather wetness/rain exceeds `0.05`.
+    Skipped with zero texture fetches when both are off.
+  - High-frequency porous roughness breakup (`±0.05..0.09` at ~5-15 cm from the two 8/24-cell grunge
+    channels) plus a subtle micro-relief normal tilt in the local tangent plane (damped by wet film).
+  - Steep walls (`|ng.y| < 0.45` fading to `0.55`): single anisotropically stretched multi-frequency grunge
+    fetch creates vertical rain-runoff streaks: porous albedo stain darkening `0.72..1.0` and roughness
+    lowered to `<= 0.14` strictly along narrow wet trickle channels while dry patches stay matte. Weather
+    wetness on steep walls is masked to 22% so walls do not turn uniformly damp/glossy.
+  - Bottom-up damp contact grime anchors surfaces in the lowest `0.75 m` above `MK.c.x` (`ground_y`),
+    with organic breakup, darkening, slight roughness conditioning and gentle AO contact darkening.
+  - **TAA texture sharpness:** all material texture samples use `eval_material_core`'s derivative scale
+    `scale * 2^-0.25` under temporal upscaling (`render_scale < 1.0`), i.e. a clean negative mip bias of
+    `log2(scale) - 0.25`, keeping photogrammetry cracks, pavers and brick mortar sharp at grazing angles.
+    High/Ultra presets ship 16x material anisotropy (Low 4x, Medium 8x).
+- **Stronger grounding (`src/passes/gtao.rs`, `shaders/shadow_sampling.wgsl`, `shaders/local_lights.wgsl`):**
+  - GTAO defaults retuned for crisp short-range crevice occlusion: world radius `0.56 m` x `1.457`
+    (`0.816 m` Low/Medium, `0.938 m` High/Ultra with the 1.15 tier multiplier), falloff `0.60`,
+    final power `2.3`, thin-occluder compensation `0.28`, strength `1.0` (env overrides
+    `NOCTURNE_AO_RADIUS/FALLOFF/POWER/THIN/STRENGTH` still work). Multi-bounce ambient contrast is
+    unchanged (`ao_multibounce`) so crevices deepen without wide dark halos.
+  - Sun contact shadow now marches in screen space with inverse-depth overlap tests (two divides total
+    instead of a clip-space divide per step), fades only its final 12% (`smoothstep(0.88, 1.0, t)`), and is
+    skipped when the key light illuminance is zero.
+  - `local_contact_shadow` extends `contact_shadows != Off` to the **brightest local light** in
+    `eval_local_lights`: a short 6-step screen-space ray (`reach = 0.35 m`, `lift = 3 mm + 2.5 mm * depth`)
+    that subtracts the occluded fraction from the dominant local contribution (night streetlamps,
+    storefronts, lamps). When GTAO is active, pixels with `ao > 0.97` (fully open, no screen occluder within
+    the larger AO radius) skip the march; with GTAO off the 1x1 stub causes the ray to always run, so local
+    contact shadows never depend on GTAO.
+- **True photographic blacks (`src/types.rs`, `src/passes/volumetric_fog.rs`,
+  `shaders/volumetric_fog.wgsl`, `src/settings.rs`):**
+  - New `Environment::volumetric_ambient_scale: f32` (default `1.0`, backward-compatible; non-finite falls
+    back to `1.0`, clamped `0..=4`), passed in `VfogUniform.fog_tuning.x`. It scales only the ambient
+    sky/urban-fill scatter floor inside the volumetric fog inject kernel; direct sun/moon and local
+    spot/point light in-scatter are untouched. Tune to `0.15..0.35` at night so unlit alcoves stay
+    velvety dark while lamp cones remain richly visible.
+  - `ColorLutPreset::CyberpunkNoir` refined with `lut_filmic_toe` (smooth quadratic toe only below ~0.58
+    luma: deep rich blacks with preserved midtone detail) plus slightly stronger teal shadow separation
+    and localized chroma highlight preservation. It remains a 16^3 display-referred LUT preset; Neutral is
+    still bit-exact identity.
+- **Automated photorealism calibration (`crates/nocturne_render/tests/photoreal_materials.rs`):**
+  - Night calibration scene: high-relief procedural asphalt/concrete floor + weathered concrete wall,
+    resting matte-concrete, wooden and rusted-metal crates, matte-concrete / rusted-metal / dark metallic
+    clearcoat car-paint spheres, night streetlamp spot + cool rim spot, wetness/rain weather, volumetric
+    fog (`volumetric_ambient_scale = 0.22`) and CyberpunkNoir grade. Captures:
+    - `/data/nocturne-scratch/w9-photoreal/c1_calibration/material_and_grounding_qa.png` (1280x720)
+    - `/data/nocturne-scratch/w9-photoreal/c1_calibration/contact_shadow_comparison.png` (1920x540,
+      contact shadows OFF left vs ON right under the same night local light)
+  - Assertions/measurements: clearcoat=1.0 vs clearcoat=0.0 on the same dark metallic sphere raises the
+    peak luma `10.77 -> 22.55` (2.09x) and top-1% peak mean `2.00 -> 2.15` (1.08x) in an unclipped
+    exposure; local-light contact shadows darken the 3 cm contact seam under both resting blocks
+    (concrete ratio `0.433`, wood `0.634`, average `0.533 < 0.65`); zero wgpu validation errors and all
+    pass timings finite.
+  - Cost test at 1920x1200 High (1536x960 render, adjacent alternating-order paired 18-iteration
+    medians) measures the combined clearcoat + weathering + local-light contact-shadow added forward cost
+    at `+0.258..+0.289 ms` median (`+0.294 ms` p90 on the clean final run; budget `< 0.5 ms`), with
+    per-feature breakdown (last run: weather `+0.156 ms`, local contact shadow `+0.123 ms`, clearcoat
+    `+0.026 ms`; timing noise included).
+  - Full render suite includes the two new GPU tests: 194 passed, 1 ignored doc-test across unit and
+    integration binaries, 0 warnings, 0 wgpu validation errors, 0 unsafe.
+

@@ -62,9 +62,30 @@ fn eval_local_lights(world_pos: vec3f, n: vec3f, v: vec3f, s: Surface) -> vec3f 
     let offset = clusters.data[c * 2u];
     let count = min(clusters.data[c * 2u + 1u], CL_MAX_PER_PIXEL);
     var sum = vec3f(0.0);
+    var best = vec3f(0.0);
+    var best_ldir = vec3f(0.0, 1.0, 0.0);
+    var best_score = 0.0;
     for (var i = 0u; i < count; i = i + 1u) {
         let li = clusters.data[offset + i];
-        sum = sum + eval_one_light(light_buf.lights[li], world_pos, n, v, s);
+        let l = light_buf.lights[li];
+        let contrib = eval_one_light(l, world_pos, n, v, s);
+        sum = sum + contrib;
+        let score = max(contrib.r, max(contrib.g, contrib.b));
+        if (score > best_score) {
+            best_score = score;
+            best = contrib;
+            let to_l = l.pos_radius.xyz - world_pos;
+            best_ldir = to_l / max(length(to_l), 1e-4);
+        }
+    }
+    // Local-light screen-space contact shadow on the brightest local light (night streetlamps, storefronts):
+    // a short 6-step ray (~0.35 m reach) grounds objects with crisp seams the 512px shadow tiles miss.
+    if (best_score > 1e-6 && G.quality.y != 0u) {
+        let view_depth = dot(world_pos - G.camera_pos.xyz, G.camera_fwd.xyz);
+        let vis = local_contact_shadow(world_pos, s.ng, best_ldir, view_depth);
+        if (vis < 0.999) {
+            sum = max(sum - best * (1.0 - vis), vec3f(0.0));
+        }
     }
     return sum;
 }

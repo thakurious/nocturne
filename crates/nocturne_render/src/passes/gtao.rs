@@ -75,11 +75,11 @@ impl GtaoTuning {
     pub fn load() -> Self {
         let e = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(d);
         Self {
-            radius: e("NOCTURNE_AO_RADIUS", 0.75),
+            radius: e("NOCTURNE_AO_RADIUS", 0.56),
             radius_mult: 1.457,
-            falloff: e("NOCTURNE_AO_FALLOFF", 0.615),
-            final_power: e("NOCTURNE_AO_POWER", 2.2),
-            thin_comp: e("NOCTURNE_AO_THIN", 0.3),
+            falloff: e("NOCTURNE_AO_FALLOFF", 0.60),
+            final_power: e("NOCTURNE_AO_POWER", 2.3),
+            thin_comp: e("NOCTURNE_AO_THIN", 0.28),
             mip_bias: e("NOCTURNE_AO_MIPBIAS", 3.3),
             strength: e("NOCTURNE_AO_STRENGTH", 1.0),
         }

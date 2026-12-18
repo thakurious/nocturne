@@ -32,6 +32,7 @@ struct VfogUniform {
     grid: vec4f,           // x W, y H, z D, w aspect
     cfg: vec4f,            // x near fog (m), y far fog (m), z exposure, w history valid (1/0)
     weather: vec4f,        // x rain, y snow, z wetness, w lightning flash
+    fog_tuning: vec4f,     // x volumetric ambient scatter scale (Environment::volumetric_ambient_scale), yzw reserved
 }
 
 // Mirrors passes/shadows.rs ShadowUniform and shaders/lighting_bindings.wgsl ShadowData.
@@ -257,7 +258,7 @@ fn cs_froxel_inject(@builtin(global_invocation_id) gid: vec3u) {
     // Ambient sky / urban fill scatter: near-unity in daylight so bright sky keeps its radiance through haze;
     // kept subtle at night so local lamp cones stay moody instead of washing the whole street milky.
     let day = clamp(su.sun_illum.w, 0.0, 1.0);
-    let amb_scale = mix(0.045, 0.88, day);
+    let amb_scale = mix(0.045, 0.88, day) * su.fog_tuning.x;
     let amb = su.sky_horizon.xyz * amb_scale
         + su.sky_zenith.xyz * (amb_scale * 0.55)
         + su.ambient_fill.xyz * mix(0.015, 0.08, day)
@@ -314,6 +315,7 @@ struct VfogUniform {
     grid: vec4f,
     cfg: vec4f,
     weather: vec4f,
+    fog_tuning: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> su: VfogUniform;

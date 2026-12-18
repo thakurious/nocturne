@@ -272,29 +272,41 @@ fn lut_sat(c: [f32; 3], k: f32) -> [f32; 3] {
     [l + (c[0] - l) * k, l + (c[1] - l) * k, l + (c[2] - l) * k]
 }
 
+/// Filmic toe: pulls deep shadows down with a smooth quadratic toe while leaving midtones and highlights
+/// untouched, giving rich photographic blacks with no milky lift and no crushed midtone detail.
+#[inline]
+fn lut_filmic_toe(x: f32) -> f32 {
+    let t = x.clamp(0.0, 1.0);
+    let toe = t * t / (t + 0.035);
+    let w = 1.0 - lut_smooth(0.18, 0.58, t);
+    t + (toe - t) * (0.85 * w)
+}
+
 fn grade_preset_sample(preset: ColorLutPreset, c: [f32; 3]) -> [f32; 3] {
     let mut o = [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)];
     match preset {
         ColorLutPreset::Neutral => {}
         ColorLutPreset::CyberpunkNoir => {
-            o = lut_contrast(o, 0.20);
-            o = lut_sat(o, 1.10);
+            o = lut_contrast(o, 0.22);
+            // Crisp photographic filmic S-curve toe: deep rich darks, clean preserved midtones.
+            o = [lut_filmic_toe(o[0]), lut_filmic_toe(o[1]), lut_filmic_toe(o[2])];
+            o = lut_sat(o, 1.12);
             let l = lut_luma(o);
             let chroma = o[0].max(o[1]).max(o[2]) - o[0].min(o[1]).min(o[2]);
             // Deep teal-indigo shadows: lift green/blue while pulling red down in the darks.
             let s = (1.0 - lut_smooth(0.0, 0.55, l)).powi(2);
             o[0] -= 0.014 * s;
             o[1] += 0.016 * s;
-            o[2] += 0.052 * s;
+            o[2] += 0.056 * s;
             // Electric highlight preservation: boost chroma on saturated magenta/cyan/amber hues, keep neutral
             // highlights clean with only a faint warm-amber catch.
             let h = lut_smooth(0.50, 1.0, l);
             let chroma_w = lut_smooth(0.10, 0.42, chroma);
-            o = lut_sat(o, 1.0 + 0.14 * h * chroma_w);
+            o = lut_sat(o, 1.0 + 0.16 * h * chroma_w);
             let neutral_w = 1.0 - chroma_w;
-            o[0] += 0.014 * h * neutral_w;
+            o[0] += 0.015 * h * neutral_w;
             o[1] += 0.006 * h * neutral_w;
-            o[2] -= 0.006 * h * neutral_w;
+            o[2] -= 0.007 * h * neutral_w;
         }
         ColorLutPreset::GoldenKingdom => {
             o = lut_contrast(o, 0.26);
@@ -393,11 +405,15 @@ pub struct MaterialSettings {
     pub skirt_height: f32,
     /// Profiling bits (lab `--set ablate=N`): 1 skip normal maps, 2 skip ORM, 4 terrain uses one layer. 0 = nothing.
     pub ablate: u32,
+    /// Opt-in generic procedural weathering & micro-relief strength `0.0..=1.0` (0 = off, zero cost when also
+    /// dry): high-frequency porous roughness/normal breakup, vertical rain-runoff streaks, and bottom-up ground
+    /// contact grime. Wetness > 0.05 also drives the same pass automatically on steep surfaces.
+    pub weathering: f32,
 }
 
 impl Default for MaterialSettings {
     fn default() -> Self {
-        Self { detail: true, hex_tiling: 0.0, macro_variation: 0.0, dust: 0.0, skirt: 0.0, ground_y: 0.0, ground_radius: 0.0, skirt_height: 0.4, ablate: 0 }
+        Self { detail: true, hex_tiling: 0.0, macro_variation: 0.0, dust: 0.0, skirt: 0.0, ground_y: 0.0, ground_radius: 0.0, skirt_height: 0.4, ablate: 0, weathering: 0.0 }
     }
 }
 

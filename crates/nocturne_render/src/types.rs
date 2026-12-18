@@ -333,6 +333,10 @@ pub struct Environment {
     pub horizon_glow_intensity: f32,
     /// Angular elevation decay of the horizon glow in 1/radians (typical 3.0 to 6.0; larger = tighter band).
     pub horizon_glow_falloff: f32,
+    /// Scales the ambient sky/urban fill scatter inside the volumetric fog pass. Default 1.0 preserves existing
+    /// scenes; tuning it down to 0.15..0.35 at night keeps unlit air/alcoves deep dark while spot/point light
+    /// cones stay richly visible. (Ambient floor only: direct light in-scatter is untouched.)
+    pub volumetric_ambient_scale: f32,
 }
 
 impl Default for Environment {
@@ -379,6 +383,7 @@ impl Environment {
             horizon_glow_color: Vec3::ZERO,
             horizon_glow_intensity: 0.0,
             horizon_glow_falloff: 4.0,
+            volumetric_ambient_scale: 1.0,
         }
     }
 }
@@ -574,6 +579,12 @@ pub struct MaterialDesc<'a> {
     pub alpha_cutoff: Option<f32>, // W4-W8
     /// Draw both triangle faces (no back-face culling, flip shading normal on back faces). // W4-W8
     pub double_sided: bool, // W4-W8
+    /// Secondary top dielectric clearcoat lobe weight `0.0..=1.0` (`0.0` = off, zero extra shading cost).
+    /// Attenuates the base layer by the coat Fresnel and adds a Kelemen/Smith GGX clearcoat lobe
+    /// (F0 = 0.04) for two-layer car paint, lacquer, wet gloss and polished trim.
+    pub clearcoat: f32,
+    /// Perceptual roughness of the clearcoat lobe, clamped `0.04..=1.0` (default 0.08).
+    pub clearcoat_roughness: f32,
 }
 
 impl<'a> MaterialDesc<'a> {
@@ -594,6 +605,8 @@ impl<'a> MaterialDesc<'a> {
             detail_strength: 0.0,
             alpha_cutoff: None, // W4-W8
             double_sided: false, // W4-W8
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.08,
         }
     }
 }
