@@ -1243,25 +1243,44 @@ impl CityBlueprint {
                     MassingArchetype::SawtoothWarehouse => rng_build.range(0.0, 0.32),
                     MassingArchetype::CivicRotunda => rng_build.range(0.20, 0.60),
                 };
-                let height_m = (min_h + (max_h - min_h) * frac).clamp(min_h, max_h);
+                let base_h = (min_h + (max_h - min_h) * frac).clamp(min_h, max_h);
+                // Keep low-rise archetypes genuinely low so they can stand directly beside supertalls.
+                let type_cap = match massing {
+                    MassingArchetype::AlleyShopfront => 30.0,
+                    MassingArchetype::SawtoothWarehouse => 34.0,
+                    MassingArchetype::CourtyardMidrise => 70.0,
+                    MassingArchetype::CivicRotunda => 130.0,
+                    _ => max_h,
+                };
+                let height_m = base_h.min(type_cap.clamp(min_h, max_h)).max(min_h);
 
                 let w_range = sanitize_pair(district.parcel_width_range, 16.0, 36.0);
                 let d_range = sanitize_pair(district.parcel_depth_range, 14.0, 32.0);
                 let fill = match district.kind {
-                    DistrictKind::CorpCore => 0.80,
-                    DistrictKind::NeonMarket => 0.82,
-                    DistrictKind::TransitPlaza => 0.72,
-                    DistrictKind::HarborCanal => 0.78,
-                    DistrictKind::Megadocks => 0.82,
-                    DistrictKind::TheStacks => 0.82,
-                    DistrictKind::CliffSkyway => 0.78,
-                    DistrictKind::Custom(_) => 0.70,
+                    DistrictKind::CorpCore => 0.84,
+                    DistrictKind::NeonMarket => 0.86,
+                    DistrictKind::TransitPlaza => 0.84,
+                    DistrictKind::HarborCanal => 0.84,
+                    DistrictKind::Megadocks => 0.86,
+                    DistrictKind::TheStacks => 0.86,
+                    DistrictKind::CliffSkyway => 0.84,
+                    DistrictKind::Custom(_) => 0.78,
                 };
                 let aspect_w = ((w_range[0] + w_range[1]) / (d_range[0] + d_range[1]).max(1.0)).clamp(0.80, 1.25);
-                let max_w = (block_w * fill * aspect_w).clamp(4.0, block_w * 0.84);
-                let max_d = (block_d * fill / aspect_w).clamp(4.0, block_d * 0.84);
-                let world_w = rng_build.range(max_w * 0.72, max_w).clamp(4.0, max_w);
-                let world_d = rng_build.range(max_d * 0.72, max_d).clamp(4.0, max_d);
+                let max_w = (block_w * fill * aspect_w).clamp(4.0, block_w * 0.88);
+                let max_d = (block_d * fill / aspect_w).clamp(4.0, block_d * 0.88);
+                let mass_scale = match massing {
+                    MassingArchetype::SlopedBladeTower => rng_build.range(0.84, 0.98),
+                    MassingArchetype::SteppedSupertall => rng_build.range(0.86, 1.0),
+                    MassingArchetype::TwinSkybridge => rng_build.range(0.88, 1.0),
+                    MassingArchetype::CantileveredMegablock => rng_build.range(0.88, 1.0),
+                    MassingArchetype::CivicRotunda => rng_build.range(0.78, 0.94),
+                    MassingArchetype::CourtyardMidrise => rng_build.range(0.80, 0.96),
+                    MassingArchetype::AlleyShopfront => rng_build.range(0.82, 0.98),
+                    MassingArchetype::SawtoothWarehouse => rng_build.range(0.80, 0.96),
+                };
+                let world_w = (rng_build.range(max_w * 0.74, max_w) * mass_scale).clamp(4.0, max_w);
+                let world_d = (rng_build.range(max_d * 0.74, max_d) * mass_scale).clamp(4.0, max_d);
                 let rotate = rng_build.chance(0.25);
                 let yaw_roll = rng_build.f32();
                 let yaw = if rotate {
@@ -1271,15 +1290,26 @@ impl CityBlueprint {
                 } else {
                     PI
                 };
-                let (local_w, local_d) = if rotate {
-                    (world_d, world_w)
-                } else {
-                    (world_w, world_d)
-                };
                 let slack_x = ((block_w - world_w) * 0.5).max(0.0);
                 let slack_z = ((block_d - world_d) * 0.5).max(0.0);
-                let cx = 0.5 * (bx0 + bx1) + rng_build.range(-0.12 * slack_x, 0.12 * slack_x);
-                let cz = 0.5 * (bz0 + bz1) + rng_build.range(-0.12 * slack_z, 0.12 * slack_z);
+                let mut cx = 0.5 * (bx0 + bx1) + rng_build.range(-0.16 * slack_x, 0.16 * slack_x);
+                let mut cz = 0.5 * (bz0 + bz1) + rng_build.range(-0.16 * slack_z, 0.16 * slack_z);
+                // Front each parcel onto the street sidewalks (leaving rear setback / courtyards)
+                // so every street is a real, tight urban canyon instead of wide empty aprons.
+                let dir_x = if bx1 <= layout.center_x { 1.0f32 } else { -1.0 };
+                let dir_z = if bz1 <= layout.center_z { 1.0f32 } else { -1.0 };
+                let gap_x = 0.15 + 1.35 * rng_build.f32();
+                let gap_z = 0.15 + 1.35 * rng_build.f32();
+                let clearance_x = ROAD_BUILDING_CLEARANCE + gap_x;
+                let clearance_z = ROAD_BUILDING_CLEARANCE + gap_z;
+                let edge_x = if dir_x > 0.0 { bx1 } else { bx0 };
+                let edge_z = if dir_z > 0.0 { bz1 } else { bz0 };
+                let front_x = cx + dir_x * world_w * 0.5;
+                let front_z = cz + dir_z * world_d * 0.5;
+                let shift_x = ((edge_x * dir_x - clearance_x) - front_x * dir_x).max(0.0);
+                let shift_z = ((edge_z * dir_z - clearance_z) - front_z * dir_z).max(0.0);
+                cx += dir_x * shift_x;
+                cz += dir_z * shift_z;
 
                 let weather = sanitize_pair(district.weathering_range, 0.1, 0.8);
                 let weathering = rng_build.range(weather[0], weather[1]).clamp(0.0, 1.0);
@@ -1292,10 +1322,24 @@ impl CityBlueprint {
                 let emissive_dusk_offset_hr =
                     (rng_build.range(-0.75, 1.25) + phase_bias).clamp(-1.2, 1.8);
 
-                let radius = 0.5 * (local_w * local_w + local_d * local_d).sqrt();
-                let blocked = self.external_circle_blocked(cx, cz, radius)
-                    || self.street_footprint_blocked(cx, cz, local_w * 0.5, local_d * 0.5, yaw);
-                if !blocked {
+                // If a road / rail / canal exclusion clips the full parcel, step the footprint down
+                // instead of leaving the whole block empty.
+                let mut chosen: Option<(f32, f32, f32, f32)> = None;
+                let mut shrink = 1.0f32;
+                for _ in 0..5 {
+                    let ww = (world_w * shrink).max(4.5);
+                    let wd = (world_d * shrink).max(4.5);
+                    let (lw, ld) = if rotate { (wd, ww) } else { (ww, wd) };
+                    let radius = 0.5 * (lw * lw + ld * ld).sqrt();
+                    let blocked = self.external_circle_blocked(cx, cz, radius)
+                        || self.street_footprint_blocked(cx, cz, lw * 0.5, ld * 0.5, yaw);
+                    if !blocked {
+                        chosen = Some((ww, wd, lw, ld));
+                        break;
+                    }
+                    shrink *= 0.72;
+                }
+                if let Some((ww, wd, local_w, local_d)) = chosen {
                     all_buildings.push(ParcelBuilding {
                         building_id: make_building_id(self.seed, cell, block_idx),
                         center_xz: [cx, cz],
@@ -1315,6 +1359,7 @@ impl CityBlueprint {
                         emissive_dusk_offset_hr,
                         has_skybridge_to: None,
                     });
+                    let _ = (ww, wd);
                 }
                 block_idx += 1;
             }
@@ -2057,10 +2102,13 @@ impl CityBlueprint {
             }
             if b.height_m >= 30.0 && rng.chance((0.35 * density).clamp(0.05, 0.8)) {
                 let mono_h = rng.range(3.0, 6.5);
+                // Anchor the rooftop monolith frame flush to the real roof plane of this massing
+                // (never floating in mid-air above a lower core or wing roof).
+                let roof_y = roof_anchor_height(b);
                 push(
                     &mut signs,
                     &mut rng,
-                    Vec3::new(cx, b.height_m + 2.0, cz),
+                    Vec3::new(cx, roof_y + mono_h * 0.5 + 0.16, cz),
                     0.0,
                     [(hw * 0.8).clamp(3.5, 11.0), mono_h],
                     SignSlotKind::RooftopMonolith,
@@ -2622,16 +2670,42 @@ fn crown_options(m: MassingArchetype) -> &'static [CrownStyle] {
     }
 }
 
+fn roof_anchor_height(b: &ParcelBuilding) -> f32 {
+    let h = b.height_m.max(6.0);
+    let ph_std = (h * 0.15).clamp(4.4, 10.5).min(h * 0.36);
+    match b.massing {
+        MassingArchetype::AlleyShopfront => {
+            let ph = (h * 0.30).clamp(4.2, 5.4).min(h * 0.45);
+            let rem = (h - ph).max(2.5);
+            ph + (rem * 0.94).max(2.5)
+        }
+        MassingArchetype::CantileveredMegablock => {
+            ph_std + (h - ph_std).max(5.0) * 0.78
+        }
+        MassingArchetype::CourtyardMidrise => {
+            ph_std + (h - ph_std).max(5.0) * 0.88
+        }
+        MassingArchetype::SawtoothWarehouse => {
+            let base_y = 0.30f32;
+            let ph = (h * 0.22).clamp(3.4, 5.0).min(h * 0.35);
+            base_y + (h - base_y - ph).max(4.0)
+        }
+        _ => h,
+    }
+}
+
 fn occupancy_probability(kind: DistrictKind) -> f32 {
+    // Every urban parcel block is developed (or shrunk to fit exclusions), so elevated highway
+    // and street canyon views never reveal accidental bare slab voids.
     match kind {
-        DistrictKind::CorpCore => 0.85,
-        DistrictKind::NeonMarket => 0.95,
-        DistrictKind::TransitPlaza => 0.55,
-        DistrictKind::HarborCanal => 0.80,
-        DistrictKind::Megadocks => 0.85,
-        DistrictKind::TheStacks => 0.95,
-        DistrictKind::CliffSkyway => 0.80,
-        DistrictKind::Custom(_) => 0.72,
+        DistrictKind::CorpCore => 1.0,
+        DistrictKind::NeonMarket => 1.0,
+        DistrictKind::TransitPlaza => 1.0,
+        DistrictKind::HarborCanal => 1.0,
+        DistrictKind::Megadocks => 1.0,
+        DistrictKind::TheStacks => 1.0,
+        DistrictKind::CliffSkyway => 1.0,
+        DistrictKind::Custom(_) => 0.92,
     }
 }
 
@@ -3204,27 +3278,30 @@ fn cyberpunk_districts() -> Vec<DistrictDef> {
             DistrictKind::CorpCore,
             "Corp Core",
             vec![[-900.0, -1500.0], [300.0, -1500.0], [300.0, -300.0], [-900.0, -300.0]],
-            55.0,
+            18.0,
             290.0,
             [34.0, 56.0],
             [30.0, 52.0],
             [0.15, 0.55],
-            0.55,
+            0.60,
             0.65,
             0.90,
             vec![
-                (MassingArchetype::SteppedSupertall, 4.0),
+                (MassingArchetype::SteppedSupertall, 3.6),
                 (MassingArchetype::TwinSkybridge, 3.0),
-                (MassingArchetype::SlopedBladeTower, 2.5),
-                (MassingArchetype::CantileveredMegablock, 1.5),
-                (MassingArchetype::CourtyardMidrise, 0.6),
+                (MassingArchetype::SlopedBladeTower, 3.0),
+                (MassingArchetype::CantileveredMegablock, 2.0),
+                (MassingArchetype::CourtyardMidrise, 1.5),
+                (MassingArchetype::AlleyShopfront, 1.0),
+                (MassingArchetype::CivicRotunda, 1.1),
             ],
             vec![
                 "curtain_glass".into(),
                 "brushed_steel".into(),
                 "board_concrete".into(),
                 "dark_granite".into(),
-                "metal_weathered".into(),
+                "concrete_gritty".into(),
+                "brick_gritty".into(),
             ],
             vec![[0.15, 0.85, 1.0], [0.35, 0.65, 1.0], [0.90, 0.95, 1.0]],
         ),
@@ -3238,7 +3315,7 @@ fn cyberpunk_districts() -> Vec<DistrictDef> {
             [18.0, 34.0],
             [16.0, 30.0],
             [0.45, 0.95],
-            0.95,
+            0.98,
             1.00,
             0.80,
             vec![
@@ -3266,19 +3343,22 @@ fn cyberpunk_districts() -> Vec<DistrictDef> {
             DistrictKind::TransitPlaza,
             "Transit Plaza",
             vec![[-300.0, -300.0], [300.0, -300.0], [300.0, 300.0], [-300.0, 300.0]],
-            24.0,
-            120.0,
+            18.0,
+            150.0,
             [26.0, 46.0],
             [24.0, 42.0],
             [0.20, 0.65],
+            0.92,
             0.85,
-            0.80,
             1.20,
             vec![
                 (MassingArchetype::CivicRotunda, 3.0),
-                (MassingArchetype::SlopedBladeTower, 2.0),
-                (MassingArchetype::CourtyardMidrise, 2.0),
-                (MassingArchetype::SteppedSupertall, 1.5),
+                (MassingArchetype::SlopedBladeTower, 2.5),
+                (MassingArchetype::CourtyardMidrise, 1.8),
+                (MassingArchetype::SteppedSupertall, 2.0),
+                (MassingArchetype::CantileveredMegablock, 1.3),
+                (MassingArchetype::TwinSkybridge, 1.0),
+                (MassingArchetype::AlleyShopfront, 0.6),
             ],
             vec![
                 "concrete_pavers".into(),
@@ -3299,8 +3379,8 @@ fn cyberpunk_districts() -> Vec<DistrictDef> {
             [20.0, 38.0],
             [18.0, 34.0],
             [0.40, 0.95],
-            0.65,
-            0.55,
+            0.75,
+            0.62,
             0.70,
             vec![
                 (MassingArchetype::CourtyardMidrise, 3.0),
@@ -3322,16 +3402,16 @@ fn cyberpunk_districts() -> Vec<DistrictDef> {
             DistrictKind::Megadocks,
             "Megadocks",
             vec![[0.0, 300.0], [1500.0, 300.0], [1500.0, 1500.0], [0.0, 1500.0]],
-            12.0,
-            62.0,
+            10.0,
+            72.0,
             [34.0, 56.0],
             [24.0, 44.0],
             [0.50, 1.00],
-            0.50,
-            0.35,
+            0.62,
+            0.42,
             0.85,
             vec![
-                (MassingArchetype::SawtoothWarehouse, 4.0),
+                (MassingArchetype::SawtoothWarehouse, 4.5),
                 (MassingArchetype::CantileveredMegablock, 2.0),
                 (MassingArchetype::CourtyardMidrise, 1.2),
             ],
@@ -3356,19 +3436,19 @@ fn cyberpunk_districts() -> Vec<DistrictDef> {
                 [-300.0, 300.0],
                 [-1500.0, 300.0],
             ],
-            18.0,
-            96.0,
+            16.0,
+            108.0,
             [18.0, 32.0],
             [16.0, 28.0],
             [0.50, 1.00],
-            0.85,
-            0.70,
+            0.92,
+            0.78,
             0.75,
             vec![
-                (MassingArchetype::CourtyardMidrise, 3.0),
+                (MassingArchetype::CourtyardMidrise, 2.6),
                 (MassingArchetype::AlleyShopfront, 2.5),
-                (MassingArchetype::CantileveredMegablock, 2.0),
-                (MassingArchetype::TwinSkybridge, 1.2),
+                (MassingArchetype::CantileveredMegablock, 2.6),
+                (MassingArchetype::TwinSkybridge, 1.3),
             ],
             vec![
                 "brick_gritty".into(),
@@ -3384,26 +3464,28 @@ fn cyberpunk_districts() -> Vec<DistrictDef> {
             DistrictKind::CliffSkyway,
             "Cliff Skyway",
             vec![[300.0, -300.0], [1500.0, -300.0], [1500.0, 300.0], [300.0, 300.0]],
-            28.0,
-            165.0,
+            20.0,
+            180.0,
             [24.0, 42.0],
             [22.0, 38.0],
             [0.20, 0.70],
-            0.50,
-            0.75,
+            0.62,
+            0.82,
             0.95,
             vec![
-                (MassingArchetype::SlopedBladeTower, 3.0),
-                (MassingArchetype::SteppedSupertall, 2.2),
+                (MassingArchetype::SlopedBladeTower, 3.2),
+                (MassingArchetype::SteppedSupertall, 2.4),
                 (MassingArchetype::TwinSkybridge, 2.0),
-                (MassingArchetype::CantileveredMegablock, 1.2),
+                (MassingArchetype::CantileveredMegablock, 1.5),
+                (MassingArchetype::CourtyardMidrise, 1.2),
+                (MassingArchetype::AlleyShopfront, 0.5),
             ],
             vec![
                 "curtain_glass".into(),
                 "dark_granite".into(),
                 "brushed_steel".into(),
                 "board_concrete".into(),
-                "metal_weathered".into(),
+                "brick_gritty".into(),
             ],
             vec![[0.60, 0.25, 1.0], [0.25, 0.65, 1.0], [1.0, 0.75, 0.25]],
         ),
