@@ -113,7 +113,7 @@ fn make_fs_out(color: vec4f, n: vec3f, rough: f32) -> FsOut {
 fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
 #else
 @fragment
-fn fs_main(in: VsOut) -> FsOut {
+fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
 #endif
     // Derivatives in uniform control flow (used by every textureSampleGrad below).
     let ddx_p = dpdx(in.world);
@@ -151,7 +151,8 @@ fn fs_main(in: VsOut) -> FsOut {
     var ng = normalize(in.normal);
     if (!front_facing) { ng = -ng; }
 #else
-    let ng = normalize(in.normal);
+    var ng = normalize(in.normal);
+    if (!front_facing) { ng = -ng; }
 #endif
     if (m.ids.y == 2u) {
         let glass = eval_interior_glass(
@@ -253,5 +254,8 @@ fn fs_main(in: VsOut) -> FsOut {
 #endif
 #endif
     // Pre-exposure (docs/WAVE2.md section 4): the HDR target holds exposed radiance.
-    return make_fs_out(vec4f(max(lo, vec3f(0.0)) * G.exposure.x, 1.0), mo.normal, mo.roughness);
+    // SSR traces the visually effective glossy lobe: a clearcoat layer over a rougher base coat reflects
+    // with the coat's own sharp roughness, not the base roughness underneath it.
+    let ssr_rough = mix(mo.roughness, min(mo.roughness, mo.clearcoat_roughness), clamp(mo.clearcoat, 0.0, 1.0));
+    return make_fs_out(vec4f(max(lo, vec3f(0.0)) * G.exposure.x, 1.0), mo.normal, ssr_rough);
 }

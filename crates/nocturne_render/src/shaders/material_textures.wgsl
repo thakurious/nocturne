@@ -442,7 +442,10 @@ fn eval_surface_weathering(o_in: MatOut, p: vec3f, ng: vec3f, ddx_p: vec3f, ddy_
     if (strength <= 0.001) { return o; }
     let wet = clamp(G.weather.z, 0.0, 1.0);
     let rain = clamp(G.weather.x, 0.0, 1.0);
-    let porosity = (1.0 - clamp(o.metallic, 0.0, 1.0)) * smoothstep(0.22, 0.72, o.roughness);
+    // Impervious clearcoat lacquer (automotive paint, glazed ceramic, coated metal) does not absorb porous grime.
+    let lacquer = smoothstep(0.20, 0.55, o.clearcoat);
+    let porous_scale = 1.0 - lacquer;
+    let porosity = (1.0 - clamp(o.metallic, 0.0, 1.0)) * smoothstep(0.22, 0.72, o.roughness) * porous_scale;
     let steep = 1.0 - smoothstep(0.32, 0.55, abs(ng.y));
     if (porosity <= 0.015) { return o; }
 
@@ -498,7 +501,7 @@ fn eval_surface_weathering(o_in: MatOut, p: vec3f, ng: vec3f, ddx_p: vec3f, ddy_
         let vertical = 1.0 - smoothstep(0.72, 0.94, abs(ng.y));
         let splash = clamp(max(smoothstep(0.10, 0.40, wet), clamp(MK.d.y, 0.0, 1.0)), 0.0, 1.0);
         let breakup = 0.55 + 0.45 * (0.55 * grain + 0.45 * grain_tex.r);
-        let grime = band * vertical * strength * splash * breakup;
+        let grime = band * vertical * strength * splash * breakup * porous_scale;
         if (grime > 0.001) {
             let dirt = vec3f(0.030, 0.024, 0.016);
             o.albedo = mix(o.albedo, o.albedo * 0.58 + dirt, grime * 0.72);
@@ -625,6 +628,14 @@ fn eval_weather_tracks(o_in: MatOut, p: vec3f, ng: vec3f, ddx_p: vec3f, ddy_p: v
     if (outdoor_exposure(p) <= 0.001) {
         return o;
     }
+    // Impervious clearcoat lacquer (automotive paint, glazed ceramic, coated metal) never absorbs porous
+    // wetness, never turns muddy under contact grime and never grows flat standing puddles.
+    let lacquer = smoothstep(0.20, 0.55, o.clearcoat);
+    let porous_scale = 1.0 - lacquer;
+    // Wet lacquer itself just slicken the coat layer slightly.
+    if (wet > 0.05 && lacquer > 0.05) {
+        o.clearcoat_roughness = mix(o.clearcoat_roughness, min(o.clearcoat_roughness, 0.018), wet * lacquer * 0.65);
+    }
 
     // Shared grunge noise (coarse basins + micro breakup) only fetched when weather actually needs it.
     var g_macro = 0.5;
@@ -661,7 +672,7 @@ fn eval_weather_tracks(o_in: MatOut, p: vec3f, ng: vec3f, ddx_p: vec3f, ddy_p: v
         // pass above): only the channel itself turns glossy wet, so dry wall patches never look uniformly dammed.
         let steep = 1.0 - smoothstep(0.45, 0.70, abs(ng.y));
         let runoff_steep = steep * select(0.0, 1.0, wet > 0.05 || clamp(MK.d.y, 0.0, 1.0) > 0.0);
-        let wet_eff = wet * mix(1.0, 0.22, runoff_steep);
+        let wet_eff = wet * mix(1.0, 0.22, runoff_steep) * porous_scale;
         o.albedo *= mix(vec3f(1.0), vec3f(0.48), porosity * wet_eff);
         let damp_base = select(0.25 + 0.06 * g_break, 0.29 + 0.06 * g_break, is_ground);
         let damp_rough = clamp(damp_base + (g_macro - 0.5) * 0.05, 0.24, 0.38);
@@ -680,10 +691,10 @@ fn eval_weather_tracks(o_in: MatOut, p: vec3f, ng: vec3f, ddx_p: vec3f, ddy_p: v
         let field = smoothstep(p_thresh - soft, p_thresh + soft, n);
         let not_veg = 1.0 - 0.98 * pre_wet_veg;
         let terrain_cap = select(1.0, 0.55, is_ground);
-        let shore_base = flat * smoothstep(0.02, 0.35, puddle_lvl) * not_veg * terrain_cap;
+        let shore_base = flat * smoothstep(0.02, 0.35, puddle_lvl) * not_veg * terrain_cap * porous_scale;
         let puddle = field * shore_base;
         // Tracks that sit inside puddles slightly deepen the pooled water look (still suppressed on meadow grass).
-        let trough_w = trough * tr.mask * puddle_lvl * 0.85 * flat * not_veg;
+        let trough_w = trough * tr.mask * puddle_lvl * 0.85 * flat * not_veg * porous_scale;
         let pd = max(puddle, trough_w);
         // Normal flattening uses a wider anti-aliased shoreline feather than the surface mask: the puddle
         // interior stays a razor-sharp mirror while the mirror plane eases across the damp rim, removing the
@@ -709,14 +720,15 @@ fn eval_weather_tracks(o_in: MatOut, p: vec3f, ng: vec3f, ddx_p: vec3f, ddy_p: v
     }
 
     // ---- ground deformation tracks: carved normals, dark muddy troughs, wet rut sheen ----
-    if (tr.mask > 0.001) {
-        let slope_k = 0.9;
+    let tr_porous = tr.mask * porous_scale;
+    if (tr_porous > 0.001) {
+        let slope_k = 0.9 * porous_scale;
         o.normal = normalize(vec3f(o.normal.x - tr.grad.x * slope_k, o.normal.y, o.normal.z - tr.grad.y * slope_k));
         let mud = vec3f(0.085, 0.062, 0.040);
-        o.albedo = mix(o.albedo, mud, trough * 0.62 * tr.mask);
-        o.roughness = mix(o.roughness, 0.82, trough * 0.40 * tr.mask);
+        o.albedo = mix(o.albedo, mud, trough * 0.62 * tr_porous);
+        o.roughness = mix(o.roughness, 0.82, trough * 0.40 * tr_porous);
         if (wet > 0.4 && tr.depth > 0.004) {
-            let sheen = smoothstep(0.4, 0.85, wet) * smoothstep(0.015, 0.075, tr.depth) * tr.mask;
+            let sheen = smoothstep(0.4, 0.85, wet) * smoothstep(0.015, 0.075, tr.depth) * tr_porous;
             o.roughness = mix(o.roughness, 0.06, sheen);
             o.albedo = mix(o.albedo, vec3f(0.032, 0.038, 0.045), sheen * 0.48);
         }

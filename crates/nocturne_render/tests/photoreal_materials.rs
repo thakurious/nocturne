@@ -741,3 +741,174 @@ fn photoreal_added_gpu_overhead_under_half_ms_1920x1200_high() {
     assert!(median < 0.5, "added photorealism GPU overhead {median:.3} ms must stay under 0.5 ms");
     assert_eq!(gpu.errors(), 0);
 }
+
+fn region_luma_stats(px: &[u8], w: u32, h: u32, cam: &Camera, center: Vec3, radius: f32) -> (f32, f32, f32, f32) {
+    let (cx, cy, depth) = project_px(cam, w, h, center);
+    let fov = cam.fov_y * 0.5;
+    let r_px = radius * (h as f32 * 0.5) / (depth * fov.tan()).max(1e-4);
+    let x0 = ((cx - r_px).floor() as i32).clamp(0, w as i32 - 1);
+    let x1 = ((cx + r_px).ceil() as i32).clamp(0, w as i32 - 1);
+    let y0 = ((cy - r_px).floor() as i32).clamp(0, h as i32 - 1);
+    let y1 = ((cy + r_px).ceil() as i32).clamp(0, h as i32 - 1);
+    let mut vals = Vec::new();
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            if dx * dx + dy * dy <= r_px * r_px {
+                let i = ((y as usize) * w as usize + x as usize) * 4;
+                vals.push(luma(&px[i..i + 4]));
+            }
+        }
+    }
+    assert!(!vals.is_empty(), "sphere region must cover pixels");
+    let mean = vals.iter().sum::<f32>() / vals.len() as f32;
+    let var = vals.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / vals.len() as f32;
+    let min = vals.iter().copied().fold(f32::INFINITY, f32::min);
+    let max = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    (mean, var.sqrt(), min, max)
+}
+
+#[test]
+fn clearcoat_lacquer_ssr_reflection_and_wet_weathered_sheen() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = match create_device(None) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("SKIP (no GPU): {e}");
+            return;
+        }
+    };
+    let (w, h) = (640u32, 360u32);
+    let mut settings = base_settings();
+    settings.render_scale = 1.0;
+    settings.taa = false;
+    settings.ssr = true;
+    settings.ssr_quality = Level::High;
+    settings.bloom = false;
+    settings.sharpen = 0.0;
+    settings.post.grain = 0.0;
+    settings.post.vignette = 0.0;
+    settings.post.bloom_strength = 0.0;
+    settings.post.contrast = 1.0;
+    settings.post.saturation = 1.0;
+    settings.post.color_grade = ColorGrade::default();
+    settings.post.tonemapper = Tonemapper::Neutral;
+    settings.material.weathering = 0.0;
+    settings.volumetric_fog_quality = Level::Off;
+    settings.fog_quality = Level::Off;
+    settings.clouds_quality = Level::Off;
+    settings.gtao_quality = Level::Off;
+    settings.contact_shadows = Level::Off;
+    settings.shadows.cascades = 0;
+    let mut r = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, w, h, settings);
+
+    let paint = make_texture_set(
+        64,
+        &TexSpec { base: [32.0, 46.0, 92.0], rough: 0.22, metal: 0.85, rough_var: 0.04, bump: 0.12, seed: 77 },
+    );
+    let coat = create_mat(&mut r, &paint.0, &paint.1, &paint.2, 1.2, false, 1.0, 0.025);
+    let plain = create_mat(&mut r, &paint.0, &paint.1, &paint.2, 1.2, false, 0.0, 0.025);
+
+    let albedo = TextureData::solid(8, 8, TextureKind::Srgb, [255, 255, 255, 255]);
+    let normal = TextureData::solid(8, 8, TextureKind::Linear, [128, 128, 255, 255]);
+    let orm = TextureData::solid(8, 8, TextureKind::Linear, [255, 255, 0, 128]);
+    let mut panel_desc = MaterialDesc::standard(&albedo, &normal, &orm);
+    panel_desc.base_color = [0.02, 0.03, 0.04, 1.0];
+    panel_desc.roughness = 1.0;
+    panel_desc.metallic = 0.0;
+    panel_desc.detail_strength = 0.0;
+    panel_desc.emissive = [3.2, 2.1, 0.55];
+    let panel_mat = r.create_material(&panel_desc);
+    let panel_mesh = r.upload_mesh(&wall_quad(-3.2, 3.2, 0.0, 3.8, -2.6));
+    let sphere_mesh = r.upload_mesh(&uv_sphere(28, 44));
+    let sphere_c = Vec3::new(0.0, 0.9, 0.0);
+    let sphere_r = 0.52;
+    let sphere_xf = Mat4::from_scale_rotation_translation(Vec3::splat(sphere_r), Quat::IDENTITY, sphere_c);
+    let cam = Camera::look_at(Vec3::new(0.0, 0.95, 2.9), Vec3::new(0.0, 0.9, 0.0), 46f32.to_radians());
+
+    let mut env = night_env();
+    env.sky_zenith = Vec3::splat(0.0008);
+    env.sky_horizon = Vec3::splat(0.0012);
+    env.ground_ambient = Vec3::splat(0.0005);
+    env.ambient_fill = Vec3::splat(0.0010);
+    env.ambient_cube = [Vec3::splat(0.0012); 6];
+    env.exposure_bias = 0.0;
+    env.sun_illuminance = Vec3::ZERO;
+    env.moon_illuminance = Vec3::ZERO;
+
+    let render_one = |r: &mut Renderer, mat: MaterialId, weather: WeatherState, weathering: f32, ssr_on: bool| -> Vec<u8> {
+        let mut s = settings;
+        s.ssr = ssr_on;
+        s.ssr_quality = if ssr_on { Level::High } else { Level::Off };
+        s.material.weathering = weathering;
+        r.set_settings(s);
+        r.set_weather(&weather);
+        r.reset_history();
+        let instances = [
+            MeshInstance::new(sphere_mesh, mat, sphere_xf),
+            MeshInstance::new(panel_mesh, panel_mat, Mat4::IDENTITY),
+        ];
+        let ui = UiDrawList::default();
+        let frame = RenderFrame {
+            camera: cam,
+            time: 0.5,
+            dt: 1.0 / 60.0,
+            env,
+            instances: &instances,
+            lights: &[],
+            particles: &[],
+            decals: &[],
+            lines: &[],
+            ui: &ui,
+            water: &[],
+            grass: None,
+            impostors: &[],
+        };
+        let (px, _) = r.render_to_rgba8_with_stats(&frame);
+        assert_eq!(gpu.errors(), 0, "clearcoat SSR test frame must have zero wgpu validation errors");
+        assert!(px.chunks_exact(4).all(|p| p[3] == 255), "readback must be opaque RGBA8");
+        px
+    };
+
+    // (a) Curved clearcoat gets Hi-Z SSR of the nearby bright emitter; identical matte sphere does not.
+    let dry = WeatherState::default();
+    let coat_on = render_one(&mut r, coat, dry, 0.0, true);
+    let plain_on = render_one(&mut r, plain, dry, 0.0, true);
+    let (coat_mean, coat_std, _, coat_max) = region_luma_stats(&coat_on, w, h, &cam, sphere_c, sphere_r);
+    let (plain_mean, plain_std, _, plain_max) = region_luma_stats(&plain_on, w, h, &cam, sphere_c, sphere_r);
+    // Same clearcoat but SSR disabled proves the screen-space reflection itself contributes the contrast.
+    let coat_off_px = render_one(&mut r, coat, dry, 0.0, false);
+    let (_, coat_off_std, _, coat_off_max) = region_luma_stats(&coat_off_px, w, h, &cam, sphere_c, sphere_r);
+    eprintln!(
+        "Clearcoat SSR: coat std {coat_std:.2} max {coat_max:.1} mean {coat_mean:.2}; plain std {plain_std:.2} max {plain_max:.1} mean {plain_mean:.2}; coat no-SSR std {coat_off_std:.2} max {coat_off_max:.1}"
+    );
+    assert!(
+        coat_std > plain_std * 1.35 && coat_max > plain_max * 1.25,
+        "clearcoat curved surface must receive measurably stronger SSR reflection contrast than identical matte surface: coat std {coat_std:.2}/max {coat_max:.1} vs plain std {plain_std:.2}/max {plain_max:.1}"
+    );
+    assert!(
+        coat_std > coat_off_std * 1.20 || coat_max > coat_off_max * 1.15,
+        "Hi-Z SSR must measurably add the emitter reflection on clearcoat: SSR std {coat_std:.2}/max {coat_max:.1} vs no-SSR std {coat_off_std:.2}/max {coat_off_max:.1}"
+    );
+
+    // (b) Heavy wetness + puddle + city weathering never muddy/porous-stain clearcoat lacquer.
+    let wet = WeatherState::from_params(0.75, 0.0, 0.85, 0.70, 0.0);
+    let coat_wet = render_one(&mut r, coat, wet, 0.85, true);
+    let plain_wet = render_one(&mut r, plain, wet, 0.85, true);
+    let (wm, ws, _, wmax) = region_luma_stats(&coat_wet, w, h, &cam, sphere_c, sphere_r);
+    let (pm, ps, _, pmax) = region_luma_stats(&plain_wet, w, h, &cam, sphere_c, sphere_r);
+    eprintln!(
+        "Wet weathered clearcoat: coat mean {wm:.2} std {ws:.2} max {wmax:.1}; plain mean {pm:.2} std {ps:.2} max {pmax:.1}"
+    );
+    assert!(wm.is_finite() && ws.is_finite() && wmax.is_finite(), "wet weathered clearcoat metrics must be finite");
+    assert!(
+        ws > ps * 1.25 && wmax > pmax * 1.15,
+        "clearcoat lacquer must keep its glossy reflection sheen under weathering 0.85 + wet 0.85 + puddle 0.70: coat std {ws:.2}/max {wmax:.1} vs plain std {ps:.2}/max {pmax:.1}"
+    );
+    assert!(
+        wm > coat_mean * 0.35,
+        "wet weathered clearcoat must not be crushed dark by pore weathering/puddle clamp: dry mean {coat_mean:.2}, wet mean {wm:.2}"
+    );
+    assert_eq!(gpu.errors(), 0);
+}

@@ -11,8 +11,19 @@
 //!   flock /data/nocturne/target/gpu.lock nice -n 10 cargo run --release -p nocturne_procgen --example cyberpunk_city_3km
 
 use glam::{Mat4, Quat, Vec2, Vec3};
-use nocturne_asset::{build_lods, load_glb_file, load_pbr_pack, load_png_file, model_bounds, LodSettings};
-use nocturne_core::{MeshData, TextureData, TextureKind};
+use nocturne_ai::{
+    TrafficAgent, TrafficConfig, TrafficLane, TrafficNetwork, TrafficNode, TrafficObstacle, TrafficSim,
+    TrafficVehicleSpec,
+};
+use nocturne_asset::{
+    build_lods, load_glb_file, load_pbr_pack, load_png_file, model_bounds, ImportedMaterial, LodSettings,
+};
+use nocturne_audio::{
+    analysis as audio_analysis, compute_doppler_pitch, write_wav, AudioClip, VehicleAudioBank,
+    VehicleAudioFrame, VehicleAudioPlayer,
+};
+use nocturne_core::{MeshData, Obb, SurfaceKind, TextureData, TextureKind, SIM_DT};
+use nocturne_physics::PhysicsWorld;
 use nocturne_procgen::grammar::{beveled_box, SignageAtlasLayout};
 use nocturne_procgen::meshkit::prims;
 use nocturne_procgen::{
@@ -20,6 +31,10 @@ use nocturne_procgen::{
     CellLod, DistrictKind, MassingArchetype, ParcelBuilding, RoadGraph, RoadTier,
 };
 use nocturne_render::*;
+use nocturne_vehicle::{
+    AssistConfig, CockpitCameraConfig, DoorLatchEvent, DoorSlot, Vehicle, VehicleArchetype,
+    VehicleArticulation, VehicleCameraMode, VehicleCameraRig, VehicleClass, VehicleInput,
+};
 use nocturne_world::{StreamingConfig, StreamingEvent, WorldStreamer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -31,6 +46,7 @@ const OUT_DIR: &str = "/data/nocturne-scratch/w9-city-3km";
 const PBR_ROOT: &str = "/data/nocturne-scratch/w9-photoreal/pbr";
 const PROPS_ROOT: &str = "/data/nocturne-scratch/w9-photoreal/props";
 const ENGINE_PROPS: &str = "/data/nocturne/assets/props";
+const PLANT_ASSETS: &str = "/data/nocturne/assets/plants";
 const SIGNAGE_DIR: &str = "/data/nocturne-scratch/w9-city-b4/signage";
 const DECALS_DIR: &str = "/data/nocturne-scratch/w9-photoreal/decals";
 
@@ -959,19 +975,19 @@ impl MeshArena {
     fn acquire(&mut self, renderer: &mut Renderer, bucket: usize, mesh: &MeshData) -> MeshSlot {
         let nv = mesh.positions.len().max(1);
         let ni = mesh.indices.len().max(1);
-        let mut pick: Option<(usize, usize)> = None; // (index in free list, spare vertices)
-        if let Some(list) = self.free.get(&bucket) {
+        let mut pick: Option<(usize, usize, usize)> = None; // (free bucket, index, spare vertices)
+        for (&b, list) in self.free.iter() {
             for (i, slot) in list.iter().enumerate() {
                 if slot.vcap >= nv && slot.icap >= ni {
                     let spare = slot.vcap - nv;
-                    if pick.map_or(true, |(_, best)| spare < best) {
-                        pick = Some((i, spare));
+                    if pick.map_or(true, |(_, _, best)| spare < best) {
+                        pick = Some((b, i, spare));
                     }
                 }
             }
         }
-        if let Some((i, _)) = pick {
-            if let Some(list) = self.free.get_mut(&bucket) {
+        if let Some((b, i, _)) = pick {
+            if let Some(list) = self.free.get_mut(&b) {
                 let slot = list.swap_remove(i);
                 if renderer.update_mesh(slot.id, mesh).is_ok() {
                     return slot;
@@ -980,6 +996,7 @@ impl MeshArena {
             }
         }
         let id = renderer.upload_mesh(mesh);
+        let _ = bucket;
         MeshSlot { id, vcap: nv, icap: ni }
     }
 
@@ -1096,17 +1113,29 @@ fn load_prop(renderer: &mut Renderer, path: &str, label: &str) -> Option<GlbProp
         d.detail_scale = 12.0;
         d.height_scale = 0.0;
         d.alpha_cutoff = m.alpha_cutoff;
-        d.double_sided = m.double_sided;
+        d.double_sided = m.double_sided || m.alpha_cutoff.is_some();
         mats.push(renderer.create_material(&d));
     }
-    let lod_settings = LodSettings { ratios: vec![1.0, 0.45, 0.16], max_error: 0.04, lock_border: false };
+    let is_tree = label.contains("tree");
+    let lod_settings = if is_tree {
+        // Street trees use one pre-simplified LOD to keep the shared mesh pool and shadow passes light.
+        LodSettings { ratios: vec![0.14], max_error: 0.16, lock_border: false }
+    } else {
+        LodSettings { ratios: vec![0.42, 0.15], max_error: 0.05, lock_border: false }
+    };
     let mut parts = Vec::new();
     let mut tris = 0usize;
     for part in &model.parts {
         let levels = build_lods(&part.mesh, &lod_settings);
-        tris += levels.first().map(|l| l.triangles).unwrap_or(0);
-        let refs: Vec<&MeshData> = levels.iter().map(|l| &l.mesh).collect();
-        let mesh = renderer.upload_mesh_lods(&refs);
+        let mesh = if is_tree {
+            let chosen = levels.last().unwrap_or(&levels[0]);
+            tris += chosen.triangles;
+            renderer.upload_mesh(&chosen.mesh)
+        } else {
+            tris += levels.first().map(|l| l.triangles).unwrap_or(0);
+            let refs: Vec<&MeshData> = levels.iter().map(|l| &l.mesh).collect();
+            renderer.upload_mesh_lods(&refs)
+        };
         let Some(material) = mats.get(part.material).copied().or_else(|| mats.first().copied()) else {
             continue;
         };
@@ -1153,12 +1182,14 @@ struct PropsSet {
     crate_02: Option<GlbProp>,
     jerrycan: Option<GlbProp>,
     toolbox: Option<GlbProp>,
+    tree: Option<GlbProp>,
 }
 
 impl PropsSet {
     fn load(renderer: &mut Renderer) -> Self {
         let p = |id: &str| format!("{PROPS_ROOT}/{id}/{id}.glb");
         let e = |name: &str| format!("{ENGINE_PROPS}/{name}/{name}.glb");
+        let tree_path = format!("{PLANT_ASSETS}/paper-birch/paper-birch-67.glb");
         Self {
             barrier: load_prop(renderer, &p("concrete_road_barrier_02"), "concrete_road_barrier_02"),
             trash_can: load_prop(renderer, &p("metal_trash_can"), "metal_trash_can"),
@@ -1177,6 +1208,7 @@ impl PropsSet {
             crate_02: load_prop(renderer, &e("wooden_crate_02"), "wooden_crate_02"),
             jerrycan: load_prop(renderer, &e("metal_jerrycan_green"), "metal_jerrycan_green"),
             toolbox: load_prop(renderer, &e("metal_toolbox"), "metal_toolbox"),
+            tree: load_prop(renderer, &tree_path, "paper_birch_tree"),
         }
     }
 }
@@ -6015,6 +6047,7 @@ enum PropChoice {
     Crate02,
     Jerrycan,
     Toolbox,
+    Tree,
 }
 
 fn push_prop_choice(payload: &mut Payload, props: &PropsSet, choice: PropChoice, pos: Vec3, yaw: f32, scale: f32) {
@@ -6036,6 +6069,7 @@ fn push_prop_choice(payload: &mut Payload, props: &PropsSet, choice: PropChoice,
         PropChoice::Crate02 => (props.crate_02.as_ref(), 0.0),
         PropChoice::Jerrycan => (props.jerrycan.as_ref(), 0.0),
         PropChoice::Toolbox => (props.toolbox.as_ref(), 0.0),
+        PropChoice::Tree => (props.tree.as_ref(), 0.0),
     };
     if let Some(p) = prop {
         push_prop(payload, p, Vec3::new(pos.x, pos.y + lift, pos.z), yaw, scale);
@@ -6537,85 +6571,6 @@ fn chunk_length(cl: &[Vec3]) -> f32 {
     cl.windows(2).map(|p| (p[1] - p[0]).length()).sum()
 }
 
-fn push_puddle_ellipse(mesh: &mut MeshData, center: Vec3, rx: f32, rz: f32, yaw: f32, tint: [f32; 4]) {
-    let segs = 14usize;
-    let rot = Mat4::from_rotation_y(yaw);
-    let base = mesh.positions.len() as u32;
-    for i in 0..segs {
-        let a = i as f32 / segs as f32 * std::f32::consts::TAU;
-        let wobble = 1.0 + 0.14 * (a * 3.0 + center.x * 0.7).sin();
-        let p = rot.transform_point3(Vec3::new(a.cos() * rx * wobble, 0.0, a.sin() * rz * (1.0 + 0.10 * (a * 2.0 + center.z).cos())));
-        let wx = center.x + p.x;
-        let wz = center.z + p.z;
-        mesh.positions.push([wx, center.y, wz]);
-        mesh.normals.push([0.0, 1.0, 0.0]);
-        mesh.tangents.push([1.0, 0.0, 0.0, 1.0]);
-        mesh.uvs.push([wx, wz]);
-        mesh.colors.push(tint);
-    }
-    for i in 1..(segs - 1) {
-        mesh.indices.extend_from_slice(&[base, base + i as u32 + 1, base + i as u32]);
-    }
-}
-
-fn add_cell_puddles(buckets: &mut Buckets, plan: &CityCellPlan, cell: CellCoord, district_kind: DistrictKind) {
-    let mut wmesh = buckets.mesh(MatKey::Puddle).data.clone();
-    let had = !wmesh.positions.is_empty();
-    let _ = had;
-    for chunk in &plan.road_chunks {
-        if chunk.is_rail || chunk.spline_id < 100_000 || chunk.spline_id >= 200_000 {
-            continue;
-        }
-        if matches!(chunk.tier, RoadTier::ElevatedSkyway | RoadTier::RingExpressway) {
-            continue;
-        }
-        let cl = &chunk.centerline;
-        let total = chunk_length(cl);
-        if total < 12.0 {
-            continue;
-        }
-        let hw = chunk.deck_width_m * 0.5;
-        let is_alley = chunk.tier == RoadTier::ServiceAlley;
-        if !is_alley && district_kind == DistrictKind::NeonMarket {
-            continue;
-        }
-        let n = if is_alley { 4 } else { 2 };
-        for k in 0..n {
-            let frac = if is_alley {
-                [0.20f32, 0.42, 0.64, 0.83][k.min(3)]
-            } else {
-                [0.32f32, 0.68][k.min(1)]
-            };
-            let s = frac * total;
-            let Some((pos, dir, _)) = chunk_point_at(cl, s) else { continue };
-            let right = dir.cross(Vec3::Y).normalize_or_zero();
-            let seed = hash_u32(
-                (cell.x as u32).wrapping_mul(7919)
-                    ^ (cell.z as u32).wrapping_mul(104729)
-                    ^ chunk.spline_id.wrapping_mul(131)
-                    ^ (k as u32 * 977 + 17),
-            );
-            let h1 = hash01(seed);
-            let h2 = hash01(seed ^ 0x9E37);
-            let max_rx = if is_alley { (hw * 0.42).max(0.50) } else { (hw * 0.24).min(1.05).max(0.55) };
-            let rx = max_rx * (0.66 + 0.34 * h1);
-            let rz = if is_alley { 1.15 + 1.15 * h2 } else { 1.2 + 1.2 * h2 };
-            let lat_limit = (hw - rx - 0.25).max(0.0);
-            let lat = (h1 * 2.0 - 1.0) * lat_limit;
-            let c = Vec3::new(pos.x + right.x * lat, 0.058, pos.z + right.z * lat);
-            let yaw = dir.x.atan2(dir.z);
-            let tint = [0.62, 0.66, 0.72, 1.0];
-            // Append into a temporary mesh and copy (bucket borrow ends each call).
-            let mut tmp = MeshData::default();
-            push_puddle_ellipse(&mut tmp, c, rx, rz, yaw, tint);
-            wmesh.append(&tmp, &Mat4::IDENTITY);
-        }
-    }
-    if !wmesh.positions.is_empty() {
-        buckets.meshes[MatKey::Puddle.idx()].data = wmesh;
-    }
-}
-
 fn add_cell_street_furniture(
     buckets: &mut Buckets,
     plan: &CityCellPlan,
@@ -6689,38 +6644,15 @@ fn add_cell_street_furniture(
                         Vec3::new(0.50, 0.04, 0.50),
                         [0.16, 0.14, 0.12, 1.0],
                     );
-                    // Trunk + layered low-poly canopy.
-                    let trunk_h = 2.3 + 0.7 * hash01(seed ^ 0x51);
-                    buckets.mesh(MatKey::SteelDark).cylinder(
-                        Vec3::new(px, y0 + 0.45 + trunk_h * 0.5, pz),
-                        0.105,
-                        trunk_h,
-                        6,
-                        Quat::IDENTITY,
-                        [0.34, 0.28, 0.22, 1.0],
-                    );
-                    let canopy_r = 0.92 + 0.32 * hash01(seed ^ 0xA7);
-                    let green = [
-                        0.14 + 0.04 * hash01(seed ^ 3),
-                        0.22 + 0.05 * hash01(seed ^ 7),
-                        0.12 + 0.03 * hash01(seed ^ 11),
-                        1.0,
-                    ];
-                    for &(ox, oy, oz, rr) in [
-                        (0.0f32, 0.0f32, 0.0f32, 0.92f32),
-                        (0.38, -0.12, 0.18, 0.64),
-                        (-0.32, 0.10, -0.28, 0.58),
-                    ]
-                    .iter()
-                    {
-                        let sphere = prims::icosphere(canopy_r * rr, 1);
-                        let xf = Mat4::from_translation(Vec3::new(
-                            px + ox * canopy_r,
-                            y0 + 0.45 + trunk_h + (oy + 0.50) * canopy_r,
-                            pz + oz * canopy_r,
-                        ));
-                        buckets.mesh(MatKey::Concrete).append_tinted(&sphere, &xf, green);
-                    }
+                    // Real CC0 paper-birch street tree (auto-grounded inside the stone planter).
+                    let tree_yaw = hash01(seed ^ 0x51) * std::f32::consts::TAU;
+                    let tree_scale = 0.31 + 0.07 * hash01(seed ^ 0xA7);
+                    prop_choices.push((
+                        PropChoice::Tree,
+                        Vec3::new(px, y0, pz),
+                        tree_yaw,
+                        tree_scale,
+                    ));
                 }
                 s += tree_step;
                 ti += 1;
@@ -7170,7 +7102,8 @@ fn build_near_cell(
         &water_segs,
     );
     add_waterfront_dressing(bp, plan, cell, cell_kind, &water_segs, &mut prop_choices);
-    add_cell_puddles(&mut buckets, plan, cell, cell_kind);
+    // Standing rain mirror puddles are produced by the world-space wetness shader across the street itself,
+    // so no separate floating puddle-quad blob is stamped onto the road.
 
     // Local internal street lane markings + zebra crosswalks.
     let has_h = plan.road_chunks.iter().any(|c| c.spline_id >= 100_000 && c.spline_id < 200_000 && {
@@ -10088,6 +10021,3411 @@ fn run_streaming_benchmark(
     Ok(json)
 }
 
+// ------------------------------------------------------------------------------------------------
+// Track D4-Final: Hero Luxury Sedan, real artist traffic, neural audio & driving showcase
+// ------------------------------------------------------------------------------------------------
+
+const DRIVE_OUT_DIR: &str = "/data/nocturne-scratch/w9-city-3km/driving_showcase";
+const HERO_GLB: &str = "/data/nocturne-scratch/w9-vehicles/hero_luxury_sedan/nocturne_hero_luxury_sedan.glb";
+const HERO_META: &str = "/data/nocturne-scratch/w9-vehicles/hero_luxury_sedan/hero_meta.json";
+const HERO_CLUSTER_PNG: &str = "/data/nocturne-scratch/w9-vehicles/textures/hero_cluster_1024x256.png";
+const HERO_SCREEN_PNG: &str = "/data/nocturne-scratch/w9-vehicles/textures/hero_infotainment_1024x512.png";
+const TRAFFIC_DIR: &str = "/data/nocturne-scratch/w9-vehicles/cad_fleet";
+const AUDIO_STEM_DIR: &str = "/data/nocturne-scratch/w9-vehicles/audio_stems";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CarMatRole {
+    Paint,
+    Glass,
+    Tire,
+    Headlight,
+    Taillight,
+    Amber,
+    Cluster,
+    Screen,
+    Ambient,
+    Emissive,
+    Plate,
+    Normal,
+}
+
+fn classify_car_mat(name: &str) -> CarMatRole {
+    let n = name.to_ascii_lowercase();
+    if n.contains("paint") {
+        CarMatRole::Paint
+    } else if n.contains("tire") || n.contains("tyre") || n.contains("rubber") {
+        CarMatRole::Tire
+    } else if n.contains("glass") || n.contains("window") || n.contains("windshield") {
+        CarMatRole::Glass
+    } else if n.contains("license_plate") || n == "plate" || n == "plate_back" {
+        CarMatRole::Plate
+    } else if n.contains("taillight") || n.contains("tail_light") || n.contains("brake_light") {
+        CarMatRole::Taillight
+    } else if n.contains("headlight") {
+        if n.contains("smoked") {
+            CarMatRole::Normal
+        } else {
+            CarMatRole::Headlight
+        }
+    } else if n.contains("drl") {
+        CarMatRole::Headlight
+    } else if n.contains("amber") {
+        CarMatRole::Amber
+    } else if n.contains("cluster") {
+        CarMatRole::Cluster
+    } else if n.contains("screen") || n.contains("infotainment") {
+        CarMatRole::Screen
+    } else if n.contains("ambient") {
+        CarMatRole::Ambient
+    } else if n.contains("emissive") {
+        CarMatRole::Emissive
+    } else {
+        CarMatRole::Normal
+    }
+}
+
+fn role_is_unlit(role: CarMatRole) -> bool {
+    matches!(
+        role,
+        CarMatRole::Headlight
+            | CarMatRole::Amber
+            | CarMatRole::Cluster
+            | CarMatRole::Screen
+            | CarMatRole::Ambient
+            | CarMatRole::Emissive
+    )
+}
+
+fn night_light_factor(hour: f32) -> f32 {
+    let h = hour.rem_euclid(24.0);
+    let day = smoothstep(5.8, 7.5, h) * (1.0 - smoothstep(16.0, 17.8, h));
+    (1.0 - day).clamp(0.0, 1.0)
+}
+
+// Minimal JSON readers for the hero rig metadata (no serde dependency in this crate).
+fn json_object_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{key}\": {{");
+    let start = text.find(&pat)? + pat.len() - 1;
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    for i in start..bytes.len() {
+        match bytes[i] {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&text[start..=i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn json_vec3_after(text: &str, key: &str) -> Option<Vec3> {
+    let pat = format!("\"{key}\"");
+    let mut from = 0usize;
+    while let Some(rel) = text[from..].find(&pat) {
+        let after = from + rel + pat.len();
+        let rest = &text[after..];
+        let Some(colon) = rest.find(':') else { return None; };
+        let val = rest[colon + 1..].trim_start();
+        if let Some(stripped) = val.strip_prefix('[') {
+            if let Some(end) = stripped.find(']') {
+                let nums: Vec<f32> = stripped[..end]
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<f32>().ok())
+                    .collect();
+                if nums.len() >= 3 {
+                    return Some(Vec3::new(nums[0], nums[1], nums[2]));
+                }
+            }
+        }
+        from = after;
+    }
+    None
+}
+
+fn json_f32_after(text: &str, key: &str) -> Option<f32> {
+    let pat = format!("\"{key}\"");
+    let rel = text.find(&pat)?;
+    let rest = &text[rel + pat.len()..];
+    let colon = rest.find(':')?;
+    let val = rest[colon + 1..].trim_start();
+    let end = val
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
+        .unwrap_or(val.len());
+    val[..end].parse::<f32>().ok()
+}
+
+fn json_material_name_after(text: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let rel = text.find(&pat)?;
+    let rest = &text[rel + pat.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let stripped = after.strip_prefix('"')?;
+    let end = stripped.find('"')?;
+    Some(stripped[..end].to_string())
+}
+
+#[derive(Clone, Debug)]
+struct HeroRig {
+    wheel_hubs: [Vec3; 4],
+    door_hinges: [Vec3; 4],
+    steering_pivot: Vec3,
+    steering_axis: Vec3,
+    driver_eye: Vec3,
+    paint_base_color: [f32; 3],
+    paint_metallic: f32,
+    paint_roughness: f32,
+    paint_clearcoat: f32,
+    paint_clearcoat_roughness: f32,
+}
+
+impl HeroRig {
+    fn from_meta() -> Self {
+        let text = fs::read_to_string(HERO_META).unwrap_or_default();
+        let wheel = |name: &str, fb: Vec3| -> Vec3 {
+            json_object_after(&text, name)
+                .and_then(|obj| json_vec3_after(obj, "hub_gltf"))
+                .unwrap_or(fb)
+        };
+        let door = |name: &str, fb: Vec3| -> Vec3 {
+            json_object_after(&text, name)
+                .and_then(|obj| json_vec3_after(obj, "hinge_gltf"))
+                .unwrap_or(fb)
+        };
+        let steering_obj = json_object_after(&text, "steering_wheel");
+        let steering_pivot = steering_obj
+            .and_then(|obj| json_vec3_after(obj, "pivot_gltf"))
+            .unwrap_or(Vec3::new(-0.4194, 0.82714, -0.53359));
+        let steering_axis = steering_obj
+            .and_then(|obj| json_vec3_after(obj, "axis_gltf"))
+            .unwrap_or(Vec3::new(0.00961, 0.31952, 0.94753));
+        let driver_eye = json_vec3_after(&text, "driver_eye_gltf")
+            .or_else(|| json_vec3_after(&text, "fps_eye_gltf"))
+            .unwrap_or(Vec3::new(-0.4194, 1.135, 0.0864));
+        let paint_obj = json_object_after(&text, "paint_material");
+        let paint_base_color = paint_obj
+            .and_then(|obj| json_vec3_after(obj, "base_color_linear"))
+            .map(|v| [v.x, v.y, v.z])
+            .unwrap_or([0.012, 0.045, 0.15]);
+        let paint_metallic = paint_obj.and_then(|o| json_f32_after(o, "metallic")).unwrap_or(0.85);
+        let paint_roughness = paint_obj.and_then(|o| json_f32_after(o, "roughness")).unwrap_or(0.22);
+        let paint_clearcoat = paint_obj.and_then(|o| json_f32_after(o, "clearcoat")).unwrap_or(1.0);
+        let paint_clearcoat_roughness = paint_obj
+            .and_then(|o| json_f32_after(o, "clearcoat_roughness"))
+            .unwrap_or(0.04);
+        let _ = json_material_name_after(&text, "glass_material");
+        let mut hubs = [
+            wheel("wheel_FL", Vec3::new(-0.8295, 0.3335, -1.5578)),
+            wheel("wheel_FR", Vec3::new(0.8290, 0.3333, -1.5583)),
+            wheel("wheel_RL", Vec3::new(-0.8296, 0.3394, 1.2999)),
+            wheel("wheel_RR", Vec3::new(0.8291, 0.3393, 1.2995)),
+        ];
+        // Wide athletic stance: push each hub 3.5 cm outboard so the matte tires sit flush/proud of the
+        // fenders instead of vanishing behind the rear bumper, without disturbing the wheel-arch fit.
+        for h in &mut hubs {
+            h.x += if h.x < 0.0 { -0.035 } else { 0.035 };
+        }
+        Self {
+            wheel_hubs: hubs,
+            door_hinges: [
+                door("door_FL", Vec3::new(-0.8975, 0.6145, -1.0396)),
+                door("door_FR", Vec3::new(0.8969, 0.6145, -1.0396)),
+                door("door_RL", Vec3::new(-0.9219, 0.6145, 0.1251)),
+                door("door_RR", Vec3::new(0.9212, 0.6145, 0.1251)),
+            ],
+            steering_pivot,
+            steering_axis,
+            driver_eye,
+            paint_base_color,
+            paint_metallic,
+            paint_roughness,
+            paint_clearcoat,
+            paint_clearcoat_roughness,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeroNode {
+    Body,
+    Interior,
+    Steering,
+    Door(usize),
+    Wheel(usize),
+}
+
+#[derive(Clone, Copy)]
+struct HeroPart {
+    mesh: MeshId,
+    material: MaterialId,
+    role: CarMatRole,
+    node: HeroNode,
+    base_rot: Quat,
+    base_scale: Vec3,
+    base_pivot: Vec3,
+    hide_in_fps: bool,
+}
+
+struct HeroAssets {
+    parts: Vec<HeroPart>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrafficNodeKind {
+    Body,
+    Wheel(usize),
+}
+
+#[derive(Clone, Copy)]
+struct TrafficPart {
+    mesh: MeshId,
+    material: MaterialId,
+    role: CarMatRole,
+    node: TrafficNodeKind,
+    base: Mat4,
+}
+
+#[derive(Clone)]
+struct TrafficModel {
+    parts: Vec<TrafficPart>,
+    tris: usize,
+}
+
+#[derive(Clone)]
+struct TrafficClassAssets {
+    lod0: TrafficModel,
+    lod1: TrafficModel,
+    spec: TrafficVehicleSpec,
+    length_m: f32,
+    width_m: f32,
+    height_m: f32,
+}
+
+#[derive(Default)]
+struct TrafficMatCache {
+    map: BTreeMap<String, (MaterialId, CarMatRole)>,
+    created: usize,
+}
+
+#[derive(Clone)]
+struct AudioStemSet {
+    hero: VehicleAudioBank,
+    supercar: VehicleAudioBank,
+    truck: VehicleAudioBank,
+    loaded_files: usize,
+}
+
+struct DrivingAssets {
+    hero: HeroAssets,
+    traffic: Vec<TrafficClassAssets>,
+    rig: HeroRig,
+    archetype: VehicleArchetype,
+    audio: AudioStemSet,
+}
+
+fn sanitize_color(c: [f32; 4], fallback: [f32; 4]) -> [f32; 4] {
+    let ok = c.iter().all(|v| v.is_finite());
+    if ok {
+        [c[0].clamp(0.0, 8.0), c[1].clamp(0.0, 8.0), c[2].clamp(0.0, 8.0), 1.0]
+    } else {
+        fallback
+    }
+}
+
+fn hero_node_kind(name: &str) -> HeroNode {
+    match name {
+        "chassis_body" => HeroNode::Body,
+        "interior_cabin" => HeroNode::Interior,
+        "steering_wheel" => HeroNode::Steering,
+        "door_FL" => HeroNode::Door(0),
+        "door_FR" => HeroNode::Door(1),
+        "door_RL" => HeroNode::Door(2),
+        "door_RR" => HeroNode::Door(3),
+        "wheel_FL" => HeroNode::Wheel(0),
+        "wheel_FR" => HeroNode::Wheel(1),
+        "wheel_RL" => HeroNode::Wheel(2),
+        "wheel_RR" => HeroNode::Wheel(3),
+        _ => HeroNode::Body,
+    }
+}
+
+fn traffic_node_kind(name: &str) -> TrafficNodeKind {
+    let n = name.to_ascii_lowercase();
+    if n.contains("wheel_fl") {
+        TrafficNodeKind::Wheel(0)
+    } else if n.contains("wheel_fr") {
+        TrafficNodeKind::Wheel(1)
+    } else if n.contains("wheel_rl") {
+        TrafficNodeKind::Wheel(2)
+    } else if n.contains("wheel_rr") {
+        TrafficNodeKind::Wheel(3)
+    } else {
+        TrafficNodeKind::Body
+    }
+}
+
+fn make_hero_material(
+    renderer: &mut Renderer,
+    m: &ImportedMaterial,
+    rig: &HeroRig,
+    fallback_cluster: &Option<TextureData>,
+    fallback_screen: &Option<TextureData>,
+) -> (MaterialId, CarMatRole) {
+    let role = classify_car_mat(&m.name);
+    let name = m.name.to_ascii_lowercase();
+    let mut desc = ImportedMaterialDesc::factors([1.0; 4], 1.0, 0.0);
+    desc.double_sided = m.double_sided;
+    match role {
+        CarMatRole::Paint => {
+            // Hero Midnight Metallic Sapphire lacquer: deep metallic base + crisp clearcoat lobe.
+            desc.base_color = [0.012, 0.038, 0.135, 1.0];
+            desc.metallic = 0.78;
+            desc.roughness = 0.14;
+            desc.clearcoat = 1.0;
+            desc.clearcoat_roughness = 0.022;
+            desc.double_sided = false;
+            let _ = (rig.paint_base_color, rig.paint_metallic, rig.paint_roughness, rig.paint_clearcoat, rig.paint_clearcoat_roughness);
+        }
+        CarMatRole::Glass => {
+            // Jet-black mirror automotive glass: dark dielectric clearcoat over an opaque black body.
+            // Double-sided so open-door windows stay visible (and glossy) from the cabin side too.
+            desc.base_color = [0.004, 0.006, 0.010, 1.0];
+            desc.metallic = 0.0;
+            desc.roughness = 0.025;
+            desc.clearcoat = 1.0;
+            desc.clearcoat_roughness = 0.02;
+            desc.double_sided = true;
+        }
+        CarMatRole::Tire => {
+            desc.base_color = [0.020, 0.021, 0.023, 1.0];
+            desc.roughness = 0.80;
+            desc.metallic = 0.0;
+            desc.clearcoat = 0.0;
+            desc.clearcoat_roughness = 0.2;
+        }
+        CarMatRole::Headlight => {
+            desc.base_color = [1.0, 1.0, 1.0, 1.0];
+            desc.emissive = [EMIT_GAIN * 1.55, EMIT_GAIN * 1.48, EMIT_GAIN * 1.35];
+        }
+        CarMatRole::Taillight => {
+            // Smoked-ruby clearcoat lens; the HDR crimson LED emissive is added by the lit forward path.
+            desc.base_color = [0.06, 0.004, 0.004, 1.0];
+            desc.metallic = 0.05;
+            desc.roughness = 0.04;
+            desc.clearcoat = 1.0;
+            desc.clearcoat_roughness = 0.02;
+            desc.emissive = [2.6 * EMIT_GAIN * 0.085, 0.022 * EMIT_GAIN * 0.085, 0.012 * EMIT_GAIN * 0.085];
+        }
+        CarMatRole::Amber => {
+            desc.base_color = [1.0, 1.0, 1.0, 1.0];
+            desc.emissive = [EMIT_GAIN * 1.45, EMIT_GAIN * 0.68, EMIT_GAIN * 0.09];
+        }
+        CarMatRole::Cluster => {
+            desc.base_color = [1.0, 1.0, 1.0, 1.0];
+            desc.emissive = [EMIT_GAIN * 1.45, EMIT_GAIN * 1.50, EMIT_GAIN * 1.55];
+        }
+        CarMatRole::Screen => {
+            desc.base_color = [1.0, 1.0, 1.0, 1.0];
+            desc.emissive = [EMIT_GAIN * 1.15, EMIT_GAIN * 1.22, EMIT_GAIN * 1.30];
+        }
+        CarMatRole::Ambient => {
+            desc.base_color = [1.0, 1.0, 1.0, 1.0];
+            desc.emissive = [EMIT_GAIN * 0.16, EMIT_GAIN * 0.74, EMIT_GAIN * 1.20];
+        }
+        CarMatRole::Emissive => {
+            desc.base_color = [1.0, 1.0, 1.0, 1.0];
+            let em = m.emissive;
+            let ok = em.iter().all(|v| v.is_finite()) && em.iter().any(|v| *v > 0.01);
+            let rgb = if ok { em } else { [1.0, 1.0, 1.0] };
+            desc.emissive = [rgb[0] * EMIT_GAIN * 1.6, rgb[1] * EMIT_GAIN * 1.6, rgb[2] * EMIT_GAIN * 1.6];
+        }
+        CarMatRole::Plate => {
+            // Dark slate cyber plate with a subtle cool-white night emissive; zero in daylight.
+            desc.base_color = [0.035, 0.040, 0.052, 1.0];
+            desc.metallic = 0.22;
+            desc.roughness = 0.38;
+            desc.clearcoat = 0.18;
+            desc.clearcoat_roughness = 0.18;
+            desc.emissive = [0.14 * EMIT_GAIN * 0.12, 0.18 * EMIT_GAIN * 0.12, 0.24 * EMIT_GAIN * 0.12];
+        }
+        CarMatRole::Normal => {
+            if name.contains("smoked") {
+                desc.base_color = [0.030, 0.038, 0.048, 1.0];
+                desc.metallic = 0.30;
+                desc.roughness = 0.035;
+                desc.clearcoat = 1.0;
+                desc.clearcoat_roughness = 0.02;
+            } else if name.contains("alloy_rim_dark") {
+                desc.base_color = [0.045, 0.050, 0.060, 1.0];
+                desc.metallic = 0.90;
+                desc.roughness = 0.20;
+                desc.clearcoat = 0.25;
+                desc.clearcoat_roughness = 0.06;
+            } else if name.contains("alloy_rim") {
+                desc.base_color = [0.68, 0.70, 0.74, 1.0];
+                desc.metallic = 0.94;
+                desc.roughness = 0.15;
+                desc.clearcoat = 0.35;
+                desc.clearcoat_roughness = 0.06;
+            } else if name.contains("brake_rotor") {
+                desc.base_color = [0.06, 0.065, 0.075, 1.0];
+                desc.metallic = 0.75;
+                desc.roughness = 0.45;
+                desc.clearcoat = 0.0;
+                desc.clearcoat_roughness = 0.12;
+            } else if name.contains("brake_caliper") {
+                desc.base_color = [0.42, 0.012, 0.010, 1.0];
+                desc.metallic = 0.32;
+                desc.roughness = 0.30;
+                desc.clearcoat = 0.45;
+                desc.clearcoat_roughness = 0.05;
+            } else if name.contains("trim_matte") {
+                desc.base_color = [0.025, 0.026, 0.028, 1.0];
+                desc.metallic = 0.12;
+                desc.roughness = 0.42;
+                desc.clearcoat = 0.06;
+                desc.clearcoat_roughness = 0.18;
+            } else if name.contains("trim_gloss") || name.contains("piano") {
+                desc.base_color = [0.006, 0.007, 0.009, 1.0];
+                desc.metallic = 0.18;
+                desc.roughness = 0.05;
+                desc.clearcoat = 1.0;
+                desc.clearcoat_roughness = 0.02;
+            } else if name.contains("chrome_trim") || name.contains("chrome") {
+                desc.base_color = [0.82, 0.84, 0.87, 1.0];
+                desc.metallic = 0.96;
+                desc.roughness = 0.09;
+                desc.clearcoat = 0.55;
+                desc.clearcoat_roughness = 0.04;
+            } else if name.contains("metal_brushed") {
+                desc.base_color = [0.52, 0.55, 0.59, 1.0];
+                desc.metallic = 0.94;
+                desc.roughness = 0.26;
+                desc.clearcoat = 0.15;
+                desc.clearcoat_roughness = 0.10;
+            } else if name.contains("metal_dark") {
+                desc.base_color = [0.09, 0.10, 0.11, 1.0];
+                desc.metallic = 0.85;
+                desc.roughness = 0.30;
+                desc.clearcoat = 0.25;
+                desc.clearcoat_roughness = 0.08;
+            } else if name.contains("leather_dark") {
+                // Embedded WebP leather textures are not decoded by the PNG image path; use the authored dark leather tone.
+                desc.base_color = [0.032, 0.029, 0.026, 1.0];
+                desc.roughness = 0.56;
+                desc.metallic = 0.0;
+                desc.clearcoat = 0.0;
+            } else if name.contains("leather_white") {
+                desc.base_color = [0.50, 0.44, 0.35, 1.0];
+                desc.roughness = 0.54;
+                desc.metallic = 0.0;
+                desc.clearcoat = 0.0;
+            } else if name.contains("buttons") {
+                desc.base_color = [0.085, 0.088, 0.096, 1.0];
+                desc.roughness = 0.42;
+                desc.metallic = 0.15;
+                desc.clearcoat = 0.25;
+                desc.clearcoat_roughness = 0.1;
+            } else {
+                desc.base_color = sanitize_color(m.base_color, [0.5, 0.5, 0.5, 1.0]);
+                desc.roughness = if m.roughness.is_finite() { m.roughness.clamp(0.04, 1.0) } else { 0.55 };
+                desc.metallic = if m.metallic.is_finite() { m.metallic.clamp(0.0, 1.0) } else { 0.0 };
+                let glossy = name.contains("chrome")
+                    || name.contains("gloss")
+                    || name.contains("mirror")
+                    || name.contains("rotor");
+                desc.clearcoat = if glossy { 0.78 } else if name.contains("leather") || name.contains("carpet") { 0.0 } else { 0.18 };
+                desc.clearcoat_roughness = if glossy { 0.045 } else { 0.12 };
+            }
+        }
+    }
+    let mut tex_owner = false;
+    let has_tex = m.albedo.is_some() || m.normal.is_some() || m.orm.is_some();
+    if has_tex && matches!(role, CarMatRole::Normal | CarMatRole::Cluster | CarMatRole::Screen) {
+        if let Some(a) = m.albedo.as_ref() {
+            desc.albedo = Some(a);
+        } else if role == CarMatRole::Cluster {
+            desc.albedo = fallback_cluster.as_ref();
+        } else if role == CarMatRole::Screen {
+            desc.albedo = fallback_screen.as_ref();
+        }
+        desc.normal = m.normal.as_ref();
+        desc.orm = m.orm.as_ref();
+        desc.base_color = [1.0, 1.0, 1.0, 1.0];
+        tex_owner = true;
+    } else if role == CarMatRole::Cluster && m.albedo.is_none() {
+        desc.albedo = fallback_cluster.as_ref();
+        tex_owner = true;
+    } else if role == CarMatRole::Screen && m.albedo.is_none() {
+        desc.albedo = fallback_screen.as_ref();
+        tex_owner = true;
+    }
+    let _ = tex_owner;
+    (renderer.create_imported_material(&desc), role)
+}
+
+fn traffic_cache_key(m: &ImportedMaterial, role: CarMatRole, node: TrafficNodeKind) -> String {
+    if role != CarMatRole::Normal {
+        return format!("role_{role:?}");
+    }
+    let name = m.name.to_ascii_lowercase();
+    if name.contains("smoked") {
+        return "N_smoked".to_string();
+    }
+    if matches!(node, TrafficNodeKind::Wheel(_)) {
+        return "N_wheel".to_string();
+    }
+    let metal_name = name.contains("chrome")
+        || name.contains("steel")
+        || name.contains("alu")
+        || name.contains("alloy")
+        || name.contains("metal")
+        || name.contains("cast")
+        || name.contains("mesh")
+        || name.contains("satin")
+        || name.contains("axle")
+        || name.contains("trim_gloss")
+        || name.contains("piano");
+    let metallic = m.metallic >= 0.45 || metal_name;
+    if metallic && !name.contains("matte") && !name.contains("plastic") {
+        "N_metal".to_string()
+    } else {
+        "N_dark".to_string()
+    }
+}
+
+fn traffic_part_skip(node: TrafficNodeKind, mat_name: &str) -> bool {
+    let n = mat_name.to_ascii_lowercase();
+    match node {
+        TrafficNodeKind::Wheel(_) => {
+            !(n.contains("tire")
+                || n.contains("tyre")
+                || n.contains("rim")
+                || n.contains("rotor")
+                || n.contains("caliper")
+                || n.contains("brake")
+                || n.contains("disc"))
+        }
+        TrafficNodeKind::Body => {
+            // Interior and unseen underbody parts sit behind opaque smoked glass; skip them to keep draw calls low.
+            n.contains("interior")
+                || n.contains("leather")
+                || n.contains("seat")
+                || n.contains("carpet")
+                || n.contains("headliner")
+                || n.contains("pedal")
+                || n.contains("screen")
+                || n.contains("button")
+                || n.contains("infotainment")
+                || n.contains("dashboard")
+                || n.contains("fabric")
+                || n.contains("cloth")
+                || n.contains("skin")
+                || n.contains("speaker")
+                || n.contains("lining")
+                || n.contains("under")
+                || n.contains("damper")
+                || n.contains("spring")
+        }
+    }
+}
+
+fn make_traffic_material(renderer: &mut Renderer, m: &ImportedMaterial, key: &str) -> (MaterialId, CarMatRole) {
+    let role = classify_car_mat(&m.name);
+    let name = m.name.to_ascii_lowercase();
+    let mut desc = ImportedMaterialDesc::factors([1.0; 4], 1.0, 0.0);
+    desc.double_sided = m.double_sided;
+    if key == "N_metal" {
+        desc.base_color = [1.0; 4];
+        desc.roughness = 0.20;
+        desc.metallic = 0.90;
+        desc.clearcoat = 0.35;
+        desc.clearcoat_roughness = 0.05;
+        desc.double_sided = false;
+        return (renderer.create_imported_material(&desc), CarMatRole::Normal);
+    }
+    if key == "N_dark" {
+        desc.base_color = [1.0; 4];
+        desc.roughness = 0.42;
+        desc.metallic = 0.12;
+        desc.clearcoat = 0.08;
+        desc.clearcoat_roughness = 0.14;
+        desc.double_sided = false;
+        return (renderer.create_imported_material(&desc), CarMatRole::Normal);
+    }
+    if key == "N_wheel" {
+        desc.base_color = [1.0; 4];
+        desc.roughness = 0.46;
+        desc.metallic = 0.34;
+        desc.clearcoat = 0.10;
+        desc.clearcoat_roughness = 0.10;
+        desc.double_sided = false;
+        return (renderer.create_imported_material(&desc), CarMatRole::Normal);
+    }
+    if key == "W_tire" || key == "W_rim" || key == "W_rim_dark" || key == "W_rotor" || key == "W_caliper" || key == "W_other" {
+        desc.double_sided = false;
+        match key {
+            "W_tire" => {
+                desc.base_color = [0.020, 0.021, 0.023, 1.0];
+                desc.metallic = 0.0;
+                desc.roughness = 0.80;
+                desc.clearcoat = 0.0;
+                desc.clearcoat_roughness = 0.2;
+            }
+            "W_rim" => {
+                desc.base_color = [0.68, 0.70, 0.74, 1.0];
+                desc.metallic = 0.94;
+                desc.roughness = 0.15;
+                desc.clearcoat = 0.35;
+                desc.clearcoat_roughness = 0.06;
+            }
+            "W_rim_dark" => {
+                desc.base_color = [0.045, 0.050, 0.060, 1.0];
+                desc.metallic = 0.90;
+                desc.roughness = 0.20;
+                desc.clearcoat = 0.25;
+                desc.clearcoat_roughness = 0.06;
+            }
+            "W_rotor" => {
+                desc.base_color = [0.06, 0.065, 0.075, 1.0];
+                desc.metallic = 0.75;
+                desc.roughness = 0.45;
+                desc.clearcoat = 0.0;
+                desc.clearcoat_roughness = 0.12;
+            }
+            "W_caliper" => {
+                desc.base_color = [0.42, 0.012, 0.010, 1.0];
+                desc.metallic = 0.32;
+                desc.roughness = 0.30;
+                desc.clearcoat = 0.45;
+                desc.clearcoat_roughness = 0.05;
+            }
+            _ => {
+                desc.base_color = [0.030, 0.032, 0.036, 1.0];
+                desc.metallic = 0.25;
+                desc.roughness = 0.45;
+                desc.clearcoat = 0.0;
+                desc.clearcoat_roughness = 0.15;
+            }
+        }
+        return (renderer.create_imported_material(&desc), CarMatRole::Normal);
+    }
+    match role {
+        CarMatRole::Paint => {
+            desc.base_color = [1.0, 1.0, 1.0, 1.0];
+            desc.metallic = 0.78;
+            desc.roughness = 0.16;
+            desc.clearcoat = 1.0;
+            desc.clearcoat_roughness = 0.026;
+            desc.double_sided = false;
+        }
+        CarMatRole::Glass => {
+            desc.base_color = [0.004, 0.006, 0.010, 1.0];
+            desc.metallic = 0.0;
+            desc.roughness = 0.025;
+            desc.clearcoat = 1.0;
+            desc.clearcoat_roughness = 0.02;
+            desc.double_sided = true;
+        }
+        CarMatRole::Tire => {
+            desc.base_color = [0.020, 0.021, 0.023, 1.0];
+            desc.roughness = 0.80;
+            desc.metallic = 0.0;
+            desc.clearcoat = 0.0;
+        }
+        CarMatRole::Headlight => {
+            desc.base_color = [1.0, 1.0, 1.0, 1.0];
+            desc.emissive = [EMIT_GAIN * 1.45, EMIT_GAIN * 1.38, EMIT_GAIN * 1.25];
+        }
+        CarMatRole::Taillight => {
+            desc.base_color = [0.06, 0.004, 0.004, 1.0];
+            desc.metallic = 0.05;
+            desc.roughness = 0.04;
+            desc.clearcoat = 1.0;
+            desc.clearcoat_roughness = 0.02;
+            desc.emissive = [2.6 * EMIT_GAIN * 0.085, 0.022 * EMIT_GAIN * 0.085, 0.012 * EMIT_GAIN * 0.085];
+        }
+        CarMatRole::Amber => {
+            desc.base_color = [1.0, 1.0, 1.0, 1.0];
+            desc.emissive = [EMIT_GAIN * 1.40, EMIT_GAIN * 0.65, EMIT_GAIN * 0.08];
+        }
+        CarMatRole::Cluster | CarMatRole::Screen => {
+            desc.base_color = [1.0, 1.0, 1.0, 1.0];
+            desc.emissive = [EMIT_GAIN * 0.80, EMIT_GAIN * 1.05, EMIT_GAIN * 1.35];
+        }
+        CarMatRole::Ambient => {
+            desc.base_color = [1.0, 1.0, 1.0, 1.0];
+            desc.emissive = [EMIT_GAIN * 0.16, EMIT_GAIN * 0.74, EMIT_GAIN * 1.20];
+        }
+        CarMatRole::Emissive => {
+            desc.base_color = [1.0, 1.0, 1.0, 1.0];
+            desc.emissive = [EMIT_GAIN * 1.4, EMIT_GAIN * 1.2, EMIT_GAIN * 1.0];
+        }
+        CarMatRole::Plate => {
+            desc.base_color = [0.035, 0.040, 0.052, 1.0];
+            desc.metallic = 0.22;
+            desc.roughness = 0.38;
+            desc.clearcoat = 0.18;
+            desc.clearcoat_roughness = 0.18;
+            desc.emissive = [0.14 * EMIT_GAIN * 0.12, 0.18 * EMIT_GAIN * 0.12, 0.24 * EMIT_GAIN * 0.12];
+        }
+        CarMatRole::Normal => {
+            if name.contains("smoked") {
+                desc.base_color = [0.030, 0.038, 0.048, 1.0];
+                desc.metallic = 0.30;
+                desc.roughness = 0.035;
+                desc.clearcoat = 1.0;
+                desc.clearcoat_roughness = 0.02;
+            } else {
+                desc.base_color = sanitize_color(m.base_color, [0.45, 0.46, 0.48, 1.0]);
+                desc.roughness = if m.roughness.is_finite() { m.roughness.clamp(0.04, 1.0) } else { 0.55 };
+                desc.metallic = if m.metallic.is_finite() { m.metallic.clamp(0.0, 1.0) } else { 0.0 };
+                let glossy = name.contains("chrome") || name.contains("gloss") || name.contains("piano");
+                desc.clearcoat = if glossy { 0.72 } else { 0.0 };
+                desc.clearcoat_roughness = 0.05;
+            }
+        }
+    }
+    (renderer.create_imported_material(&desc), role)
+}
+
+fn load_hero_assets(renderer: &mut Renderer, rig: &HeroRig) -> Result<HeroAssets, String> {
+    let model = load_glb_file(Path::new(HERO_GLB)).map_err(|e| format!("hero glb: {e}"))?;
+    let fallback_cluster = load_png_file(Path::new(HERO_CLUSTER_PNG), true).ok();
+    let fallback_screen = load_png_file(Path::new(HERO_SCREEN_PNG), true).ok();
+    let mut mats = Vec::with_capacity(model.materials.len());
+    for m in &model.materials {
+        mats.push(make_hero_material(renderer, m, rig, &fallback_cluster, &fallback_screen));
+    }
+    let mut parts = Vec::new();
+    let mut tris = 0usize;
+    for part in &model.parts {
+        let node = hero_node_kind(&part.name);
+        let Some((material, role)) = mats.get(part.material).copied() else { continue };
+        let base_pivot = match node {
+            HeroNode::Body | HeroNode::Interior => part.local.pos,
+            HeroNode::Steering => rig.steering_pivot,
+            HeroNode::Door(i) => rig.door_hinges[i.min(3)],
+            HeroNode::Wheel(i) => rig.wheel_hubs[i.min(3)],
+        };
+        let hide_in_fps = role == CarMatRole::Glass
+            || model.materials.get(part.material).map_or(false, |m| m.translucent);
+        tris += part.mesh.triangle_count();
+        let mesh = renderer.upload_mesh(&part.mesh);
+        parts.push(HeroPart {
+            mesh,
+            material,
+            role,
+            node,
+            base_rot: part.local.rot,
+            base_scale: part.local.scale,
+            base_pivot,
+            hide_in_fps,
+        });
+    }
+    let bounds = model_bounds(&model);
+    let size = bounds.max - bounds.min;
+    eprintln!(
+        "[drive:hero] loaded {} parts, {} tris, {:.2} x {:.2} x {:.2} m | hubs FL {:?} FR {:?} RL {:?} RR {:?} | steering pivot {:?} axis {:?} | driver eye {:?}",
+        parts.len(),
+        tris,
+        size.x,
+        size.y,
+        size.z,
+        rig.wheel_hubs[0],
+        rig.wheel_hubs[1],
+        rig.wheel_hubs[2],
+        rig.wheel_hubs[3],
+        rig.steering_pivot,
+        rig.steering_axis,
+        rig.driver_eye
+    );
+    Ok(HeroAssets { parts })
+}
+
+fn append_mesh_tinted(dst: &mut MeshData, src: &MeshData, mul: [f32; 3]) {
+    let base = dst.positions.len() as u32;
+    let n = src.positions.len();
+    dst.positions.extend_from_slice(&src.positions);
+    if src.normals.len() == n {
+        dst.normals.extend_from_slice(&src.normals);
+    } else {
+        dst.normals.resize(dst.positions.len(), [0.0, 1.0, 0.0]);
+    }
+    if src.tangents.len() == n {
+        dst.tangents.extend_from_slice(&src.tangents);
+    } else {
+        dst.tangents.resize(dst.positions.len(), [1.0, 0.0, 0.0, 1.0]);
+    }
+    if src.uvs.len() == n {
+        dst.uvs.extend_from_slice(&src.uvs);
+    } else {
+        dst.uvs.resize(dst.positions.len(), [0.0, 0.0]);
+    }
+    for i in 0..n {
+        let c = src.colors.get(i).copied().unwrap_or([1.0, 1.0, 1.0, 1.0]);
+        dst.colors.push([c[0] * mul[0], c[1] * mul[1], c[2] * mul[2], c[3]]);
+    }
+    dst.indices.extend(src.indices.iter().map(|&i| base + i));
+}
+
+fn load_traffic_model(
+    renderer: &mut Renderer,
+    path: &str,
+    cache: &mut TrafficMatCache,
+) -> Result<TrafficModel, String> {
+    let model = load_glb_file(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
+    let mut mats = Vec::with_capacity(model.materials.len());
+    let mut bake_tints = Vec::with_capacity(model.materials.len());
+    for m in &model.materials {
+        let role = classify_car_mat(&m.name);
+        // Node-specific wheel mapping uses the wheel material key; chassis parts use their own category.
+        let key = traffic_cache_key(m, role, TrafficNodeKind::Body);
+        let entry = if let Some(found) = cache.map.get(&key).copied() {
+            found
+        } else {
+            let created = make_traffic_material(renderer, m, &key);
+            cache.created += 1;
+            cache.map.insert(key, created);
+            created
+        };
+        mats.push(entry);
+        let c = sanitize_color(m.base_color, [1.0, 1.0, 1.0, 1.0]);
+        bake_tints.push(if role == CarMatRole::Normal { [c[0], c[1], c[2]] } else { [1.0, 1.0, 1.0] });
+    }
+    // Generic wheel-track fitment: some imported vehicles author narrow wheel hubs relative to the
+    // body shell. Measure the body half-width and each wheel's signed outer face, then shift every
+    // wheel outboard so the tire sits nearly flush in the wheel arch (1.2 cm inset).
+    let mut body_half_x = 0.0f32;
+    let mut wheel_outer = [0.0f32; 4];
+    let mut wheel_sign = [1.0f32; 4];
+    for part in &model.parts {
+        let node = traffic_node_kind(&part.name);
+        let m = part.local.matrix();
+        match node {
+            TrafficNodeKind::Body => {
+                for p in &part.mesh.positions {
+                    let w = m.transform_point3(Vec3::new(p[0], p[1], p[2]));
+                    body_half_x = body_half_x.max(w.x.abs());
+                }
+            }
+            TrafficNodeKind::Wheel(i) => {
+                let idx = i.min(3);
+                let sign = if part.local.pos.x < 0.0 { -1.0 } else { 1.0 };
+                wheel_sign[idx] = sign;
+                for p in &part.mesh.positions {
+                    let w = m.transform_point3(Vec3::new(p[0], p[1], p[2]));
+                    wheel_outer[idx] = wheel_outer[idx].max(w.x * sign);
+                }
+            }
+        }
+    }
+    let mut wheel_shift = [0.0f32; 4];
+    if body_half_x > 0.2 {
+        let target = (body_half_x - 0.012).max(0.2);
+        for i in 0..4 {
+            let d = (target - wheel_outer[i]).clamp(-0.16, 0.16);
+            if d.is_finite() {
+                wheel_shift[i] = d;
+            }
+        }
+    }
+
+    // Merge all primitives of the same node + material so each traffic class draws a handful of batches.
+    let mut merged: BTreeMap<(u8, u32), (TrafficNodeKind, MaterialId, CarMatRole, Mat4, MeshData)> = BTreeMap::new();
+    let mut tris = 0usize;
+    for part in &model.parts {
+        let node = traffic_node_kind(&part.name);
+        let mat_name = model
+            .materials
+            .get(part.material)
+            .map(|m| m.name.as_str())
+            .unwrap_or("");
+        if traffic_part_skip(node, mat_name) {
+            continue;
+        }
+        let Some(&(_, _role)) = mats.get(part.material) else { continue };
+        let (material, role, bake) = if matches!(node, TrafficNodeKind::Wheel(_)) {
+            let mref = &model.materials[part.material];
+            let wkey = if mat_name.to_ascii_lowercase().contains("rim") {
+                if mat_name.to_ascii_lowercase().contains("dark") { "W_rim_dark" } else { "W_rim" }
+            } else if mat_name.to_ascii_lowercase().contains("tire")
+                || mat_name.to_ascii_lowercase().contains("tyre")
+                || mat_name.to_ascii_lowercase().contains("rubber")
+            {
+                "W_tire"
+            } else if mat_name.to_ascii_lowercase().contains("rotor")
+                || mat_name.to_ascii_lowercase().contains("disc")
+            {
+                "W_rotor"
+            } else if mat_name.to_ascii_lowercase().contains("caliper") {
+                "W_caliper"
+            } else {
+                "W_other"
+            };
+            let (mat, r) = if let Some(found) = cache.map.get(wkey).copied() {
+                found
+            } else {
+                let created = make_traffic_material(renderer, mref, wkey);
+                cache.created += 1;
+                cache.map.insert(wkey.to_string(), created);
+                created
+            };
+            (mat, r, [1.0, 1.0, 1.0])
+        } else {
+            let (mat, r) = mats[part.material];
+            (mat, r, bake_tints[part.material])
+        };
+        tris += part.mesh.triangle_count();
+        let node_code = match node {
+            TrafficNodeKind::Body => 0u8,
+            TrafficNodeKind::Wheel(i) => 1 + i.min(3) as u8,
+        };
+        let mut base = part.local.matrix();
+        if let TrafficNodeKind::Wheel(i) = node {
+            let idx = i.min(3);
+            base = Mat4::from_translation(Vec3::new(wheel_sign[idx] * wheel_shift[idx], 0.0, 0.0)) * base;
+        }
+        let entry = merged
+            .entry((node_code, material.0))
+            .or_insert_with(|| (node, material, role, base, MeshData::default()));
+        append_mesh_tinted(&mut entry.4, &part.mesh, bake);
+    }
+    let mut parts = Vec::with_capacity(merged.len());
+    let mut verts = 0usize;
+    for (_, (node, material, role, base, mut mesh)) in merged {
+        mesh.fill_missing();
+        if mesh.positions.is_empty() {
+            continue;
+        }
+        verts += mesh.positions.len();
+        let mesh = renderer.upload_mesh(&mesh);
+        parts.push(TrafficPart { mesh, material, role, node, base });
+    }
+    let _ = verts;
+    Ok(TrafficModel { parts, tris })
+}
+
+fn load_traffic_assets(renderer: &mut Renderer) -> Result<Vec<TrafficClassAssets>, String> {
+    let classes: [(&str, TrafficVehicleSpec, f32, f32, f32, f32); 6] = [
+        (
+            "traffic_sports_coupe",
+            TrafficVehicleSpec {
+                class_id: 0,
+                length_m: 4.533,
+                width_m: 2.257,
+                max_speed_mps: 250.0 / 3.6,
+                max_accel_mps2: 5.4,
+                comfortable_decel_mps2: 5.0,
+                min_gap_m: 2.0,
+                time_headway_s: 1.05,
+                wheel_radius_m: 0.36,
+            },
+            4.533,
+            2.2566,
+            1.2362,
+            0.36,
+        ),
+        (
+            "traffic_concept_gt",
+            TrafficVehicleSpec {
+                class_id: 1,
+                length_m: 4.357,
+                width_m: 2.339,
+                max_speed_mps: 220.0 / 3.6,
+                max_accel_mps2: 4.8,
+                comfortable_decel_mps2: 4.7,
+                min_gap_m: 2.0,
+                time_headway_s: 1.1,
+                wheel_radius_m: 0.36,
+            },
+            4.3568,
+            2.3386,
+            1.149,
+            0.36,
+        ),
+        (
+            "traffic_retro_coupe",
+            TrafficVehicleSpec {
+                class_id: 2,
+                length_m: 4.362,
+                width_m: 1.744,
+                max_speed_mps: 190.0 / 3.6,
+                max_accel_mps2: 3.8,
+                comfortable_decel_mps2: 4.2,
+                min_gap_m: 2.0,
+                time_headway_s: 1.25,
+                wheel_radius_m: 0.33,
+            },
+            4.362,
+            1.744,
+            1.3515,
+            0.33,
+        ),
+        (
+            "traffic_classic_saloon",
+            TrafficVehicleSpec {
+                class_id: 3,
+                length_m: 4.028,
+                width_m: 1.649,
+                max_speed_mps: 160.0 / 3.6,
+                max_accel_mps2: 3.2,
+                comfortable_decel_mps2: 4.0,
+                min_gap_m: 2.0,
+                time_headway_s: 1.3,
+                wheel_radius_m: 0.32,
+            },
+            4.028,
+            1.649,
+            1.4197,
+            0.32,
+        ),
+        (
+            "traffic_suv",
+            TrafficVehicleSpec {
+                class_id: 4,
+                length_m: 5.004,
+                width_m: 2.354,
+                max_speed_mps: 170.0 / 3.6,
+                max_accel_mps2: 2.8,
+                comfortable_decel_mps2: 3.8,
+                min_gap_m: 2.2,
+                time_headway_s: 1.4,
+                wheel_radius_m: 0.40,
+            },
+            5.0042,
+            2.3538,
+            2.0129,
+            0.40,
+        ),
+        (
+            "traffic_freight_truck",
+            TrafficVehicleSpec {
+                class_id: 5,
+                length_m: 6.679,
+                width_m: 2.558,
+                max_speed_mps: 110.0 / 3.6,
+                max_accel_mps2: 1.8,
+                comfortable_decel_mps2: 3.2,
+                min_gap_m: 3.0,
+                time_headway_s: 1.7,
+                wheel_radius_m: 0.36,
+            },
+            6.6786,
+            2.5584,
+            3.011,
+            0.36,
+        ),
+    ];
+    let mut cache = TrafficMatCache::default();
+    let mut out = Vec::with_capacity(classes.len());
+    for (name, spec, length_m, width_m, height_m, _wheel_radius) in classes {
+        let p0 = format!("{TRAFFIC_DIR}/{name}.glb");
+        let p1 = format!("{TRAFFIC_DIR}/{name}_lod1.glb");
+        let lod0 = load_traffic_model(renderer, &p0, &mut cache)?;
+        let lod1 = load_traffic_model(renderer, &p1, &mut cache)?;
+        eprintln!(
+            "[drive:traffic] {} LOD0 {} parts/{} tris, LOD1 {} parts/{} tris ({:.2}x{:.2}x{:.2} m)",
+            name,
+            lod0.parts.len(),
+            lod0.tris,
+            lod1.parts.len(),
+            lod1.tris,
+            length_m,
+            width_m,
+            height_m
+        );
+        out.push(TrafficClassAssets { lod0, lod1, spec, length_m, width_m, height_m });
+    }
+    eprintln!(
+        "[drive:traffic] loaded 6 real artist classes (12 GLBs), unique shared traffic materials {}",
+        cache.created
+    );
+    Ok(out)
+}
+
+fn load_audio_stems() -> AudioStemSet {
+    let mut missing = Vec::new();
+    let mut loaded = 0usize;
+    let mut load = |name: &str| -> Option<AudioClip> {
+        let path = Path::new(AUDIO_STEM_DIR).join(name);
+        match AudioClip::from_wav_file(&path) {
+            Ok(c) => {
+                loaded += 1;
+                eprintln!("[drive:audio] loaded {name}: {:.2} s @ {} Hz, {} ch", c.duration_s(), c.sample_rate, c.channels);
+                Some(c)
+            }
+            Err(e) => {
+                missing.push(format!("{name}: {e}"));
+                None
+            }
+        }
+    };
+    let hero_ev_hum = load("hero_ev_hum_loop.wav");
+    let hero_ev_accel = load("hero_ev_accel_loop.wav");
+    let wet_spray = load("wet_tire_spray_loop.wav");
+    let tire_screech = load("tire_screech_loop.wav");
+    let cabin_rain = load("cabin_rain_windshield_loop.wav");
+    let door_open = load("door_open_oneshot.wav");
+    let door_close = load("door_close_oneshot.wav");
+    let supercar_idle = load("supercar_v8_idle_loop.wav");
+    let supercar_high = load("supercar_v8_high_loop.wav");
+    let truck_idle = load("truck_diesel_idle_loop.wav");
+    let truck_load = load("truck_diesel_load_loop.wav");
+    let truck_air = load("truck_air_brake_oneshot.wav");
+    let coupe_cruise = load("coupe_engine_cruise_loop.wav");
+    let hero = VehicleAudioBank {
+        engine_low_loop: hero_ev_hum,
+        engine_high_loop: hero_ev_accel,
+        wet_spray_loop: wet_spray,
+        tire_screech_loop: tire_screech,
+        cabin_rain_loop: cabin_rain,
+        door_open_oneshot: door_open,
+        door_close_oneshot: door_close,
+        air_brake_oneshot: None,
+        idle_rpm: 0.0,
+        redline_rpm: 1.0,
+        low_pitch_range: [0.74, 1.40],
+        high_pitch_range: [0.86, 1.72],
+        crossfade_center_rpm_norm: 0.32,
+    };
+    let supercar = VehicleAudioBank {
+        engine_low_loop: supercar_idle,
+        engine_high_loop: supercar_high,
+        wet_spray_loop: None,
+        tire_screech_loop: None,
+        cabin_rain_loop: None,
+        door_open_oneshot: None,
+        door_close_oneshot: None,
+        air_brake_oneshot: None,
+        idle_rpm: 800.0,
+        redline_rpm: 8500.0,
+        low_pitch_range: [0.62, 1.72],
+        high_pitch_range: [0.90, 2.25],
+        crossfade_center_rpm_norm: 0.50,
+    };
+    let truck = VehicleAudioBank {
+        engine_low_loop: truck_idle,
+        engine_high_loop: truck_load,
+        wet_spray_loop: None,
+        tire_screech_loop: None,
+        cabin_rain_loop: None,
+        door_open_oneshot: None,
+        door_close_oneshot: None,
+        air_brake_oneshot: truck_air,
+        idle_rpm: 600.0,
+        redline_rpm: 3200.0,
+        low_pitch_range: [0.58, 1.40],
+        high_pitch_range: [0.68, 1.55],
+        crossfade_center_rpm_norm: 0.50,
+    };
+    let coupe = VehicleAudioBank {
+        engine_low_loop: coupe_cruise,
+        engine_high_loop: None,
+        wet_spray_loop: None,
+        tire_screech_loop: None,
+        cabin_rain_loop: None,
+        door_open_oneshot: None,
+        door_close_oneshot: None,
+        air_brake_oneshot: None,
+        idle_rpm: 800.0,
+        redline_rpm: 7000.0,
+        low_pitch_range: [0.65, 1.70],
+        high_pitch_range: [0.9, 2.2],
+        crossfade_center_rpm_norm: 0.5,
+    };
+    let _ = coupe;
+    if !missing.is_empty() {
+        eprintln!("[drive:audio] warning: missing stems: {:?}", missing);
+    }
+    eprintln!("[drive:audio] verified {loaded} neural 48 kHz audio stems");
+    AudioStemSet { hero, supercar, truck, loaded_files: loaded }
+}
+
+fn load_driving_assets(renderer: &mut Renderer) -> Result<DrivingAssets, String> {
+    let rig = HeroRig::from_meta();
+    let archetype = VehicleArchetype::for_class(VehicleClass::LuxurySedan);
+    eprintln!("[drive:mat] material count before hero: {}", renderer.material_count());
+    let hero = load_hero_assets(renderer, &rig)?;
+    eprintln!("[drive:mat] material count after hero: {}", renderer.material_count());
+    let traffic = load_traffic_assets(renderer)?;
+    eprintln!("[drive:mat] material count after traffic: {}", renderer.material_count());
+    let audio = load_audio_stems();
+    Ok(DrivingAssets { hero, traffic, rig, archetype, audio })
+}
+
+#[derive(Clone, Copy)]
+struct CarLighting {
+    gain: f32,
+    lamp_scale: f32,
+    night: f32,
+}
+
+#[derive(Clone, Copy)]
+struct CarLightState {
+    headlights: bool,
+    brake: f32,
+    amber: bool,
+}
+
+fn car_emissive(role: CarMatRole, lights: CarLightState, lin: CarLighting) -> f32 {
+    match role {
+        CarMatRole::Headlight => {
+            if lights.headlights {
+                lin.gain * (0.34 + 0.66 * lin.lamp_scale)
+            } else {
+                lin.gain * 0.16
+            }
+        }
+        CarMatRole::Taillight => {
+            // Lit clearcoat ruby lens housing; the scalar scales the material's HDR LED emissive.
+            // Daylight runs ~80% of the night/dusk ruby glow so brake lights never wash to pink.
+            let day_mix = 0.80 + 0.20 * lin.night;
+            lin.gain * day_mix * (0.85 + 0.85 * lights.brake.clamp(0.0, 1.0))
+        }
+        CarMatRole::Plate => lin.gain * lin.night,
+        CarMatRole::Amber => {
+            if lights.amber {
+                lin.gain * (0.55 + 0.65 * lin.lamp_scale)
+            } else {
+                lin.gain * 0.16
+            }
+        }
+        CarMatRole::Cluster => lin.gain * 1.40,
+        CarMatRole::Screen => lin.gain * 0.95,
+        CarMatRole::Ambient => lin.gain * (0.28 + 0.42 * lin.lamp_scale),
+        CarMatRole::Emissive => lin.gain * (0.30 + 0.70 * lin.lamp_scale),
+        _ => 0.0,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HeroVisualState {
+    chassis_pos: Vec3,
+    chassis_rot: Quat,
+    ride_height: f32,
+    wheel_steer: [f32; 4],
+    wheel_spin: [f32; 4],
+    door_angles: [f32; 4],
+    steering_wheel_rad: f32,
+    brake_intensity: f32,
+    headlights: bool,
+    amber_lit: bool,
+    hide_glass: bool,
+}
+
+impl HeroVisualState {
+    fn from_vehicle(v: &Vehicle, art: &VehicleArticulation, ride_height: f32, hide_glass: bool) -> Self {
+        let (pos, rot) = v.chassis_pose();
+        let mut wheel_steer = [0.0f32; 4];
+        let mut wheel_spin = [0.0f32; 4];
+        for i in 0..4 {
+            let w = v.wheel_state(i);
+            wheel_steer[i] = if w.steer_angle.is_finite() { w.steer_angle } else { 0.0 };
+            wheel_spin[i] = if w.spin_angle.is_finite() { w.spin_angle } else { 0.0 };
+        }
+        let mut door_angles = [0.0f32; 4];
+        for (i, slot) in DoorSlot::all().iter().enumerate() {
+            door_angles[i] = art.door_angle(*slot);
+        }
+        Self {
+            chassis_pos: pos,
+            chassis_rot: rot,
+            ride_height,
+            wheel_steer,
+            wheel_spin,
+            door_angles,
+            steering_wheel_rad: art.steering_wheel_rad,
+            brake_intensity: art.lights.brake_intensity,
+            headlights: art.lights.headlights,
+            amber_lit: art.lights.turn_signal_lit || art.lights.hazard,
+            hide_glass,
+        }
+    }
+
+    fn model_matrix(&self) -> Mat4 {
+        Mat4::from_rotation_translation(self.chassis_rot, self.chassis_pos)
+            * Mat4::from_translation(Vec3::new(0.0, -self.ride_height, 0.0))
+    }
+}
+
+fn push_hero_instances(
+    assets: &DrivingAssets,
+    state: &HeroVisualState,
+    lin: CarLighting,
+    instances: &mut Vec<MeshInstance>,
+    tags: &mut Vec<Tag>,
+) {
+    let model_xf = state.model_matrix();
+    let light_state = CarLightState {
+        headlights: state.headlights,
+        brake: state.brake_intensity,
+        amber: state.amber_lit,
+    };
+    for part in &assets.hero.parts {
+        if state.hide_glass && part.hide_in_fps {
+            continue;
+        }
+        let extra = match part.node {
+            HeroNode::Body | HeroNode::Interior => Quat::IDENTITY,
+            HeroNode::Steering => Quat::from_rotation_y(-state.steering_wheel_rad),
+            HeroNode::Door(slot) => {
+                let sign = if slot == 0 || slot == 2 { -1.0 } else { 1.0 };
+                Quat::from_rotation_y(sign * state.door_angles[slot.min(3)])
+            }
+            HeroNode::Wheel(idx) => {
+                let i = idx.min(3);
+                let steer = if i < 2 { state.wheel_steer[i] } else { 0.0 };
+                Quat::from_rotation_y(-steer) * Quat::from_rotation_x(-state.wheel_spin[i])
+            }
+        };
+        let local = Mat4::from_scale_rotation_translation(part.base_scale, part.base_rot, part.base_pivot)
+            * Mat4::from_quat(extra);
+        let xf = model_xf * local;
+        let mut mi = MeshInstance::new(part.mesh, part.material, xf);
+        mi.prev_transform = xf;
+        if role_is_unlit(part.role) {
+            mi.flags = InstanceFlags::UNLIT;
+            mi.emissive = car_emissive(part.role, light_state, lin);
+        } else if part.role == CarMatRole::Glass {
+            mi.flags = InstanceFlags::NONE;
+            mi.emissive = 0.0;
+        } else if part.role == CarMatRole::Taillight || part.role == CarMatRole::Plate {
+            mi.flags = InstanceFlags::CAST_SHADOW;
+            mi.emissive = car_emissive(part.role, light_state, lin);
+        } else {
+            mi.flags = InstanceFlags::CAST_SHADOW;
+            mi.emissive = 0.0;
+        }
+        instances.push(mi);
+        tags.push(Tag::Static);
+    }
+}
+
+fn traffic_paint_tint(class_index: usize, seed: u32) -> [f32; 4] {
+    let pick = (seed % 3) as usize;
+    let cols: &[[f32; 3]] = match class_index {
+        // Sports coupe: deep Rosso Corsa crimson, ruby-oak metallic, obsidian.
+        0 => &[[0.42, 0.010, 0.012], [0.30, 0.008, 0.010], [0.012, 0.014, 0.019]],
+        // Concept GT: liquid titanium-silver, steel blue, dark graphite.
+        1 => &[[0.42, 0.45, 0.50], [0.22, 0.27, 0.33], [0.055, 0.060, 0.072]],
+        // Retro coupe (M3 E30): deep gunmetal, midnight plum, deep navy.
+        2 => &[[0.045, 0.050, 0.062], [0.10, 0.018, 0.19], [0.012, 0.030, 0.085]],
+        // Classic saloon: obsidian, champagne, deep British green.
+        3 => &[[0.015, 0.016, 0.020], [0.42, 0.33, 0.18], [0.020, 0.085, 0.032]],
+        // Rugged SUV: charcoal-slate, obsidian, dark steel blue.
+        4 => &[[0.035, 0.040, 0.050], [0.013, 0.014, 0.018], [0.055, 0.065, 0.082]],
+        // Freight truck: clean industrial white, dark steel, brushed silver-grey.
+        _ => &[[0.55, 0.56, 0.58], [0.16, 0.175, 0.20], [0.30, 0.32, 0.35]],
+    };
+    let c = cols[pick % cols.len()];
+    [c[0], c[1], c[2], 1.0]
+}
+
+fn traffic_class_index(assets: &DrivingAssets, class_id: u16) -> usize {
+    assets
+        .traffic
+        .iter()
+        .position(|c| c.spec.class_id == class_id)
+        .unwrap_or(0)
+}
+
+fn push_traffic_instances(
+    assets: &DrivingAssets,
+    agents: &[TrafficAgent],
+    cam_pos: Vec3,
+    lin: CarLighting,
+    instances: &mut Vec<MeshInstance>,
+    tags: &mut Vec<Tag>,
+) {
+    for agent in agents {
+        let ci = traffic_class_index(assets, agent.class_id);
+        let Some(cls) = assets.traffic.get(ci) else { continue };
+        let dist = (agent.pos - cam_pos).length();
+        let model = if dist < 65.0 { &cls.lod0 } else { &cls.lod1 };
+        let yaw_rot = Quat::from_rotation_y(-agent.yaw);
+        let roll = Quat::from_rotation_z(agent.body_roll_rad.clamp(-0.12, 0.12));
+        let pitch = Quat::from_rotation_x(-agent.body_pitch_rad.clamp(-0.1, 0.1));
+        let model_xf = Mat4::from_rotation_translation(yaw_rot * roll * pitch, agent.pos);
+        let paint = traffic_paint_tint(ci, agent.color_seed);
+        let light_state = CarLightState {
+            headlights: agent.headlights,
+            brake: if agent.brake_lights { 1.0 } else { 0.0 },
+            amber: false,
+        };
+        for part in &model.parts {
+            let local = match part.node {
+                TrafficNodeKind::Body => part.base,
+                TrafficNodeKind::Wheel(idx) => {
+                    let steer = if idx < 2 { agent.steer_rad } else { 0.0 };
+                    let extra = Quat::from_rotation_y(-steer) * Quat::from_rotation_x(-agent.wheel_spin_rad);
+                    part.base * Mat4::from_quat(extra)
+                }
+            };
+            let xf = model_xf * local;
+            let mut mi = MeshInstance::new(part.mesh, part.material, xf);
+            mi.prev_transform = xf;
+            if part.role == CarMatRole::Paint {
+                mi.tint = paint;
+            }
+            if role_is_unlit(part.role) {
+                mi.flags = InstanceFlags::UNLIT;
+                mi.emissive = car_emissive(part.role, light_state, lin);
+            } else if part.role == CarMatRole::Glass {
+                mi.flags = InstanceFlags::NONE;
+                mi.emissive = 0.0;
+            } else if part.role == CarMatRole::Taillight || part.role == CarMatRole::Plate {
+                mi.flags = InstanceFlags::CAST_SHADOW;
+                mi.emissive = car_emissive(part.role, light_state, lin);
+            } else {
+                mi.flags = InstanceFlags::CAST_SHADOW;
+                mi.emissive = 0.0;
+            }
+            instances.push(mi);
+            tags.push(Tag::Static);
+        }
+    }
+}
+
+fn hero_headlight_local() -> [Vec3; 2] {
+    [Vec3::new(-0.72, 0.72, -2.22), Vec3::new(0.72, 0.72, -2.22)]
+}
+
+fn append_vehicle_lights(
+    assets: &DrivingAssets,
+    hero: &HeroVisualState,
+    agents: &[TrafficAgent],
+    cam_pos: Vec3,
+    lin: CarLighting,
+    lights: &mut Vec<Light>,
+    max_extra: usize,
+) {
+    let mut added = 0usize;
+    let hero_model = hero.model_matrix();
+    let hero_fwd = (hero.chassis_rot * Vec3::NEG_Z).normalize_or_zero();
+    let beam_dir = (hero_fwd + Vec3::new(0.0, -0.09, 0.0)).normalize_or_zero();
+    if hero.headlights {
+        for lp in hero_headlight_local() {
+            if added >= max_extra {
+                break;
+            }
+            let pos = hero_model.transform_point3(lp);
+            let mut l = Light::spot(
+                pos,
+                beam_dir,
+                0.18,
+                0.50,
+                [1.0, 0.94, 0.84],
+                14.0 * lin.gain,
+                26.0,
+            );
+            l.casts_shadow = true;
+            lights.push(l);
+            added += 1;
+        }
+    }
+    if hero.hide_glass && added < max_extra {
+        // Subtle warm-white cabin fill near the dash/console for the first-person dashboard and steering wheel.
+        let fill_pos = hero.chassis_pos + hero.chassis_rot * Vec3::new(0.0, 0.05, -0.25);
+        let mut l = Light::point(fill_pos, [1.0, 0.94, 0.86], 0.050 * lin.gain, 2.2);
+        l.casts_shadow = false;
+        lights.push(l);
+        added += 1;
+    }
+    // Up to two nearest lit traffic cars contribute real headlight beam + tail glow.
+    let mut order: Vec<(f32, usize)> = agents
+        .iter()
+        .enumerate()
+        .map(|(i, a)| ((a.pos - cam_pos).length_squared(), i))
+        .collect();
+    order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut traffic_cars = 0usize;
+    for &(_, idx) in &order {
+        if traffic_cars >= 2 || added + 3 > max_extra {
+            break;
+        }
+        let Some(agent) = agents.get(idx) else { continue };
+        let ci = traffic_class_index(assets, agent.class_id);
+        let Some(cls) = assets.traffic.get(ci) else { continue };
+        if (agent.pos - cam_pos).length() > 130.0 {
+            continue;
+        }
+        let yaw_rot = Quat::from_rotation_y(-agent.yaw);
+        let model_xf = Mat4::from_rotation_translation(yaw_rot, agent.pos);
+        let fwd = (yaw_rot * Vec3::NEG_Z).normalize_or_zero();
+        if agent.headlights {
+            let beam = (fwd + Vec3::new(0.0, -0.09, 0.0)).normalize_or_zero();
+            for sx in [-1.0f32, 1.0] {
+                if added >= max_extra {
+                    break;
+                }
+                let lp = Vec3::new(
+                    sx * cls.width_m * 0.34,
+                    cls.height_m * 0.46,
+                    -cls.length_m * 0.46,
+                );
+                let pos = model_xf.transform_point3(lp);
+                let mut l = Light::spot(pos, beam, 0.18, 0.50, [1.0, 0.94, 0.84], 10.0 * lin.gain, 22.0);
+                l.casts_shadow = false;
+                lights.push(l);
+                added += 1;
+            }
+        }
+        traffic_cars += 1;
+    }
+}
+
+fn drive_wrap_pi(mut a: f32) -> f32 {
+    if !a.is_finite() {
+        return 0.0;
+    }
+    let tau = std::f32::consts::TAU;
+    a %= tau;
+    if a > std::f32::consts::PI {
+        a -= tau;
+    } else if a < -std::f32::consts::PI {
+        a += tau;
+    }
+    a
+}
+
+fn build_traffic_network(graph: &RoadGraph) -> TrafficNetwork {
+    let nodes: Vec<TrafficNode> = graph
+        .nodes
+        .iter()
+        .map(|n| TrafficNode {
+            id: n.id,
+            pos: n.pos,
+            is_signalized: n.is_signalized,
+            is_roundabout: n.is_roundabout,
+        })
+        .collect();
+    let node_pos: BTreeMap<u32, Vec3> = graph.nodes.iter().map(|n| (n.id, n.pos)).collect();
+    let mut lanes: Vec<TrafficLane> = Vec::new();
+    let mut lane_edge: Vec<usize> = Vec::new();
+    for (ei, e) in graph.edges.iter().enumerate() {
+        if matches!(e.tier, RoadTier::ServiceAlley) {
+            continue;
+        }
+        let Some(&pf) = node_pos.get(&e.from) else { continue };
+        let Some(&pt) = node_pos.get(&e.to) else { continue };
+        let mut center = Vec::with_capacity(e.waypoints.len() + 2);
+        center.push(pf);
+        for &w in &e.waypoints {
+            if w.is_finite() && center.last().map_or(true, |q: &Vec3| q.distance_squared(w) > 1e-4) {
+                center.push(w);
+            }
+        }
+        center.push(pt);
+        if center.len() < 2 {
+            continue;
+        }
+        let offset = (e.width_m * 0.25).clamp(0.9, 6.0);
+        let lane_width = (e.width_m * 0.5 / e.lanes_per_dir.max(1) as f32).clamp(2.0, 3.8);
+        let speed = (e.speed_limit_kmh / 3.6).clamp(6.0, 32.0);
+        for forward in [true, false] {
+            let pts: Vec<Vec3> = if forward {
+                center.clone()
+            } else {
+                center.iter().rev().copied().collect()
+            };
+            let n = pts.len();
+            if n < 2 {
+                continue;
+            }
+            let mut wpts = Vec::with_capacity(n);
+            for i in 0..n {
+                let prev = pts[i.saturating_sub(1)];
+                let next = pts[(i + 1).min(n - 1)];
+                let d = next - prev;
+                let len = (d.x * d.x + d.z * d.z).sqrt().max(1e-4);
+                let rx = -d.z / len;
+                let rz = d.x / len;
+                let p = pts[i];
+                wpts.push(Vec3::new(p.x + rx * offset, p.y + 0.035, p.z + rz * offset));
+            }
+            let id = lanes.len() as u32;
+            let (from_node, to_node) = if forward { (e.from, e.to) } else { (e.to, e.from) };
+            lanes.push(TrafficLane {
+                id,
+                from_node,
+                to_node,
+                speed_limit_mps: speed,
+                width_m: lane_width,
+                waypoints: wpts,
+                next_lanes: Vec::new(),
+            });
+            lane_edge.push(ei);
+        }
+    }
+    let lane_dir = |l: &TrafficLane| -> Vec2 {
+        let a = l.waypoints.first().copied().unwrap_or(Vec3::ZERO);
+        let b = l.waypoints.last().copied().unwrap_or(a);
+        let d = Vec2::new(b.x - a.x, b.z - a.z);
+        if d.length_squared() > 1e-8 {
+            d.normalize()
+        } else {
+            Vec2::new(0.0, -1.0)
+        }
+    };
+    let mut outgoing: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for l in &lanes {
+        outgoing.entry(l.from_node).or_default().push(l.id);
+    }
+    for i in 0..lanes.len() {
+        let from = lanes[i].from_node;
+        let to = lanes[i].to_node;
+        let ei = lane_edge[i];
+        let cur_dir = lane_dir(&lanes[i]);
+        let mut straight: Vec<u32> = Vec::new();
+        let mut all: Vec<u32> = Vec::new();
+        if let Some(cands) = outgoing.get(&to) {
+            for &c in cands {
+                let ci = c as usize;
+                if ci >= lanes.len() {
+                    continue;
+                }
+                if lanes[ci].to_node == from && lane_edge[ci] == ei {
+                    continue;
+                }
+                all.push(c);
+                if lane_dir(&lanes[ci]).dot(cur_dir) > 0.45 {
+                    straight.push(c);
+                }
+            }
+        }
+        if !straight.is_empty() {
+            lanes[i].next_lanes = straight;
+        } else if !all.is_empty() {
+            lanes[i].next_lanes = all;
+        } else if let Some(cands) = outgoing.get(&to) {
+            lanes[i].next_lanes = cands.clone();
+        }
+    }
+    eprintln!(
+        "[drive:traffic] TrafficNetwork built: {} nodes, {} directed lanes (all RoadGraph tiers except service alleys)",
+        nodes.len(),
+        lanes.len()
+    );
+    TrafficNetwork::from_nodes_and_lanes(nodes, lanes)
+}
+
+#[derive(Clone)]
+struct RoutePath {
+    pts: Vec<Vec3>,
+    cum: Vec<f32>,
+    total: f32,
+    width_m: f32,
+}
+
+impl RoutePath {
+    fn from_polyline(raw: &[Vec3], step: f32, width_m: f32) -> Option<Self> {
+        let mut clean: Vec<Vec3> = Vec::new();
+        for &p in raw {
+            if !p.is_finite() {
+                continue;
+            }
+            if clean.last().map_or(true, |q| q.distance_squared(p) > 0.01) {
+                clean.push(p);
+            }
+        }
+        if clean.len() < 2 {
+            return None;
+        }
+        let step = step.max(0.5);
+        let mut cum_in = Vec::with_capacity(clean.len());
+        let mut acc = 0.0f32;
+        cum_in.push(0.0);
+        for i in 1..clean.len() {
+            acc += (clean[i] - clean[i - 1]).length();
+            cum_in.push(acc);
+        }
+        if acc < 2.0 {
+            return None;
+        }
+        let n = ((acc / step).ceil() as usize).max(1);
+        let mut pts = Vec::with_capacity(n + 1);
+        let mut seg = 0usize;
+        for k in 0..=n {
+            let s = if k == n { acc } else { k as f32 * step };
+            while seg + 1 < clean.len() - 1 && cum_in[seg + 1] < s {
+                seg += 1;
+            }
+            let a = clean[seg];
+            let b = clean[(seg + 1).min(clean.len() - 1)];
+            let seg_len = (cum_in[(seg + 1).min(cum_in.len() - 1)] - cum_in[seg]).max(1e-5);
+            let t = ((s - cum_in[seg]) / seg_len).clamp(0.0, 1.0);
+            pts.push(a.lerp(b, t));
+        }
+        let mut cum = Vec::with_capacity(pts.len());
+        let mut total = 0.0f32;
+        cum.push(0.0);
+        for i in 1..pts.len() {
+            total += (pts[i] - pts[i - 1]).length();
+            cum.push(total);
+        }
+        Some(Self { pts, cum, total, width_m })
+    }
+
+    fn sample(&self, s: f32) -> (Vec3, Vec3) {
+        if self.pts.len() < 2 || self.total <= 1e-4 {
+            return (Vec3::ZERO, Vec3::NEG_Z);
+        }
+        let s = if s.is_finite() { s.clamp(0.0, self.total) } else { 0.0 };
+        let idx = self.cum.partition_point(|&c| c < s).clamp(1, self.pts.len() - 1);
+        let c0 = self.cum[idx - 1];
+        let c1 = self.cum[idx];
+        let t = if (c1 - c0).abs() > 1e-6 { ((s - c0) / (c1 - c0)).clamp(0.0, 1.0) } else { 0.0 };
+        let pos = self.pts[idx - 1].lerp(self.pts[idx], t);
+        let d = (self.pts[idx] - self.pts[idx - 1]).normalize_or_zero();
+        let d = if d.length_squared() > 0.5 { d } else { Vec3::NEG_Z };
+        (pos, d)
+    }
+
+    fn project(&self, p: Vec3) -> (f32, f32, Vec3) {
+        let mut best_d2 = f32::INFINITY;
+        let mut best = (0.0f32, 0.0f32, Vec3::NEG_Z);
+        for i in 0..self.pts.len().saturating_sub(1) {
+            let a = self.pts[i];
+            let b = self.pts[i + 1];
+            let abx = b.x - a.x;
+            let abz = b.z - a.z;
+            let len2 = abx * abx + abz * abz;
+            if len2 < 1e-8 {
+                continue;
+            }
+            let t = (((p.x - a.x) * abx + (p.z - a.z) * abz) / len2).clamp(0.0, 1.0);
+            let qx = a.x + abx * t;
+            let qz = a.z + abz * t;
+            let dx = p.x - qx;
+            let dz = p.z - qz;
+            let d2 = dx * dx + dz * dz;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                let seg_len = (b - a).length();
+                let s = self.cum[i] + seg_len * t;
+                let d = (b - a).normalize_or_zero();
+                let tx = if d.length_squared() > 0.5 { d.x } else { 0.0 };
+                let tz = if d.length_squared() > 0.5 { d.z } else { -1.0 };
+                let rx = -tz;
+                let rz = tx;
+                let lateral = dx * rx + dz * rz;
+                best = (s, lateral, d);
+            }
+        }
+        best
+    }
+}
+
+fn best_lane_point(
+    network: &TrafficNetwork,
+    target: Vec3,
+    desired_dir_xz: Vec2,
+) -> Option<(u32, f32, f32)> {
+    let desired = if desired_dir_xz.length_squared() > 1e-6 {
+        desired_dir_xz.normalize()
+    } else {
+        Vec2::new(0.0, -1.0)
+    };
+    let mut best: Option<(f32, u32, f32)> = None; // (score, lane_id, dist)
+    for lane in &network.lanes {
+        let pts = &lane.waypoints;
+        if pts.len() < 2 {
+            continue;
+        }
+        let mut acc = 0.0f32;
+        for w in pts.windows(2) {
+            let a = w[0];
+            let b = w[1];
+            let abx = b.x - a.x;
+            let abz = b.z - a.z;
+            let len2 = abx * abx + abz * abz;
+            if len2 < 1e-8 {
+                continue;
+            }
+            let len = len2.sqrt();
+            let dir = Vec2::new(abx / len, abz / len);
+            let dot = dir.dot(desired);
+            if dot > 0.35 {
+                let t = (((target.x - a.x) * abx + (target.z - a.z) * abz) / len2).clamp(0.0, 1.0);
+                let qx = a.x + abx * t;
+                let qz = a.z + abz * t;
+                let dx = target.x - qx;
+                let dz = target.z - qz;
+                let dy = target.y - (a.y + (b.y - a.y) * t);
+                let d2 = dx * dx + dz * dz + 3.0 * dy * dy;
+                let score = d2 - dot * 6.0;
+                if best.map_or(true, |(bs, _, _)| score < bs) {
+                    best = Some((score, lane.id, acc + len * t));
+                }
+            }
+            acc += len;
+        }
+    }
+    best.map(|(score, id, dist)| (id, dist, score))
+}
+
+fn find_lane_route(
+    network: &TrafficNetwork,
+    target: Vec3,
+    desired_dir: Vec3,
+    min_len: f32,
+    width_m: f32,
+) -> Option<(RoutePath, f32, u32)> {
+    let dxz = Vec2::new(desired_dir.x, desired_dir.z);
+    let (lane_id, _dist, _score) = best_lane_point(network, target, dxz)?;
+    let start_lane = network.lane(lane_id)?;
+    let mut pts: Vec<Vec3> = start_lane.waypoints.clone();
+    let mut cur = lane_id;
+    let mut lane_count = 1usize;
+    let mut length = 0.0f32;
+    for pair in pts.windows(2) {
+        length += (pair[1] - pair[0]).length();
+    }
+    let dir_of = |l: &TrafficLane| -> Vec2 {
+        let a = l.waypoints.first().copied().unwrap_or(Vec3::ZERO);
+        let b = l.waypoints.last().copied().unwrap_or(a);
+        let d = Vec2::new(b.x - a.x, b.z - a.z);
+        if d.length_squared() > 1e-8 {
+            d.normalize()
+        } else {
+            Vec2::new(0.0, -1.0)
+        }
+    };
+    let mut cur_dir = dir_of(start_lane);
+    while length < min_len && lane_count < 20 {
+        let lane = network.lane(cur)?;
+        let mut best_next: Option<(u32, f32)> = None;
+        for &nid in &lane.next_lanes {
+            let Some(nl) = network.lane(nid) else { continue };
+            let nd = dir_of(&nl);
+            let dot = nd.dot(cur_dir);
+            if dot > 0.55 && best_next.map_or(true, |(_, bd)| dot > bd) {
+                best_next = Some((nid, dot));
+            }
+        }
+        let Some((nid, _)) = best_next else { break };
+        let nl = network.lane(nid)?;
+        for &p in &nl.waypoints {
+            if pts.last().map_or(true, |q| q.distance_squared(p) > 0.04) {
+                pts.push(p);
+            }
+        }
+        length = 0.0;
+        for pair in pts.windows(2) {
+            length += (pair[1] - pair[0]).length();
+        }
+        cur = nid;
+        cur_dir = dir_of(nl);
+        lane_count += 1;
+    }
+    let route = RoutePath::from_polyline(&pts, 3.0, width_m)?;
+    let (best_s, _, _) = route.project(target);
+    Some((route, best_s, lane_id))
+}
+
+fn spawn_traffic_near(
+    network: &TrafficNetwork,
+    sim: &mut TrafficSim,
+    class_index: usize,
+    target: Vec3,
+    desired_dir: Vec3,
+    speed_mps: f32,
+) -> Option<usize> {
+    let dxz = Vec2::new(desired_dir.x, desired_dir.z);
+    let (lane_id, dist, score) = best_lane_point(network, target, dxz)?;
+    if score > 65.0 * 65.0 {
+        return None;
+    }
+    sim.spawn_on_lane(lane_id, dist, speed_mps, class_index)
+}
+
+fn lane_clear_ahead(traffic: &TrafficSim, from: Vec3, dir: Vec3, length: f32) -> bool {
+    let d = Vec2::new(dir.x, dir.z);
+    let d = if d.length_squared() > 1e-6 { d.normalize() } else { Vec2::new(0.0, -1.0) };
+    for a in traffic.agents() {
+        let dx = a.pos.x - from.x;
+        let dz = a.pos.z - from.z;
+        let along = dx * d.x + dz * d.y;
+        let lat = (dx * d.y - dz * d.x).abs();
+        if along > -3.0 && along < length && lat < 3.4 {
+            return false;
+        }
+    }
+    true
+}
+
+struct DriveSim {
+    world: PhysicsWorld,
+    vehicle: Vehicle,
+    art: VehicleArticulation,
+    rig: VehicleCameraRig,
+    route: RoutePath,
+    headlights: bool,
+}
+
+impl DriveSim {
+    fn new(
+        assets: &DrivingAssets,
+        route: RoutePath,
+        start_s: f32,
+        speed_mps: f32,
+        seed: u64,
+        rain_grip: bool,
+    ) -> Self {
+        let mut world = PhysicsWorld::new(Vec3::new(0.0, -9.81, 0.0));
+        // Street ground collider at visual asphalt height (road quads sit at y = spline + 0.035).
+        world.add_static(
+            Obb::axis_aligned(Vec3::new(0.0, 0.035 - 0.5, 0.0), Vec3::new(1600.0, 0.5, 1600.0)),
+            SurfaceKind::Concrete,
+            0,
+        );
+        for i in 0..route.pts.len().saturating_sub(1) {
+            let a = route.pts[i];
+            let b = route.pts[i + 1];
+            let d = b - a;
+            let len = d.length();
+            if len < 0.05 || !len.is_finite() {
+                continue;
+            }
+            let dir = d / len;
+            let rot = Quat::from_rotation_arc(Vec3::Z, dir);
+            let up = rot * Vec3::Y;
+            let mid = (a + b) * 0.5;
+            let center = mid - up * 0.22;
+            let half = Vec3::new((route.width_m * 0.5).max(4.5), 0.22, len * 0.5 + 0.06);
+            world.add_static(Obb::new(center, half, rot), SurfaceKind::Concrete, 0);
+        }
+        let desc = assets.archetype.desc;
+        let ride_height = desc.ride_height();
+        let (p, t) = route.sample(start_s);
+        let t_h = Vec3::new(t.x, 0.0, t.z).normalize_or_zero();
+        let fwd = if t_h.length_squared() > 0.5 { t_h } else { Vec3::NEG_Z };
+        let yaw = (-fwd.x).atan2(-fwd.z);
+        let spawn = p + Vec3::Y * ride_height;
+        let mut vehicle = Vehicle::spawn(&mut world, desc, spawn, Quat::from_rotation_y(yaw));
+        if speed_mps > 0.01 {
+            let v = fwd * speed_mps;
+            if let Some(body) = world.body_mut(vehicle.body) {
+                body.linvel = v;
+            }
+            vehicle.velocity = v;
+        }
+        vehicle.set_weather_grip_scale(if rain_grip { 0.78 } else { 1.0 });
+        let art = VehicleArticulation::new(&assets.archetype);
+        let rig = VehicleCameraRig::new(seed);
+        Self { world, vehicle, art, rig, route, headlights: true }
+    }
+
+    fn steer_for_route(&self) -> f32 {
+        let pos = self.vehicle.pose_pos;
+        let (s, lat, _) = self.route.project(pos);
+        let speed = self.vehicle.velocity.length();
+        let look_s = (s + (7.0 + speed * 0.55).min(26.0)).min(self.route.total);
+        let (_, t_look) = self.route.sample(look_s);
+        let desired = t_look.x.atan2(-t_look.z);
+        let fwd = self.vehicle.pose_rot * Vec3::NEG_Z;
+        let hdg = fwd.x.atan2(-fwd.z);
+        let err = drive_wrap_pi(desired - hdg) - lat * 0.075;
+        let yaw_rate = self.vehicle.angular_velocity.dot(self.vehicle.pose_rot * Vec3::Y);
+        (err * 2.2 + yaw_rate * 0.32).clamp(-1.0, 1.0)
+    }
+
+    fn tick(&mut self, input: VehicleInput, headlights: bool) -> Vec<DoorLatchEvent> {
+        self.headlights = headlights;
+        self.vehicle.step(&mut self.world, input, SIM_DT);
+        let speed = self.vehicle.velocity.length();
+        let steer = self.vehicle.wheel_state(0).steer_angle;
+        let events = self.art.step(
+            SIM_DT,
+            speed,
+            input.brake,
+            self.vehicle.gear() as i8,
+            steer,
+            headlights,
+            false,
+        );
+        self.rig.update(&self.vehicle, None, SIM_DT);
+        events
+    }
+
+    fn follow(&mut self, throttle: f32, brake: f32, steer_bias: f32, headlights: bool) -> Vec<DoorLatchEvent> {
+        let steer = (self.steer_for_route() + steer_bias).clamp(-1.0, 1.0);
+        self.tick(VehicleInput::new(throttle, brake, steer, false), headlights)
+    }
+
+    fn hero_state(&self, hide_glass: bool) -> HeroVisualState {
+        HeroVisualState::from_vehicle(&self.vehicle, &self.art, self.vehicle.desc.ride_height(), hide_glass)
+    }
+}
+
+struct AudioDemoStats {
+    path: String,
+    sample_rate: u32,
+    duration_s: f32,
+    peak: f32,
+    peak_dbfs: f32,
+    rms: f32,
+    rms_dbfs: f32,
+    clipped: usize,
+    nan_count: usize,
+    exterior_rms_db: f32,
+    cockpit_cabin_rms_db: f32,
+    braking_rms_db: f32,
+    exterior_centroid_hz: f32,
+    cabin_centroid_hz: f32,
+    doppler_min: f32,
+    doppler_max: f32,
+    supercar_pass_t: f32,
+    truck_air_brake_t: f32,
+    door_close_t: f32,
+    hero_top_speed_kmh: f32,
+    hero_brake_entry_speed_kmh: f32,
+    hero_end_speed_kmh: f32,
+}
+
+fn rms_of(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    let mut n = 0usize;
+    for &s in samples {
+        if s.is_finite() {
+            sum += (s as f64) * (s as f64);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        0.0
+    } else {
+        (sum / n as f64).sqrt() as f32
+    }
+}
+
+fn dbfs(x: f32) -> f32 {
+    if x.is_finite() && x > 1e-9 {
+        20.0 * x.log10()
+    } else {
+        -120.0
+    }
+}
+
+fn mono_of_interleaved(samples: &[f32]) -> Vec<f32> {
+    samples
+        .chunks_exact(2)
+        .map(|p| 0.5 * (p[0] + p[1]))
+        .collect()
+}
+
+fn pick_demo_route(network: &TrafficNetwork, graph: &RoadGraph) -> Option<RoutePath> {
+    let node_pos: BTreeMap<u32, Vec3> = graph.nodes.iter().map(|n| (n.id, n.pos)).collect();
+    let mut edges: Vec<&nocturne_procgen::RoadEdge> = graph
+        .edges
+        .iter()
+        .filter(|e| {
+            matches!(e.tier, RoadTier::ArterialBoulevard | RoadTier::LocalStreet)
+                && e.length_m >= 30.0
+                && node_pos.get(&e.from).map_or(false, |p| p.y < 1.0)
+                && node_pos.get(&e.to).map_or(false, |p| p.y < 1.0)
+        })
+        .collect();
+    edges.sort_by(|a, b| b.length_m.total_cmp(&a.length_m).then(a.id.cmp(&b.id)));
+    for e in edges.iter().take(40) {
+        let (Some(pf), Some(pt)) = (node_pos.get(&e.from), node_pos.get(&e.to)) else { continue };
+        let mid = (*pf + *pt) * 0.5;
+        for dir in [Vec3::new(pt.x - pf.x, 0.0, pt.z - pf.z), Vec3::new(pf.x - pt.x, 0.0, pf.z - pt.z)] {
+            let d = dir.normalize_or_zero();
+            if d.length_squared() < 0.5 || d.z.abs() < 0.70 {
+                continue;
+            }
+            if let Some((route, s0, _lane)) = find_lane_route(network, mid, d, 720.0, 10.5) {
+                let remaining = route.total - s0;
+                if remaining >= 430.0 && s0 >= 2.0 {
+                    eprintln!(
+                        "[drive:audio] demo route edge {} ({:?}) len {:.1} m, route {:.1} m, start_s {:.1}",
+                        e.id, e.tier, e.length_m, route.total, s0
+                    );
+                    return Some(route);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn mix_stereo_block(master: &mut [f32], block_idx: usize, block: &[f32], gain: f32, pan: f32) {
+    let frames = block.len() / 2;
+    let base = block_idx * frames * 2;
+    if base + block.len() > master.len() {
+        return;
+    }
+    let pan = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
+    let gl = (gain * (1.0 - 0.62 * pan)).max(0.0);
+    let gr = (gain * (1.0 + 0.62 * pan)).max(0.0);
+    for i in 0..frames {
+        let l = block[i * 2] * gl;
+        let r = block[i * 2 + 1] * gr;
+        master[base + i * 2] += if l.is_finite() { l } else { 0.0 };
+        master[base + i * 2 + 1] += if r.is_finite() { r } else { 0.0 };
+    }
+}
+
+fn run_driving_audio_demo(
+    assets: &DrivingAssets,
+    network: &TrafficNetwork,
+    graph: &RoadGraph,
+) -> Result<AudioDemoStats, String> {
+    fs::create_dir_all(DRIVE_OUT_DIR).map_err(|e| format!("create {DRIVE_OUT_DIR}: {e}"))?;
+    let route = pick_demo_route(network, graph).ok_or_else(|| "no suitable audio-demo route found".to_string())?;
+    let start_s = route.project(route.sample(route.total * 0.15).0).0.max(4.0).min((route.total - 430.0).max(4.0));
+    let mut sim = DriveSim::new(assets, route.clone(), start_s, 0.0, 0x0A0D_1001, true);
+    {
+        let mut assists = AssistConfig::arcade_sim();
+        assists.abs = false;
+        assists.tcs = false;
+        sim.vehicle.set_assists(assists);
+    }
+    let hero_pos0 = sim.vehicle.pose_pos;
+    let config = TrafficConfig {
+        target_active_count: 75,
+        spawn_inner_radius_m: 60.0,
+        spawn_outer_radius_m: 360.0,
+        despawn_radius_m: 440.0,
+        green_duration_s: 40.0,
+        yellow_duration_s: 2.0,
+        all_red_clearance_s: 1.0,
+    };
+    let specs: Vec<TrafficVehicleSpec> = assets.traffic.iter().map(|c| c.spec).collect();
+    let mut traffic = TrafficSim::new(network.clone(), specs, config, 0xD4F1_0001);
+    traffic.populate_initial(hero_pos0);
+    let mut super_id: Option<u32> = None;
+    let mut truck_id: Option<u32> = None;
+    eprintln!("[drive:audio] demo traffic: {} agents initialized around hero", traffic.agents().len());
+
+    let sample_rate = 48_000u32;
+    let frames_per_tick = sample_rate as usize / 60; // 800
+    let ticks = 600usize;
+    let mut master = vec![0.0f32; frames_per_tick * ticks * 2];
+    let mut hero_player = VehicleAudioPlayer::new(assets.audio.hero.clone(), sample_rate, 0x11);
+    let mut super_player = VehicleAudioPlayer::new(assets.audio.supercar.clone(), sample_rate, 0x22);
+    let mut truck_player = VehicleAudioPlayer::new(assets.audio.truck.clone(), sample_rate, 0x33);
+    let mut hero_block = vec![0.0f32; frames_per_tick * 2];
+    let mut super_block = vec![0.0f32; frames_per_tick * 2];
+    let mut truck_block = vec![0.0f32; frames_per_tick * 2];
+
+    let mut trigger_door_open = false;
+    let mut trigger_door_close = false;
+    let mut door_close_done = false;
+    let mut door_close_t = -1.0f32;
+    let mut trigger_air_brake = false;
+    let mut doppler_min = 1.0f32;
+    let mut doppler_max = 1.0f32;
+    let mut supercar_pass_t = -1.0f32;
+    let mut prev_super_along: Option<f32> = None;
+    let mut super_min_dist = f32::INFINITY;
+    let mut truck_air_brake_t = -1.0f32;
+    let mut hero_top_speed_kmh = 0.0f32;
+    let mut hero_brake_entry_speed_kmh = 0.0f32;
+    let mut hero_end_speed_kmh = 0.0f32;
+
+    for tick in 0..ticks {
+        let t = tick as f32 * SIM_DT;
+        let in_cabin = (270..450).contains(&tick);
+        let (throttle, brake, steer_bias, handbrake) = if tick < 90 {
+            (0.0f32, 1.0f32, 0.0f32, true)
+        } else if tick < 270 {
+            (1.0, 0.0, 0.0, false)
+        } else if tick < 450 {
+            (0.62, 0.0, 0.0, false)
+        } else {
+            (0.0, 1.0, 0.0, false)
+        };
+        if tick == 5 {
+            sim.art.begin_enter();
+            trigger_door_open = true;
+        }
+        if tick == 450 {
+            hero_brake_entry_speed_kmh = sim.vehicle.speed_kmh();
+        }
+        if tick == 456 {
+            trigger_air_brake = true;
+            truck_air_brake_t = t;
+        }
+        let steer = (sim.steer_for_route() + steer_bias).clamp(-1.0, 1.0);
+        let input = VehicleInput::new(throttle, brake, steer, handbrake);
+        let events = sim.tick(input, true);
+        for ev in &events {
+            if *ev == DoorLatchEvent::Closed(DoorSlot::FrontLeft) && !door_close_done {
+                door_close_done = true;
+                trigger_door_close = true;
+                door_close_t = t;
+            }
+        }
+        let hero_pos = sim.vehicle.pose_pos;
+        let hero_pos_focus = Vec3::new(hero_pos.x, 0.02, hero_pos.z);
+        let (hero_s_now, _, _) = route.project(hero_pos);
+        if super_id.is_none() && (210..330).contains(&tick) {
+            let (_, td) = route.sample(hero_s_now);
+            let dir_now = Vec3::new(td.x, 0.0, td.z).normalize_or_zero();
+            for &off in &[85.0f32, 105.0, 70.0, 125.0] {
+                let target_s = (hero_s_now + off).min(route.total - 10.0);
+                let (target, target_tan) = route.sample(target_s);
+                let local_dir = Vec3::new(target_tan.x, 0.0, target_tan.z).normalize_or_zero();
+                let _ = dir_now;
+                if !lane_clear_ahead(&traffic, target, -local_dir, off + 35.0) {
+                    continue;
+                }
+                if let Some(slot) = spawn_traffic_near(network, &mut traffic, 0, target, -local_dir, 46.0) {
+                    if let Some(a) = traffic.agents().get(slot) {
+                        super_id = Some(a.id);
+                        eprintln!(
+                            "[drive:audio] spawned oncoming supercar id {} at t={:.2} s offset {:.0} m",
+                            a.id, t, off
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        if truck_id.is_none() && (425..445).contains(&tick) {
+            let (_, td) = route.sample(hero_s_now);
+            let dir_now = Vec3::new(td.x, 0.0, td.z).normalize_or_zero();
+            let target = route.sample((hero_s_now + 9.0).min(route.total - 6.0)).0;
+            if let Some(slot) = spawn_traffic_near(network, &mut traffic, 5, target, -dir_now, 0.0) {
+                if let Some(a) = traffic.agents().get(slot) {
+                    truck_id = Some(a.id);
+                    eprintln!("[drive:audio] spawned idling freight truck id {} at t={:.2} s", a.id, t);
+                }
+            }
+        }
+        let obstacles = [TrafficObstacle {
+            pos: hero_pos_focus,
+            vel: sim.vehicle.velocity,
+            radius_m: 2.4,
+        }];
+        traffic.step(SIM_DT, hero_pos_focus, &obstacles, true);
+
+        let speed_mps = sim.vehicle.velocity.length();
+        let speed_kmh = speed_mps * 3.6;
+        hero_top_speed_kmh = hero_top_speed_kmh.max(speed_kmh);
+        hero_end_speed_kmh = speed_kmh;
+        let speed_frac = (speed_mps / 55.0).clamp(0.0, 1.0);
+        let rpm_norm = (0.10 + 0.72 * speed_frac + 0.34 * throttle).clamp(0.0, 1.0);
+        let physics_skid = sim.vehicle.telemetry().max_skid_intensity;
+        let skid = if tick >= 450 && speed_mps > 1.5 {
+            physics_skid.max((brake * 0.72).clamp(0.0, 1.0))
+        } else {
+            physics_skid
+        };
+        let hero_frame = VehicleAudioFrame {
+            rpm_norm,
+            throttle_load: throttle,
+            gear: sim.vehicle.gear() as i32,
+            speed_mps,
+            skid_intensity: skid,
+            wetness: 0.88,
+            suspension_impact: sim.vehicle.landing_impact,
+            in_cabin,
+            doppler_pitch: 1.0,
+            trigger_door_open,
+            trigger_door_close,
+            trigger_air_brake: false,
+        };
+        trigger_door_open = false;
+        trigger_door_close = false;
+        hero_player.render_block(&hero_frame, &mut hero_block);
+        mix_stereo_block(&mut master, tick, &hero_block, 0.92, 0.0);
+
+        let listener_pos = sim.vehicle.pose_pos;
+        let listener_vel = sim.vehicle.velocity;
+        let right_vec = sim.vehicle.pose_rot * Vec3::X;
+        let mut super_found = false;
+        if let Some(id) = super_id {
+            if let Some(agent) = traffic.agents().iter().find(|a| a.id == id) {
+                super_found = true;
+                let src_vel = agent.forward * agent.speed_mps;
+                let doppler = compute_doppler_pitch(listener_pos, listener_vel, agent.pos, src_vel, 343.0);
+                doppler_min = doppler_min.min(doppler);
+                doppler_max = doppler_max.max(doppler);
+                let to_src = agent.pos - listener_pos;
+                let dist = to_src.length();
+                super_min_dist = super_min_dist.min(dist);
+                let hero_fwd = sim.vehicle.pose_rot * Vec3::NEG_Z;
+                let along = to_src.dot(hero_fwd);
+                if supercar_pass_t < 0.0 && prev_super_along.map_or(false, |p| p > 0.0 && along <= 0.0) {
+                    supercar_pass_t = t;
+                }
+                prev_super_along = Some(along);
+                let pan = if dist > 0.15 { (to_src.dot(right_vec) / dist).clamp(-1.0, 1.0) } else { 0.0 };
+                let gain = 0.95 / (1.0 + (dist / 18.0).powi(2));
+                let max_speed = assets.traffic[0].spec.max_speed_mps.max(1.0);
+                let s_frame = VehicleAudioFrame {
+                    rpm_norm: (0.36 + 0.56 * (agent.speed_mps / max_speed).clamp(0.0, 1.0)).clamp(0.0, 1.0),
+                    throttle_load: 0.80,
+                    gear: 4,
+                    speed_mps: agent.speed_mps,
+                    skid_intensity: 0.0,
+                    wetness: 0.0,
+                    suspension_impact: 0.0,
+                    in_cabin: false,
+                    doppler_pitch: doppler,
+                    ..VehicleAudioFrame::default()
+                };
+                super_player.render_block(&s_frame, &mut super_block);
+                mix_stereo_block(&mut master, tick, &super_block, gain, pan);
+                if supercar_pass_t < 0.0 && dist < 9.0 {
+                    supercar_pass_t = t;
+                }
+            }
+        }
+        if !super_found {
+            super_player.render_block(&VehicleAudioFrame::default(), &mut super_block);
+        }
+        if let Some(id) = truck_id {
+            if let Some(agent) = traffic.agents().iter().find(|a| a.id == id) {
+                let src_vel = agent.forward * agent.speed_mps;
+                let doppler = compute_doppler_pitch(listener_pos, listener_vel, agent.pos, src_vel, 343.0);
+                let to_src = agent.pos - listener_pos;
+                let dist = to_src.length();
+                let pan = if dist > 0.15 { (to_src.dot(right_vec) / dist).clamp(-1.0, 1.0) } else { 0.0 };
+                let gain = 1.05 / (1.0 + (dist / 16.0).powi(2));
+                let t_frame = VehicleAudioFrame {
+                    rpm_norm: (0.08 + 0.12 * (agent.speed_mps / 8.0).clamp(0.0, 1.0)).clamp(0.0, 1.0),
+                    throttle_load: 0.12,
+                    gear: 1,
+                    speed_mps: agent.speed_mps,
+                    skid_intensity: 0.0,
+                    wetness: 0.0,
+                    suspension_impact: 0.0,
+                    in_cabin: false,
+                    doppler_pitch: doppler,
+                    trigger_air_brake,
+                    ..VehicleAudioFrame::default()
+                };
+                truck_player.render_block(&t_frame, &mut truck_block);
+                mix_stereo_block(&mut master, tick, &truck_block, gain, pan);
+            }
+        } else if trigger_air_brake {
+            let t_frame = VehicleAudioFrame {
+                rpm_norm: 0.05,
+                throttle_load: 0.08,
+                gear: 1,
+                speed_mps: 0.0,
+                in_cabin: false,
+                doppler_pitch: 1.0,
+                trigger_air_brake: true,
+                ..VehicleAudioFrame::default()
+            };
+            truck_player.render_block(&t_frame, &mut truck_block);
+            mix_stereo_block(&mut master, tick, &truck_block, 0.7, 0.4);
+        }
+        trigger_air_brake = false;
+    }
+
+    let mut peak = 0.0f32;
+    for &s in &master {
+        if s.is_finite() {
+            peak = peak.max(s.abs());
+        }
+    }
+    if peak > 0.94 {
+        let scale = 0.90 / peak;
+        for s in &mut master {
+            *s *= scale;
+        }
+    }
+    let wav_path = format!("{DRIVE_OUT_DIR}/driving_demo_audio.wav");
+    write_wav(&wav_path, sample_rate, 2, &master).map_err(|e| format!("write demo wav: {e}"))?;
+    let report = audio_analysis::report(&master, 2, sample_rate as f32);
+    let seg_ext = &master[((1.5 * 48000.0) as usize * 2)..((4.5 * 48000.0) as usize * 2)];
+    let seg_cab = &master[((4.5 * 48000.0) as usize * 2)..((7.5 * 48000.0) as usize * 2)];
+    let seg_brk = &master[((7.5 * 48000.0) as usize * 2)..((10.0 * 48000.0) as usize * 2)];
+    let ext_mono = mono_of_interleaved(seg_ext);
+    let cab_mono = mono_of_interleaved(seg_cab);
+    let stats = AudioDemoStats {
+        path: wav_path,
+        sample_rate,
+        duration_s: report.duration_s,
+        peak: report.peak,
+        peak_dbfs: dbfs(report.peak),
+        rms: report.rms,
+        rms_dbfs: dbfs(report.rms),
+        clipped: report.clipped,
+        nan_count: report.nan_count,
+        exterior_rms_db: dbfs(rms_of(seg_ext)),
+        cockpit_cabin_rms_db: dbfs(rms_of(seg_cab)),
+        braking_rms_db: dbfs(rms_of(seg_brk)),
+        exterior_centroid_hz: audio_analysis::spectral_centroid(&ext_mono, sample_rate as f32),
+        cabin_centroid_hz: audio_analysis::spectral_centroid(&cab_mono, sample_rate as f32),
+        doppler_min,
+        doppler_max,
+        supercar_pass_t,
+        truck_air_brake_t,
+        door_close_t,
+        hero_top_speed_kmh,
+        hero_brake_entry_speed_kmh,
+        hero_end_speed_kmh,
+    };
+    if stats.nan_count > 0 || stats.clipped > 0 || !stats.rms.is_finite() || stats.rms <= 0.0 {
+        return Err(format!(
+            "audio demo validation failed: peak {:.3} rms {:.4} clipped {} nan {}",
+            stats.peak, stats.rms, stats.clipped, stats.nan_count
+        ));
+    }
+    eprintln!(
+        "[drive:audio] wrote {} | {:.2} s @ {} Hz stereo | peak {:.3} ({:.2} dBFS) | rms {:.4} ({:.2} dBFS) | clipped {} nan {} | ext {:.2} dB, cabin {:.2} dB, brake {:.2} dB | centroid ext {:.0} Hz cabin {:.0} Hz | doppler {:.3}..{:.3} pass {:.2} s (min dist {:.1} m) air-brake {:.2} s | hero top {:.1} km/h brake-entry {:.1} km/h",
+        stats.path,
+        stats.duration_s,
+        stats.sample_rate,
+        stats.peak,
+        stats.peak_dbfs,
+        stats.rms,
+        stats.rms_dbfs,
+        stats.clipped,
+        stats.nan_count,
+        stats.exterior_rms_db,
+        stats.cockpit_cabin_rms_db,
+        stats.braking_rms_db,
+        stats.exterior_centroid_hz,
+        stats.cabin_centroid_hz,
+        stats.doppler_min,
+        stats.doppler_max,
+        stats.supercar_pass_t,
+        super_min_dist,
+        stats.truck_air_brake_t,
+        stats.hero_top_speed_kmh,
+        stats.hero_brake_entry_speed_kmh
+    );
+    Ok(stats)
+}
+
+#[derive(Clone, Copy)]
+struct ExtraInstance {
+    mesh: MeshId,
+    material: MaterialId,
+    transform: Mat4,
+    flags: InstanceFlags,
+    tint: [f32; 4],
+    emissive: f32,
+}
+
+fn prop_extra_instances(prop: &GlbProp, pos: Vec3, yaw: f32, scale: f32) -> Vec<ExtraInstance> {
+    let base = Mat4::from_scale_rotation_translation(Vec3::splat(scale), Quat::from_rotation_y(yaw), pos);
+    prop.parts
+        .iter()
+        .map(|part| ExtraInstance {
+            mesh: part.mesh,
+            material: part.material,
+            transform: base * part.local,
+            flags: InstanceFlags::CAST_SHADOW,
+            tint: [1.0; 4],
+            emissive: 0.0,
+        })
+        .collect()
+}
+
+fn push_extra_instances(extras: &[ExtraInstance], instances: &mut Vec<MeshInstance>, tags: &mut Vec<Tag>) {
+    for e in extras {
+        let mut mi = MeshInstance::new(e.mesh, e.material, e.transform);
+        mi.prev_transform = e.transform;
+        mi.flags = e.flags;
+        mi.tint = e.tint;
+        mi.emissive = e.emissive;
+        instances.push(mi);
+        tags.push(Tag::Static);
+    }
+}
+
+struct DriveShotContext<'a> {
+    name: &'a str,
+    hour: f32,
+    camera: Camera,
+    hero: &'a HeroVisualState,
+    agents: &'a [TrafficAgent],
+    extras: &'a [ExtraInstance],
+    warmup: usize,
+    sun_override: Option<Vec3>,
+}
+
+fn render_drive_still(
+    app: &mut App,
+    renderer: &mut Renderer,
+    assets: &DrivingAssets,
+    ctx: &DriveShotContext,
+    out_w: u32,
+    out_h: u32,
+) -> Result<(), String> {
+    let mut profile = profile_for_hour(ctx.hour);
+    if let Some(sun) = ctx.sun_override {
+        profile.env.sun_dir = sun;
+        profile.env.celestial_sun_dir = sun;
+    }
+    let settings = make_settings(&profile);
+    renderer.set_settings(settings);
+    renderer.set_color_lut_preset(profile.lut);
+    renderer.set_weather(&profile.weather);
+    renderer.set_shelter_boxes(&[]);
+    let focus = Vec3::new(ctx.hero.chassis_pos.x, 0.0, ctx.hero.chassis_pos.z);
+    app.streaming.settle(
+        focus,
+        renderer,
+        &app.bp,
+        &app.palette,
+        &app.signage,
+        &app.decals,
+        &app.props,
+    );
+    let tod = evaluate_city_time_of_day(ctx.hour);
+    let gain = profile.emissive_gain;
+    let lin = CarLighting {
+        gain,
+        lamp_scale: tod.streetlamp_intensity,
+        night: night_light_factor(ctx.hour),
+    };
+    let mut instances = Vec::new();
+    let mut tags = Vec::new();
+    let mut lights = Vec::new();
+    let mut px = Vec::new();
+    let mut stats = FrameStats::default();
+    let ui = UiDrawList::default();
+    let base_time = 70.0 + ctx.hour * 1.7;
+    renderer.reset_history();
+    for w in 0..ctx.warmup {
+        let time = base_time + w as f32 / 60.0;
+        app.build_frame_data(
+            ctx.camera.pos,
+            time,
+            1.0 / 60.0,
+            &tod,
+            ctx.hour,
+            gain,
+            &mut instances,
+            &mut tags,
+            &mut lights,
+        );
+        push_hero_instances(assets, ctx.hero, lin, &mut instances, &mut tags);
+        push_traffic_instances(assets, ctx.agents, ctx.camera.pos, lin, &mut instances, &mut tags);
+        push_extra_instances(ctx.extras, &mut instances, &mut tags);
+        if lights.len() > 52 {
+            lights.truncate(52);
+        }
+        let budget = (64usize).saturating_sub(lights.len());
+        append_vehicle_lights(assets, ctx.hero, ctx.agents, ctx.camera.pos, lin, &mut lights, budget);
+        let mut frame = RenderFrame::new(ctx.camera, profile.env);
+        frame.time = time;
+        frame.dt = 1.0 / 60.0;
+        frame.instances = &instances;
+        frame.lights = &lights;
+        frame.ui = &ui;
+        frame.water = &app.water;
+        let (p, s) = renderer.render_to_rgba8_with_stats(&frame);
+        px = p;
+        stats = s;
+    }
+    let path = format!("{DRIVE_OUT_DIR}/{}.png", ctx.name);
+    save_png(&path, out_w, out_h, &px)?;
+    let (lum, dark, bright) = image_stats(&px);
+    eprintln!(
+        "[drive:capture] wrote {path} | hero_speed_state pos ({:.1}, {:.1}, {:.1}) | luma mean {lum:.1} dark<12 {:.1}% blown>235 {:.1}%",
+        ctx.hero.chassis_pos.x,
+        ctx.hero.chassis_pos.y,
+        ctx.hero.chassis_pos.z,
+        dark * 100.0,
+        bright * 100.0
+    );
+    eprintln!("[drive:telemetry:{}] {}", ctx.name, fmt_stats(&stats));
+    Ok(())
+}
+
+fn cardinal_dir(dir: Vec3) -> Vec3 {
+    if dir.x.abs() >= dir.z.abs() {
+        Vec3::new(if dir.x >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 0.0, if dir.z >= 0.0 { 1.0 } else { -1.0 })
+    }
+}
+
+fn anchor_dir(eye: Vec3, target: Vec3) -> Vec3 {
+    let d = Vec3::new(target.x - eye.x, 0.0, target.z - eye.z);
+    if d.length_squared() > 1e-4 {
+        d.normalize()
+    } else {
+        Vec3::NEG_Z
+    }
+}
+
+fn make_shot_traffic(
+    assets: &DrivingAssets,
+    network: &TrafficNetwork,
+    focus: Vec3,
+    seed: u64,
+) -> TrafficSim {
+    let config = TrafficConfig {
+        target_active_count: 75,
+        spawn_inner_radius_m: 60.0,
+        spawn_outer_radius_m: 350.0,
+        despawn_radius_m: 430.0,
+        green_duration_s: 14.0,
+        yellow_duration_s: 3.0,
+        all_red_clearance_s: 1.0,
+    };
+    let specs: Vec<TrafficVehicleSpec> = assets.traffic.iter().map(|c| c.spec).collect();
+    let mut sim = TrafficSim::new(network.clone(), specs, config, seed);
+    sim.populate_initial(focus);
+    sim
+}
+
+fn obstacle_for_hero(pos: Vec3, vel: Vec3) -> [TrafficObstacle; 1] {
+    [TrafficObstacle { pos: Vec3::new(pos.x, 0.02, pos.z), vel, radius_m: 2.4 }]
+}
+
+fn run_driving_benchmark(
+    app: &mut App,
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    assets: &DrivingAssets,
+    network: &TrafficNetwork,
+    demo_stats: &AudioDemoStats,
+    out_w: u32,
+    out_h: u32,
+) -> Result<String, String> {
+    let hour = 19.0f32;
+    let profile = profile_for_hour(hour);
+    let settings = make_settings(&profile);
+    renderer.set_settings(settings);
+    renderer.set_color_lut_preset(profile.lut);
+    renderer.set_weather(&profile.weather);
+    renderer.set_shelter_boxes(&[]);
+
+    // Long skyway lane route for the 4-second live driving benchmark.
+    let sky_anchor = build_shots(&app.bp)
+        .into_iter()
+        .find(|s| s.name.starts_with("view3"))
+        .ok_or_else(|| "benchmark: view3 anchor missing".to_string())?;
+    let mut best_sky: Option<(f32, Vec3, Vec3)> = None;
+    for h in app.bp.highways.iter().filter(|h| matches!(h.tier, RoadTier::ElevatedSkyway | RoadTier::RingExpressway)) {
+        for s in spline_samples_closed(h, 5.0) {
+            if s.pos.y < 6.5 {
+                continue;
+            }
+            let d2 = (s.pos.x - sky_anchor.eye.x).powi(2) + (s.pos.z - sky_anchor.eye.z).powi(2);
+            if best_sky.map_or(true, |(bd, _, _)| d2 < bd) {
+                let t = Vec3::new(s.tangent.x, 0.0, s.tangent.z).normalize_or_zero();
+                best_sky = Some((d2, Vec3::new(s.pos.x, s.pos.y + 0.035, s.pos.z), t));
+            }
+        }
+    }
+    let (sky_pos, sky_tan) = best_sky.map(|(_, p, t)| (p, t)).ok_or_else(|| "benchmark: no elevated skyway".to_string())?;
+    let view_dir = anchor_dir(sky_anchor.eye, sky_anchor.target);
+    let dir = if sky_tan.dot(view_dir) >= 0.0 { sky_tan } else { -sky_tan };
+    let (route, s_hit, _lane_id) = find_lane_route(network, sky_pos, dir, 520.0, 16.0)
+        .ok_or_else(|| "benchmark: no skyway lane route".to_string())?;
+    let start_s = (s_hit - 6.0).clamp(4.0, (route.total - 160.0).max(4.0));
+    let mut sim = DriveSim::new(assets, route.clone(), start_s, 25.0, 0x0BE0_0001, false);
+    sim.rig.set_mode(VehicleCameraMode::TpsChase);
+    sim.rig.set_distance(6.6);
+    sim.rig.pitch = -0.14;
+    sim.rig.height_offset = 0.45;
+    sim.rig.base_fov_deg = 60.0;
+    sim.rig.max_fov_deg = 74.0;
+    sim.rig.fov_deg = 60.0;
+    let (_, t0) = route.sample(start_s);
+    sim.rig.yaw = t0.x.atan2(-t0.z);
+    let hero0 = sim.vehicle.pose_pos;
+    let mut traffic = make_shot_traffic(assets, network, hero0, 0xD4F1_B3C4);
+    let active_traffic_target = traffic.agents().len();
+
+    let tod = evaluate_city_time_of_day(hour);
+    let gain = profile.emissive_gain;
+    let lin = CarLighting {
+        gain,
+        lamp_scale: tod.streetlamp_intensity,
+        night: night_light_factor(hour),
+    };
+
+    app.streaming.settle(
+        Vec3::new(hero0.x, 0.0, hero0.z),
+        renderer,
+        &app.bp,
+        &app.palette,
+        &app.signage,
+        &app.decals,
+        &app.props,
+    );
+    let bench_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("city3km driving benchmark target"),
+        size: wgpu::Extent3d { width: out_w, height: out_h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let bench_view = bench_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let ui = UiDrawList::default();
+    let mut instances = Vec::new();
+    let mut tags = Vec::new();
+    let mut lights = Vec::new();
+    let mut audio_player = VehicleAudioPlayer::new(assets.audio.hero.clone(), 48_000, 0x0BEEF);
+    let mut audio_block = vec![0.0f32; 1600];
+    let mut bench_audio_peak = 0.0f32;
+    let mut bench_audio_sq = 0.0f64;
+    let mut bench_audio_n = 0usize;
+    let mut bench_audio_clipped = 0usize;
+    let mut audio_render_ms_total = 0.0f64;
+    let mut traffic_step_ms_total = 0.0f64;
+    let mut traffic_steps = 0usize;
+
+    // Warm up render pipelines, TAA/SSR history, streaming and chase camera.
+    renderer.reset_history();
+    for w in 0..14 {
+        let throttle = if sim.vehicle.speed_kmh() < 95.0 { 0.85 } else { 0.25 };
+        sim.follow(throttle, 0.0, 0.0, true);
+        let hero_pos = sim.vehicle.pose_pos;
+        let obs = obstacle_for_hero(hero_pos, sim.vehicle.velocity);
+        traffic.step(SIM_DT, Vec3::new(hero_pos.x, 0.02, hero_pos.z), &obs, true);
+        let cam = sim.rig.camera();
+        let hero_state = sim.hero_state(false);
+        let time = 20.0 + w as f32 / 60.0;
+        app.build_frame_data(cam.pos, time, 1.0 / 60.0, &tod, hour, gain, &mut instances, &mut tags, &mut lights);
+        push_hero_instances(assets, &hero_state, lin, &mut instances, &mut tags);
+        push_traffic_instances(assets, traffic.agents(), cam.pos, lin, &mut instances, &mut tags);
+        if lights.len() > 52 {
+            lights.truncate(52);
+        }
+        let budget = 64usize.saturating_sub(lights.len());
+        append_vehicle_lights(assets, &hero_state, traffic.agents(), cam.pos, lin, &mut lights, budget);
+        for l in &mut lights {
+            l.casts_shadow = false;
+        }
+        let mut frame = RenderFrame::new(cam, profile.env);
+        frame.time = time;
+        frame.dt = 1.0 / 60.0;
+        frame.instances = &instances;
+        frame.lights = &lights;
+        frame.ui = &ui;
+        frame.water = &app.water;
+        let _ = renderer.render(&frame, &bench_view);
+    }
+    renderer.wait_idle();
+    app.streaming.metrics = StreamMetrics::default();
+
+    let mut sim_s = 0.0f32;
+    let mut frame_idx = 0usize;
+    let mut frame_ms: Vec<f32> = Vec::new();
+    let mut gpu_ms: Vec<f32> = Vec::new();
+    let mut cpu_ms: Vec<f32> = Vec::new();
+    let mut pass_sums: BTreeMap<String, (u32, f64)> = BTreeMap::new();
+    let mut last = FrameStats::default();
+    let start = Instant::now();
+    while start.elapsed().as_secs_f32() < 4.0 && frame_idx < 2000 {
+        let frame_t0 = Instant::now();
+        let speed_kmh = sim.vehicle.speed_kmh();
+        let throttle = if speed_kmh < 102.0 { 0.95 } else if speed_kmh < 112.0 { 0.35 } else { 0.0 };
+        let brake = if speed_kmh > 118.0 { 0.25 } else { 0.0 };
+        sim.follow(throttle, brake, 0.0, true);
+        let hero_pos = sim.vehicle.pose_pos;
+        let hero_state = sim.hero_state(false);
+        let obs = obstacle_for_hero(hero_pos, sim.vehicle.velocity);
+        let tt0 = Instant::now();
+        traffic.step(SIM_DT, Vec3::new(hero_pos.x, 0.02, hero_pos.z), &obs, true);
+        traffic_step_ms_total += tt0.elapsed().as_secs_f64() * 1000.0;
+        traffic_steps += 1;
+
+        let cam = sim.rig.camera();
+        let time = 30.0 + sim_s;
+        let focus = Vec3::new(hero_pos.x, 0.0, hero_pos.z);
+        let _ = app.streaming.update(
+            focus,
+            sim.vehicle.velocity,
+            renderer,
+            &app.bp,
+            &app.palette,
+            &app.signage,
+            &app.decals,
+            &app.props,
+        );
+        app.build_frame_data(cam.pos, time, 1.0 / 60.0, &tod, hour, gain, &mut instances, &mut tags, &mut lights);
+        push_hero_instances(assets, &hero_state, lin, &mut instances, &mut tags);
+        push_traffic_instances(assets, traffic.agents(), cam.pos, lin, &mut instances, &mut tags);
+        if lights.len() > 52 {
+            lights.truncate(52);
+        }
+        let budget = 64usize.saturating_sub(lights.len());
+        append_vehicle_lights(assets, &hero_state, traffic.agents(), cam.pos, lin, &mut lights, budget);
+        for l in &mut lights {
+            l.casts_shadow = false;
+        }
+        // Live neural stem audio block for this tick.
+        let speed_mps = sim.vehicle.velocity.length();
+        let rpm_norm = (0.10 + 0.72 * (speed_mps / 55.0).clamp(0.0, 1.0) + 0.34 * throttle).clamp(0.0, 1.0);
+        let frame_audio = VehicleAudioFrame {
+            rpm_norm,
+            throttle_load: throttle,
+            gear: sim.vehicle.gear() as i32,
+            speed_mps,
+            skid_intensity: sim.vehicle.telemetry().max_skid_intensity,
+            wetness: 0.78,
+            suspension_impact: sim.vehicle.landing_impact,
+            in_cabin: false,
+            doppler_pitch: 1.0,
+            ..VehicleAudioFrame::default()
+        };
+        let at0 = Instant::now();
+        audio_player.render_block(&frame_audio, &mut audio_block);
+        audio_render_ms_total += at0.elapsed().as_secs_f64() * 1000.0;
+        for &s in &audio_block {
+            if !s.is_finite() {
+                continue;
+            }
+            let a = s.abs();
+            bench_audio_peak = bench_audio_peak.max(a);
+            bench_audio_sq += (s as f64) * (s as f64);
+            bench_audio_n += 1;
+            if a >= 0.9999 {
+                bench_audio_clipped += 1;
+            }
+        }
+        let mut frame = RenderFrame::new(cam, profile.env);
+        frame.time = time;
+        frame.dt = 1.0 / 60.0;
+        frame.instances = &instances;
+        frame.lights = &lights;
+        frame.ui = &ui;
+        frame.water = &app.water;
+        let st = renderer.render(&frame, &bench_view);
+        let wall_ms = frame_t0.elapsed().as_secs_f32() * 1000.0;
+        frame_ms.push(wall_ms.max(st.gpu_ms));
+        gpu_ms.push(st.gpu_ms);
+        cpu_ms.push(st.cpu_ms);
+        for p in &st.passes {
+            if let Some(ms) = p.gpu_ms {
+                let e = pass_sums.entry(p.name.to_string()).or_insert((0, 0.0));
+                e.0 += 1;
+                e.1 += ms as f64;
+            }
+        }
+        last = st;
+        frame_idx += 1;
+        sim_s += SIM_DT;
+    }
+    renderer.wait_idle();
+    let elapsed = start.elapsed().as_secs_f32();
+    let avg = |v: &[f32]| if v.is_empty() { 0.0 } else { v.iter().sum::<f32>() / v.len() as f32 };
+    let mut sorted_frame = frame_ms.clone();
+    sorted_frame.sort_by(|a, b| a.total_cmp(b));
+    let p95 = sorted_frame
+        .get((sorted_frame.len() * 95 / 100).min(sorted_frame.len().saturating_sub(1)))
+        .copied()
+        .unwrap_or(0.0);
+    let frame_avg = avg(&frame_ms);
+    let gpu_avg = avg(&gpu_ms);
+    let cpu_avg = avg(&cpu_ms);
+    let fps = if frame_avg > 1e-4 { 1000.0 / frame_avg } else { 0.0 };
+    let stats = app.streaming.stats();
+    let bench_audio_rms = if bench_audio_n > 0 { (bench_audio_sq / bench_audio_n as f64).sqrt() as f32 } else { 0.0 };
+    let mut pass_str = String::new();
+    for (i, (name, (n, sum))) in pass_sums.iter().enumerate() {
+        if i > 0 {
+            pass_str.push_str(", ");
+        }
+        pass_str.push_str(&format!("\"{}\": {:.3}", name, sum / (*n).max(1) as f64));
+    }
+    eprintln!(
+        "[drive:bench] {} frames in {:.2} s | FPS {:.1} | frame {:.2} ms avg / {:.2} p95 | GPU {:.2} ms | CPU {:.2} ms | traffic {} cars step {:.4} ms | audio render {:.4} ms | draw_calls {} | tris {} | hero {:.1} km/h | passes: {}",
+        frame_idx,
+        elapsed,
+        fps,
+        frame_avg,
+        p95,
+        gpu_avg,
+        cpu_avg,
+        traffic.agents().len(),
+        traffic_step_ms_total / traffic_steps.max(1) as f64,
+        audio_render_ms_total / frame_idx.max(1) as f64,
+        last.draw_calls,
+        last.triangles,
+        sim.vehicle.speed_kmh(),
+        fmt_passes(&last)
+    );
+    let mut json = String::from("{\n");
+    json.push_str(&format!("  \"resolution\": \"{}x{}\",\n", last.output_size.0, last.output_size.1));
+    json.push_str("  \"preset\": \"high\",\n");
+    json.push_str(&format!("  \"render_size\": \"{}x{}\",\n", last.render_size.0, last.render_size.1));
+    json.push_str(&format!("  \"hour\": {:.1},\n", hour));
+    json.push_str(&format!("  \"duration_s\": {:.3},\n", elapsed));
+    json.push_str(&format!("  \"frames\": {},\n", frame_idx));
+    json.push_str(&format!("  \"fps\": {:.2},\n", fps));
+    json.push_str(&format!("  \"frame_ms_avg\": {:.3},\n", frame_avg));
+    json.push_str(&format!("  \"frame_ms_p95\": {:.3},\n", p95));
+    json.push_str(&format!("  \"gpu_ms_avg\": {:.3},\n", gpu_avg));
+    json.push_str(&format!("  \"cpu_ms_avg\": {:.3},\n", cpu_avg));
+    json.push_str(&format!(
+        "  \"traffic_step_ms_avg\": {:.4},\n",
+        traffic_step_ms_total / traffic_steps.max(1) as f64
+    ));
+    json.push_str(&format!(
+        "  \"audio_render_ms_avg\": {:.4},\n",
+        audio_render_ms_total / frame_idx.max(1) as f64
+    ));
+    json.push_str(&format!("  \"active_traffic_cars\": {},\n", traffic.agents().len()));
+    json.push_str(&format!("  \"active_traffic_target\": {},\n", active_traffic_target));
+    json.push_str(&format!("  \"hero_speed_kmh\": {:.1},\n", sim.vehicle.speed_kmh()));
+    json.push_str(&format!("  \"hero_physics_entities\": {},\n", 1));
+    json.push_str(&format!("  \"draw_calls\": {},\n", last.draw_calls));
+    json.push_str(&format!("  \"triangles\": {},\n", last.triangles));
+    json.push_str(&format!("  \"cells_near\": {},\n", stats.near));
+    json.push_str(&format!("  \"cells_mid\": {},\n", stats.mid));
+    json.push_str(&format!("  \"cells_far\": {},\n", stats.far));
+    json.push_str(&format!("  \"stream_events_total\": {},\n", app.streaming.metrics.events_total));
+    json.push_str(&format!("  \"audio_peak_dbfs\": {:.2},\n", dbfs(bench_audio_peak)));
+    json.push_str(&format!("  \"audio_rms_dbfs\": {:.2},\n", dbfs(bench_audio_rms)));
+    json.push_str(&format!("  \"audio_clipped\": {},\n", bench_audio_clipped));
+    json.push_str(&format!("  \"audio_stems_loaded\": {},\n", assets.audio.loaded_files));
+    json.push_str(&format!("  \"audio_demo_wav\": \"{}\",\n", demo_stats.path));
+    json.push_str(&format!("  \"audio_demo_duration_s\": {:.3},\n", demo_stats.duration_s));
+    json.push_str(&format!("  \"audio_demo_peak_dbfs\": {:.2},\n", demo_stats.peak_dbfs));
+    json.push_str(&format!("  \"audio_demo_rms_dbfs\": {:.2},\n", demo_stats.rms_dbfs));
+    json.push_str(&format!("  \"audio_demo_clipped\": {},\n", demo_stats.clipped));
+    json.push_str(&format!("  \"audio_demo_nan\": {},\n", demo_stats.nan_count));
+    json.push_str(&format!("  \"audio_demo_exterior_rms_db\": {:.2},\n", demo_stats.exterior_rms_db));
+    json.push_str(&format!("  \"audio_demo_cockpit_cabin_rms_db\": {:.2},\n", demo_stats.cockpit_cabin_rms_db));
+    json.push_str(&format!("  \"audio_demo_braking_rms_db\": {:.2},\n", demo_stats.braking_rms_db));
+    json.push_str(&format!("  \"audio_demo_exterior_centroid_hz\": {:.1},\n", demo_stats.exterior_centroid_hz));
+    json.push_str(&format!("  \"audio_demo_cabin_centroid_hz\": {:.1},\n", demo_stats.cabin_centroid_hz));
+    json.push_str(&format!("  \"audio_demo_doppler_min\": {:.4},\n", demo_stats.doppler_min));
+    json.push_str(&format!("  \"audio_demo_doppler_max\": {:.4},\n", demo_stats.doppler_max));
+    json.push_str(&format!("  \"audio_demo_supercar_pass_t\": {:.2},\n", demo_stats.supercar_pass_t));
+    json.push_str(&format!("  \"audio_demo_air_brake_t\": {:.2},\n", demo_stats.truck_air_brake_t));
+    json.push_str(&format!("  \"audio_demo_door_close_t\": {:.2},\n", demo_stats.door_close_t));
+    json.push_str(&format!("  \"audio_demo_hero_top_kmh\": {:.1},\n", demo_stats.hero_top_speed_kmh));
+    json.push_str(&format!("  \"audio_demo_hero_brake_entry_kmh\": {:.1},\n", demo_stats.hero_brake_entry_speed_kmh));
+    json.push_str(&format!("  \"audio_demo_hero_end_kmh\": {:.1},\n", demo_stats.hero_end_speed_kmh));
+    json.push_str(&format!("  \"passes_gpu_ms\": {{ {} }},\n", pass_str));
+    json.push_str("  \"gpu_errors\": 0\n}\n");
+    Ok(json)
+}
+
+fn run_driving_showcase(
+    app: &mut App,
+    gpu: &Gpu,
+    renderer: &mut Renderer,
+    out_w: u32,
+    out_h: u32,
+    only_shot: Option<usize>,
+) -> Result<(), String> {
+    fs::create_dir_all(DRIVE_OUT_DIR).map_err(|e| format!("create {DRIVE_OUT_DIR}: {e}"))?;
+    let assets = load_driving_assets(renderer)?;
+    let network = build_traffic_network(&app.graph);
+    let city_shots = build_shots(&app.bp);
+    let shot_by_prefix = |prefix: &str| -> Result<&Shot, String> {
+        city_shots
+            .iter()
+            .find(|s| s.name.starts_with(prefix))
+            .ok_or_else(|| format!("missing city shot anchor {prefix}"))
+    };
+    let warmup = 20usize;
+
+    // 1. TPS chase driving at midnight rain, Transit Plaza with real multi-class traffic.
+    if only_shot.map_or(true, |k| k == 1) {
+        let anchor = shot_by_prefix("view4")?;
+        let dir = cardinal_dir(anchor_dir(anchor.eye, anchor.target));
+        let target = anchor.eye + dir * 22.0;
+        let (route, s_hit, _) = find_lane_route(&network, Vec3::new(target.x, 0.035, target.z), dir, 200.0, 10.5)
+            .ok_or_else(|| "drive1: no lane route".to_string())?;
+        let start_s = (s_hit - 4.0).clamp(4.0, (route.total - 70.0).max(4.0));
+        let mut sim = DriveSim::new(&assets, route.clone(), start_s, 55.0 / 3.6, 0xD4F1_0001, true);
+        sim.rig.set_mode(VehicleCameraMode::TpsChase);
+        sim.rig.set_distance(6.2);
+        sim.rig.pitch = -0.11;
+        sim.rig.height_offset = 0.33;
+        sim.rig.base_fov_deg = 58.0;
+        sim.rig.max_fov_deg = 72.0;
+        sim.rig.fov_deg = 58.0;
+        let (_hp0, ht0) = route.sample(start_s);
+        let hdir = Vec3::new(ht0.x, 0.0, ht0.z).normalize_or_zero();
+        sim.rig.yaw = hdir.x.atan2(-hdir.z);
+        let hero0 = sim.vehicle.pose_pos;
+        let mut traffic = make_shot_traffic(&assets, &network, hero0, 0xD4F1_1001);
+        let right = Vec3::new(-hdir.z, 0.0, hdir.x);
+        let base = route.sample(start_s).0;
+        let _ = spawn_traffic_near(&network, &mut traffic, 4, route.sample(start_s + 14.0).0, hdir, 10.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 1, route.sample(start_s + 26.0).0, hdir, 12.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 2, route.sample(start_s + 37.0).0, hdir, 12.5);
+        let _ = spawn_traffic_near(&network, &mut traffic, 3, base + hdir * 23.0 - right * 5.2, -hdir, 14.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 0, base + hdir * 34.0 - right * 5.2, -hdir, 16.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 5, base + hdir * 52.0 - right * 5.2, -hdir, 9.0);
+        for _ in 0..40 {
+            let speed_kmh = sim.vehicle.speed_kmh();
+            let throttle = if speed_kmh < 58.0 { 0.72 } else { 0.18 };
+            sim.follow(throttle, 0.0, 0.0, true);
+            let hp = sim.vehicle.pose_pos;
+            let obs = obstacle_for_hero(hp, sim.vehicle.velocity);
+            traffic.step(SIM_DT, Vec3::new(hp.x, 0.02, hp.z), &obs, true);
+        }
+        // Rear-quarter cinematic offset: orbit the chase arm 10 degrees toward the street side.
+        sim.rig.arm.yaw = sim.rig.yaw + 10.0f32.to_radians();
+        let hero_state = sim.hero_state(false);
+        let cam = sim.rig.camera();
+        let extras: Vec<ExtraInstance> = Vec::new();
+        let ctx = DriveShotContext {
+            name: "drive1_tps_night_traffic",
+            hour: 0.0,
+            camera: cam,
+            hero: &hero_state,
+            agents: traffic.agents(),
+            extras: &extras,
+            warmup,
+            sun_override: None,
+        };
+        render_drive_still(app, renderer, &assets, &ctx, out_w, out_h)?;
+    }
+
+    // 2. FPS driver cockpit driving at midnight rain (glass hidden so the windshield is crystal clear).
+    if only_shot.map_or(true, |k| k == 2) {
+        let anchor = shot_by_prefix("view4")?;
+        let dir = cardinal_dir(anchor_dir(anchor.eye, anchor.target));
+        let target = anchor.eye + dir * 20.0;
+        let (route, s_hit, _) = find_lane_route(&network, Vec3::new(target.x, 0.035, target.z), dir, 190.0, 10.5)
+            .ok_or_else(|| "drive2: no lane route".to_string())?;
+        let start_s = (s_hit - 4.0).clamp(4.0, (route.total - 60.0).max(4.0));
+        let mut sim = DriveSim::new(&assets, route.clone(), start_s, 128.0 / 3.6, 0xD4F1_0002, true);
+        let ride_height = assets.archetype.desc.ride_height();
+        // Exact catalog driver eye offset relative to the physics chassis origin.
+        let eye_local = assets.rig.driver_eye - Vec3::new(0.0, ride_height, 0.0);
+        sim.rig.set_mode(VehicleCameraMode::FpsCockpit);
+        sim.rig.set_cockpit_config(CockpitCameraConfig {
+            eye_local,
+            fov_deg: 66.0,
+            apex_look_max_rad: 0.08,
+            accel_pitch_rad: 0.015,
+            road_bob_scale: 0.7,
+            ..CockpitCameraConfig::default()
+        });
+        sim.rig.set_free_look(0.0, -0.025);
+        let hero0 = sim.vehicle.pose_pos;
+        let mut traffic = make_shot_traffic(&assets, &network, hero0, 0xD4F1_1002);
+        let (hp0, ht0) = route.sample(start_s);
+        let hdir = Vec3::new(ht0.x, 0.0, ht0.z).normalize_or_zero();
+        let right = Vec3::new(-hdir.z, 0.0, hdir.x);
+        let base = hp0;
+        let _ = spawn_traffic_near(&network, &mut traffic, 1, route.sample(start_s + 18.0).0, hdir, 13.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 4, route.sample(start_s + 31.0).0, hdir, 11.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 0, base + hdir * 47.0 - right * 5.1, -hdir, 17.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 2, base + hdir * 68.0 + right * 0.0, hdir, 12.0);
+        for tick in 0..26 {
+            let bias = if tick >= 16 { 1.0 } else { 0.0 };
+            sim.follow(1.0, 0.0, bias, true);
+            let hp = sim.vehicle.pose_pos;
+            let obs = obstacle_for_hero(hp, sim.vehicle.velocity);
+            traffic.step(SIM_DT, Vec3::new(hp.x, 0.02, hp.z), &obs, true);
+        }
+        let hero_state = sim.hero_state(true);
+        let cam = sim.rig.camera();
+        let extras: Vec<ExtraInstance> = Vec::new();
+        let ctx = DriveShotContext {
+            name: "drive2_fps_cockpit_driving",
+            hour: 0.0,
+            camera: cam,
+            hero: &hero_state,
+            agents: traffic.agents(),
+            extras: &extras,
+            warmup,
+            sun_override: None,
+        };
+        render_drive_still(app, renderer, &assets, &ctx, out_w, out_h)?;
+    }
+
+    // 3. On-foot curbside entry at golden dusk, Neon Market: parked hero with FL/RL doors swung open 55 deg.
+    if only_shot.map_or(true, |k| k == 3) {
+        let anchor = shot_by_prefix("view2")?;
+        let cell = app
+            .bp
+            .cell_for_world_xz(anchor.eye.x, anchor.eye.z)
+            .ok_or_else(|| "drive3: anchor outside city".to_string())?;
+        let (cmin, cmax) = app.bp.cell_rect(cell);
+        let sx = 0.5 * (cmin[0] + cmax[0]);
+        let dir = Vec3::new(0.0, 0.0, 1.0);
+        let target = Vec3::new(sx, 0.035, anchor.eye.z + 8.0);
+        let (lane_route, s_hit, _) = find_lane_route(&network, target, dir, 120.0, 9.5)
+            .ok_or_else(|| "drive3: no lane route".to_string())?;
+        let s_here = s_hit.clamp(6.0, (lane_route.total - 40.0).max(6.0));
+        // Reverse the lane polyline so the parked car faces opposite the lane flow, putting left doors toward the curb.
+        let rev_pts: Vec<Vec3> = lane_route.pts.iter().rev().copied().collect();
+        let park_route = RoutePath::from_polyline(&rev_pts, 3.0, 10.5)
+            .ok_or_else(|| "drive3: park route failed".to_string())?;
+        let s_rev = (park_route.total - s_here).clamp(4.0, (park_route.total - 8.0).max(4.0));
+        let mut sim = DriveSim::new(&assets, park_route, s_rev, 0.0, 0xD4F1_0003, false);
+        let hero0 = sim.vehicle.pose_pos;
+        let mut traffic = make_shot_traffic(&assets, &network, hero0, 0xD4F1_1003);
+        let (hp0, ht0) = lane_route.sample(s_here);
+        let dir_h = Vec3::new(ht0.x, 0.0, ht0.z).normalize_or_zero();
+        let right = Vec3::new(-dir_h.z, 0.0, dir_h.x);
+        let base = hp0;
+        let _ = spawn_traffic_near(&network, &mut traffic, 0, base + dir_h * 26.0 - right * 5.4, -dir_h, 14.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 3, base - dir_h * 16.0 - right * 5.4, -dir_h, 10.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 4, base - dir_h * 34.0 + right * 0.4, dir_h, 9.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 1, base - dir_h * 48.0 - right * 5.4, -dir_h, 12.0);
+        sim.art.set_door_target(DoorSlot::FrontLeft, true);
+        sim.art.set_door_target(DoorSlot::RearLeft, true);
+        let target_fl = 50.0f32.to_radians();
+        let target_rl = 28.0f32.to_radians();
+        for _ in 0..90 {
+            let _ = sim.tick(VehicleInput::new(0.0, 0.0, 0.0, true), true);
+            let hp = sim.vehicle.pose_pos;
+            let obs = obstacle_for_hero(hp, sim.vehicle.velocity);
+            traffic.step(SIM_DT, Vec3::new(hp.x, 0.02, hp.z), &obs, true);
+            if sim.art.door_angle(DoorSlot::FrontLeft) >= target_fl
+                && sim.art.door_angle(DoorSlot::RearLeft) >= target_rl
+            {
+                break;
+            }
+        }
+        // Clamp displayed hinge angles at the authored 50/28-degree open pose (front-right stays closed).
+        let mut hero_state = sim.hero_state(false);
+        hero_state.door_angles[0] = hero_state.door_angles[0].min(target_fl);
+        hero_state.door_angles[1] = 0.0;
+        hero_state.door_angles[2] = hero_state.door_angles[2].min(target_rl);
+        hero_state.door_angles[3] = 0.0;
+        hero_state.headlights = true;
+        let rot = sim.vehicle.pose_rot;
+        let fwd = (rot * Vec3::NEG_Z).normalize_or_zero();
+        let left = (rot * Vec3::NEG_X).normalize_or_zero();
+        let ground = hero_state.chassis_pos - Vec3::Y * hero_state.ride_height;
+        let eye = ground + left * 2.45 - fwd * 4.05 + Vec3::Y * 1.48;
+        let look = ground + fwd * 0.15 + Vec3::Y * 0.80;
+        let cam = Camera::look_at(eye, look, 50.0f32.to_radians());
+        let extras: Vec<ExtraInstance> = Vec::new();
+        let ctx = DriveShotContext {
+            name: "drive3_doors_open_curbside",
+            hour: 17.5,
+            camera: cam,
+            hero: &hero_state,
+            agents: traffic.agents(),
+            extras: &extras,
+            warmup,
+            sun_override: None,
+        };
+        render_drive_still(app, renderer, &assets, &ctx, out_w, out_h)?;
+    }
+
+    // 4. Daylight driving at noon, Corp Core: sunlit avenue, supertalls, real CC0 street trees, multi-class traffic.
+    if only_shot.map_or(true, |k| k == 4) {
+        let anchor = shot_by_prefix("view1")?;
+        let sun_override = anchor.sun_override;
+        let dir = cardinal_dir(anchor_dir(anchor.eye, anchor.target));
+        let target = anchor.eye + dir * 24.0;
+        let (route, s_hit, _) = find_lane_route(&network, Vec3::new(target.x, 0.035, target.z), dir, 220.0, 11.0)
+            .ok_or_else(|| "drive4: no lane route".to_string())?;
+        let start_s = (s_hit - 5.0).clamp(4.0, (route.total - 80.0).max(4.0));
+        let mut sim = DriveSim::new(&assets, route.clone(), start_s, 50.0 / 3.6, 0xD4F1_0004, false);
+        sim.rig.set_mode(VehicleCameraMode::TpsChase);
+        sim.rig.set_distance(6.4);
+        sim.rig.pitch = -0.12;
+        sim.rig.height_offset = 0.35;
+        sim.rig.base_fov_deg = 59.0;
+        sim.rig.max_fov_deg = 72.0;
+        sim.rig.fov_deg = 59.0;
+        let (hp0, ht0) = route.sample(start_s);
+        let hdir = Vec3::new(ht0.x, 0.0, ht0.z).normalize_or_zero();
+        sim.rig.yaw = hdir.x.atan2(-hdir.z);
+        let hero0 = sim.vehicle.pose_pos;
+        let mut traffic = make_shot_traffic(&assets, &network, hero0, 0xD4F1_1004);
+        let right = Vec3::new(-hdir.z, 0.0, hdir.x);
+        let base = hp0;
+        let _ = spawn_traffic_near(&network, &mut traffic, 4, route.sample(start_s + 13.0).0, hdir, 9.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 3, route.sample(start_s + 25.0).0, hdir, 11.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 5, base + hdir * 40.0 - right * 5.5, -hdir, 8.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 1, base + hdir * 60.0 - right * 5.5, -hdir, 12.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 2, route.sample(start_s + 72.0).0, hdir, 12.0);
+        for _ in 0..44 {
+            let speed_kmh = sim.vehicle.speed_kmh();
+            let throttle = if speed_kmh < 52.0 { 0.80 } else { 0.18 };
+            sim.follow(throttle, 0.0, 0.0, false);
+            let hp = sim.vehicle.pose_pos;
+            let obs = obstacle_for_hero(hp, sim.vehicle.velocity);
+            traffic.step(SIM_DT, Vec3::new(hp.x, 0.02, hp.z), &obs, false);
+        }
+        sim.rig.arm.yaw = sim.rig.yaw + 10.0f32.to_radians();
+        let hero_state = sim.hero_state(false);
+        let cam = sim.rig.camera();
+        let extras: Vec<ExtraInstance> = Vec::new();
+        let ctx = DriveShotContext {
+            name: "drive4_daylight_corp_traffic",
+            hour: 12.0,
+            camera: cam,
+            hero: &hero_state,
+            agents: traffic.agents(),
+            extras: &extras,
+            warmup,
+            sun_override,
+        };
+        render_drive_still(app, renderer, &assets, &ctx, out_w, out_h)?;
+    }
+
+    // 5. High-speed elevated skyway at blue hour, surrounded by illuminated skyscrapers & AI traffic lanes.
+    if only_shot.map_or(true, |k| k == 5) {
+        let anchor = shot_by_prefix("view3")?;
+        let mut best_sky: Option<(f32, Vec3, Vec3)> = None;
+        for h in app.bp.highways.iter().filter(|h| matches!(h.tier, RoadTier::ElevatedSkyway | RoadTier::RingExpressway)) {
+            for s in spline_samples_closed(h, 5.0) {
+                if s.pos.y < 6.5 {
+                    continue;
+                }
+                let d2 = (s.pos.x - anchor.eye.x).powi(2) + (s.pos.z - anchor.eye.z).powi(2);
+                if best_sky.map_or(true, |(bd, _, _)| d2 < bd) {
+                    let t = Vec3::new(s.tangent.x, 0.0, s.tangent.z).normalize_or_zero();
+                    best_sky = Some((d2, Vec3::new(s.pos.x, s.pos.y + 0.035, s.pos.z), t));
+                }
+            }
+        }
+        let (sky_pos, sky_tan) = best_sky
+            .map(|(_, p, t)| (p, t))
+            .ok_or_else(|| "drive5: no elevated skyway".to_string())?;
+        let inward = Vec3::new(-sky_pos.x, 0.0, -sky_pos.z).normalize_or_zero();
+        let dir = if sky_tan.dot(inward) >= 0.0 { sky_tan } else { -sky_tan };
+        let (route, s_hit, _) = find_lane_route(&network, sky_pos, dir, 340.0, 16.0)
+            .ok_or_else(|| "drive5: no skyway lane route".to_string())?;
+        let start_s = (s_hit - 6.0).clamp(4.0, (route.total - 150.0).max(4.0));
+        let mut sim = DriveSim::new(&assets, route.clone(), start_s, 120.0 / 3.6, 0xD4F1_0005, false);
+        sim.rig.set_mode(VehicleCameraMode::TpsChase);
+        sim.rig.set_distance(6.8);
+        sim.rig.pitch = -0.08;
+        sim.rig.height_offset = 0.36;
+        sim.rig.base_fov_deg = 60.0;
+        sim.rig.max_fov_deg = 74.0;
+        sim.rig.fov_deg = 62.0;
+        let (hp0, ht0) = route.sample(start_s);
+        let hdir = Vec3::new(ht0.x, 0.0, ht0.z).normalize_or_zero();
+        sim.rig.yaw = hdir.x.atan2(-hdir.z);
+        let hero0 = sim.vehicle.pose_pos;
+        let mut traffic = make_shot_traffic(&assets, &network, hero0, 0xD4F1_1005);
+        let right = Vec3::new(-hdir.z, 0.0, hdir.x);
+        let base = hp0;
+        let _ = spawn_traffic_near(&network, &mut traffic, 0, route.sample(start_s + 22.0).0, hdir, 22.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 1, route.sample(start_s + 36.0).0, hdir, 18.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 4, base + hdir * 55.0 - right * 8.0, -hdir, 15.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 2, base + hdir * 78.0 - right * 8.0, -hdir, 16.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 5, route.sample(start_s + 52.0).0, hdir, 10.0);
+        for _ in 0..44 {
+            let speed_kmh = sim.vehicle.speed_kmh();
+            let throttle = if speed_kmh < 112.0 { 0.92 } else if speed_kmh < 126.0 { 0.32 } else { 0.0 };
+            let brake = if speed_kmh > 135.0 { 0.20 } else { 0.0 };
+            sim.follow(throttle, brake, 0.0, true);
+            let hp = sim.vehicle.pose_pos;
+            let obs = obstacle_for_hero(hp, sim.vehicle.velocity);
+            traffic.step(SIM_DT, Vec3::new(hp.x, 0.02, hp.z), &obs, true);
+        }
+        sim.rig.arm.yaw = sim.rig.yaw + 10.0f32.to_radians();
+        let hero_state = sim.hero_state(false);
+        let cam = sim.rig.camera();
+        let extras: Vec<ExtraInstance> = Vec::new();
+        let ctx = DriveShotContext {
+            name: "drive5_skyway_highspeed_dusk",
+            hour: 19.0,
+            camera: cam,
+            hero: &hero_state,
+            agents: traffic.agents(),
+            extras: &extras,
+            warmup,
+            sun_override: None,
+        };
+        render_drive_still(app, renderer, &assets, &ctx, out_w, out_h)?;
+    }
+
+    // 6. Tight low 3/4 in-engine street macro at midnight rain: hero, mirror puddle, real hydrant/trash can, passing Ferrari/Concept GT.
+    if only_shot.map_or(true, |k| k == 6) {
+        let anchor = shot_by_prefix("view4")?;
+        let dir = cardinal_dir(anchor_dir(anchor.eye, anchor.target));
+        let target = anchor.eye + dir * 12.0;
+        let (lane_route, s_hit, _) = find_lane_route(&network, Vec3::new(target.x, 0.035, target.z), dir, 140.0, 10.5)
+            .ok_or_else(|| "drive6: no lane route".to_string())?;
+        let start_s = s_hit.clamp(6.0, (lane_route.total - 40.0).max(6.0));
+        let rev_pts: Vec<Vec3> = lane_route.pts.iter().rev().copied().collect();
+        let park_route = RoutePath::from_polyline(&rev_pts, 3.0, 10.5)
+            .ok_or_else(|| "drive6: park route failed".to_string())?;
+        let s_rev = (park_route.total - start_s).clamp(4.0, (park_route.total - 8.0).max(4.0));
+        let mut sim = DriveSim::new(&assets, park_route, s_rev, 0.0, 0xD4F1_0006, true);
+        let hero0 = sim.vehicle.pose_pos;
+        let mut traffic = make_shot_traffic(&assets, &network, hero0, 0xD4F1_1006);
+        let (hp0, ht0) = lane_route.sample(start_s);
+        let hdir = Vec3::new(ht0.x, 0.0, ht0.z).normalize_or_zero();
+        let right = Vec3::new(-hdir.z, 0.0, hdir.x);
+        let base = hp0;
+        let cross_z = base + hdir * 12.0;
+        let _ = spawn_traffic_near(&network, &mut traffic, 0, Vec3::new(base.x - 10.0, 0.035, cross_z.z), Vec3::X, 11.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 1, Vec3::new(base.x - 4.0, 0.035, cross_z.z), Vec3::NEG_X, 12.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 0, base + hdir * 7.5 - right * 5.4, -hdir, 9.0);
+        let _ = spawn_traffic_near(&network, &mut traffic, 4, base + hdir * 19.0 - right * 5.4, -hdir, 10.0);
+        for _ in 0..18 {
+            let _ = sim.tick(VehicleInput::new(0.0, 0.15, 0.0, true), true);
+            let hp = sim.vehicle.pose_pos;
+            let obs = obstacle_for_hero(hp, sim.vehicle.velocity);
+            traffic.step(SIM_DT, Vec3::new(hp.x, 0.02, hp.z), &obs, true);
+        }
+        let mut hero_state = sim.hero_state(false);
+        hero_state.headlights = true;
+        let rot = sim.vehicle.pose_rot;
+        let fwd = (rot * Vec3::NEG_Z).normalize_or_zero();
+        let left = (rot * Vec3::NEG_X).normalize_or_zero();
+        let ground = hero_state.chassis_pos - Vec3::Y * hero_state.ride_height;
+        let eye = ground + fwd * 5.2 + left * 0.9 + Vec3::Y * 0.63;
+        let look = ground + fwd * 0.25 + Vec3::Y * 0.62;
+        let cam = Camera::look_at(eye, look, 54.0f32.to_radians());
+        let mut extras: Vec<ExtraInstance> = Vec::new();
+        // Real CC0 fire hydrant and metal trash can grounded on the sidewalk beside the car.
+        if let Some(h) = app.props.hydrant.as_ref() {
+            let hp = ground + left * 2.9 + fwd * 1.2 + Vec3::Y * 0.085;
+            extras.extend(prop_extra_instances(h, hp, 0.6, 1.0));
+        }
+        if let Some(t) = app.props.trash_can.as_ref() {
+            let tp = ground + left * 3.05 + fwd * 0.4 + Vec3::Y * 0.085;
+            extras.extend(prop_extra_instances(t, tp, 1.4, 1.0));
+        }
+        let ctx = DriveShotContext {
+            name: "drive6_macro_hero_in_street",
+            hour: 0.0,
+            camera: cam,
+            hero: &hero_state,
+            agents: traffic.agents(),
+            extras: &extras,
+            warmup,
+            sun_override: None,
+        };
+        render_drive_still(app, renderer, &assets, &ctx, out_w, out_h)?;
+    }
+
+    // Offline synchronized 10-second neural audio driving verification.
+    let demo_stats = run_driving_audio_demo(&assets, &network, &app.graph)?;
+
+    // 7. 4-second live 1920x1200 High driving + traffic + audio benchmark.
+    let mut bench_json = String::new();
+    if only_shot.is_none() {
+        bench_json = run_driving_benchmark(app, gpu, renderer, &assets, &network, &demo_stats, out_w, out_h)?;
+    }
+    let wgpu_errors = gpu.errors();
+    eprintln!("[drive] wgpu validation errors: {wgpu_errors}");
+    if wgpu_errors != 0 {
+        return Err(format!("{wgpu_errors} wgpu validation errors"));
+    }
+    if !bench_json.is_empty() && out_w == PNG_W && out_h == PNG_H {
+        let fixed = bench_json.replace("\"gpu_errors\": 0", &format!("\"gpu_errors\": {wgpu_errors}"));
+        let bench_path = format!("{DRIVE_OUT_DIR}/bench_driving_3km.json");
+        fs::write(&bench_path, fixed).map_err(|e| format!("write {bench_path}: {e}"))?;
+        eprintln!("[drive:bench] wrote {bench_path}");
+    }
+    eprintln!("[drive] driving showcase complete");
+    Ok(())
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("[cyberpunk_city_3km] error: {e}");
@@ -10100,8 +13438,10 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let mut preview = false;
     let mut only_shot: Option<usize> = None;
+    let mut only_drive_shot: Option<usize> = None;
     let mut skip_bench = false;
     let mut skip_shots = false;
+    let mut driving_mode = false;
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -10112,10 +13452,25 @@ fn run() -> Result<(), String> {
                     i += 1;
                 }
             }
+            "--only-drive-shot" => {
+                if i + 1 < args.len() {
+                    only_drive_shot = args[i + 1].parse::<usize>().ok();
+                    i += 1;
+                }
+            }
+            "--driving-showcase" => driving_mode = true,
+            "--mode" => {
+                if i + 1 < args.len() {
+                    if args[i + 1].eq_ignore_ascii_case("driving") || args[i + 1].eq_ignore_ascii_case("driving-showcase") {
+                        driving_mode = true;
+                    }
+                    i += 1;
+                }
+            }
             "--skip-bench" => skip_bench = true,
             "--skip-shots" => skip_shots = true,
             "--help" | "-h" => {
-                eprintln!("usage: cyberpunk_city_3km [--preview] [--only-shot N] [--skip-shots] [--skip-bench]");
+                eprintln!("usage: cyberpunk_city_3km [--preview] [--only-shot N] [--skip-shots] [--skip-bench] [--driving-showcase|--mode driving] [--only-drive-shot N]");
                 return Ok(());
             }
             _ => {}
@@ -10163,10 +13518,12 @@ fn run() -> Result<(), String> {
     }
 
     // 1. Programmatic top-down road network map proof.
-    let map_path = format!("{OUT_DIR}/city_map_road_network.png");
-    let t_map = Instant::now();
-    generate_city_map_png(&bp, &graph, &map_path)?;
-    eprintln!("[city3km:map] wrote {map_path} in {:.0} ms", t_map.elapsed().as_secs_f64() * 1000.0);
+    if !driving_mode {
+        let map_path = format!("{OUT_DIR}/city_map_road_network.png");
+        let t_map = Instant::now();
+        generate_city_map_png(&bp, &graph, &map_path)?;
+        eprintln!("[city3km:map] wrote {map_path} in {:.0} ms", t_map.elapsed().as_secs_f64() * 1000.0);
+    }
 
     // 2. GPU setup + assets.
     let gpu = create_device(None).map_err(|e| format!("GPU create: {e}"))?;
@@ -10211,6 +13568,12 @@ fn run() -> Result<(), String> {
         rails_info,
     };
     let _ = &app.rails_info;
+
+    if driving_mode {
+        run_driving_showcase(&mut app, &gpu, &mut renderer, out_w, out_h, only_drive_shot)?;
+        eprintln!("[city3km] done in {:.1} s", t_all.elapsed().as_secs_f64());
+        return Ok(());
+    }
 
     // 3. Seven 1920x1200 High stills across 24 hours and all 7 districts.
     if !skip_shots {

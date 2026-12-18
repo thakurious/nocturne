@@ -145,13 +145,31 @@ fn ambient_irradiance(n: vec3f) -> vec3f {
 }
 
 // Radiance (kilonits) of the environment in direction `d`, blurred by `roughness`: a sky gradient above a soft
-// horizon, the lit ground below it. Rougher surfaces see a wider, softer horizon.
+// horizon, the lit ground below it. Rougher surfaces see a wider, softer horizon. Glossy reflections additionally
+// resolve a tighter horizon crease, a grounded (darkened) below-horizon bounce and a subtle bounded azimuthal
+// skyline/light-strip modulation; matte and rough surfaces take the exact unmodified branch.
 fn ambient_radiance(d: vec3f, roughness: f32) -> vec3f {
+    let sharp = 1.0 - smoothstep(0.06, 0.18, roughness);
     let up = clamp(d.y, 0.0, 1.0);
-    let sky = mix(G.sky_horizon.xyz, G.sky_zenith.xyz, pow(up, 0.45));
-    let width = 0.03 + 0.5 * roughness;
+    let sky_base = mix(G.sky_horizon.xyz, G.sky_zenith.xyz, pow(up, 0.45));
+    // Low-elevation horizon band only: generic analytic silhouette/emitter pattern (pure bounded trig, no hash).
+    let az = select(0.0, atan2(d.z, d.x), abs(d.x) + abs(d.z) > 1e-5);
+    let band = smoothstep(0.0, 0.045, d.y) * (1.0 - smoothstep(0.40, 0.56, d.y));
+    let towers = 0.5 + 0.5 * sin(az * 13.0 + 0.7) * cos(az * 5.0 - 0.4);
+    let towers_fine = 0.5 + 0.5 * sin(az * 23.0 + 2.1) * sin(az * 7.0 + 1.3);
+    let silhouette = mix(towers, towers_fine, 0.40);
+    let light_strips = smoothstep(0.72, 0.96, 0.5 + 0.5 * sin(d.y * 42.0 + az * 9.0));
+    let pattern = 0.55 + 0.34 * (silhouette - 0.5) + 0.20 * light_strips;
+    let horizon_mod = clamp(1.0 + sharp * band * (pattern - 0.55), 0.45, 1.65);
+    let sky = sky_base * horizon_mod;
+    let width = mix(0.03 + 0.5 * roughness, 0.010 + 0.09 * roughness, sharp);
     let t = smoothstep(-width, width, d.y);
-    return mix(G.ground_ambient.xyz, sky, t);
+    // Downward-facing glossy curves see the dim ground bounce instead of full-brightness daylight ambient.
+    // In bright sunlit ground conditions even 20% bounce reads as beige glare on clearcoat, so the horizon
+    // crease ramps quickly into a deeply attenuated bounce for sharp lobes.
+    let below = 1.0 - smoothstep(-0.22, 0.02, d.y);
+    let ground_dark = G.ground_ambient.xyz * mix(1.0, 0.07, sharp * below);
+    return mix(ground_dark, sky, t);
 }
 
 //   n: shading normal, v: unit vector towards the camera, ao: 0..1 occlusion (AO texture * material AO).

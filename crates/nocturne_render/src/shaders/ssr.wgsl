@@ -111,14 +111,18 @@ fn cs_ssr_trace(@builtin(global_invocation_id) gid: vec3u) {
     // Water is a dielectric (F0 0.02..0.05, not chrome metal); grazing Schlick naturally rises toward 1.0.
     // The smooth roughness ramp reaches zero well before rough_cut so damp shoreline pixels fade out cleanly.
     let gloss = 1.0 - smoothstep(0.06, 0.24, rough);
-    let f0 = mix(0.02, 0.05, gloss);
+    // Ultra-smooth mirror lobes (clearcoat paint, automotive glass, chrome) keep strong planar weight even
+    // on curved vertical/sloped panels; rougher damp walls/roads keep the restrained architectural mask.
+    let mirror_gloss = 1.0 - smoothstep(0.045, 0.105, rough);
+    let f0 = mix(mix(0.02, 0.05, gloss), 0.08, mirror_gloss);
     let oma = 1.0 - ndotv;
     let oma2 = oma * oma;
     let fresnel = f0 + (1.0 - f0) * (oma2 * oma2 * oma);
     let edge_uv = min(min(uv_px.x, 1.0 - uv_px.x), min(uv_px.y, 1.0 - uv_px.y));
     let edge_fade = smoothstep(0.0, 0.06, edge_uv);
     let grazing = smoothstep(0.02, 0.18, ndotv);
-    let planar_w = mix(0.22, 1.0, smoothstep(0.68, 0.92, n.y));
+    var planar_w = mix(0.22, 1.0, smoothstep(0.68, 0.92, n.y));
+    planar_w = mix(planar_w, 0.92, mirror_gloss);
     let weight = clamp(fresnel * edge_fade * grazing * gloss * planar_w * su.cfg.w, 0.0, 0.88);
     let replace_w = clamp(gloss * edge_fade * grazing * planar_w * su.cfg.w, 0.0, 1.0);
     if (weight <= 0.01) { textureStore(raw_out, px, zero); return; }
