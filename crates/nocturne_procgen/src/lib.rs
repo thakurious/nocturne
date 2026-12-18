@@ -11,6 +11,7 @@
 
 pub mod arch;
 pub mod building;
+pub mod city_plan;
 pub mod grammar;
 pub mod interior;
 pub mod meshkit;
@@ -22,4 +23,5 @@ pub mod texgen;
 pub mod types;
 pub mod wfc3d;
 
+pub use city_plan::*;
 pub use types::*;

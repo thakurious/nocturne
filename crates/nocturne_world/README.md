@@ -23,6 +23,9 @@ Built-in components: `Name`, `Transform`, `Bounds`, `Tags`, `Kind`, `Velocity`, 
   `EnvironmentController`, `Season`, `ClimateProfile`, `WeatherPreset` and the per-tick
   `WorldEnvironmentSnapshot` integration outputs for renderer, vegetation, cloth, vehicles and audio.
   Pure CPU with only `glam` (no `nocturne_render` dependency, preserving foundation layering).
+- `src/streaming.rs`: generic progressive world streaming (`CellCoord`, `StreamLod`, `StreamingConfig`,
+  `StreamingEvent`, `StreamingStats`, `WorldStreamer`): deterministic three-ring LOD scheduling with
+  hysteresis, velocity lookahead and per-tick load/unload budgets, independent of any game content.
 - `src/lib.rs`: public re-exports and unit tests.
 
 ## Entry points
@@ -75,6 +78,20 @@ Built-in components: `Name`, `Transform`, `Bounds`, `Tags`, `Kind`, `Velocity`, 
 | `ClimateProfile` | `pub enum ClimateProfile { Temperate, Alpine, Arid, Coastal }` | Climate weights, wind baseline, fog tendency and temperature curve. |
 | `WeatherPreset` | `pub enum WeatherPreset` | Clear, Overcast, LightRain, HeavyRain, Thunderstorm, LightSnow, Blizzard, DustStorm. |
 | `WorldEnvironmentSnapshot` | `pub struct WorldEnvironmentSnapshot` | Per-tick outputs: weather/wetness/puddles/snow/fog/cloud/lightning, wind + gust, season tint, grip scale, audio levels/trigger. |
+| `CellCoord` | `pub struct CellCoord { pub x: i32, pub z: i32 }` | Integer cell key in the streaming grid; `Copy + Ord + Hash` for deterministic maps and iteration. |
+| `StreamLod` | `pub enum StreamLod` | Ordered cell detail level: `Unloaded`, `Far`, `Mid`, `Near` (coarsest to finest). |
+| `StreamingConfig` | `pub struct StreamingConfig` | Cell size, near/mid/far radii, hysteresis band, lookahead seconds/max metres, per-tick load/unload budgets and optional inclusive world cell bounds. |
+| `StreamingConfig::sanitized` | `pub fn sanitized(&self) -> Self` | Clamp NaN/Inf/negative radii, zero cell sizes, inverted bounds and unsafe hysteresis bands to valid defaults. |
+| `StreamingEvent` | `pub enum StreamingEvent` | Emitted transitions: `Load { cell, lod }`, `Upgrade { cell, from, to }`, `Downgrade { cell, from, to }`, `Unload { cell, from }`. |
+| `StreamingStats` | `pub struct StreamingStats` | Snapshot `near`, `mid`, `far`, `pending_upgrades` and `total_loaded` counts after the last update. |
+| `WorldStreamer` | `pub struct WorldStreamer` | Deterministic progressive cell streamer with three LOD rings, hysteresis, forward lookahead and per-tick load/unload budgets. |
+| `WorldStreamer::new` | `pub fn new(config: StreamingConfig) -> Self` | Construct a streamer from sanitised configuration. |
+| `WorldStreamer::cell_for_pos` | `pub fn cell_for_pos(&self, pos: Vec3) -> CellCoord` | Map a world position to its grid cell (safe on NaN/Inf/extreme coordinates). |
+| `WorldStreamer::cell_center` | `pub fn cell_center(&self, cell: CellCoord) -> Vec3` | World-space centre of a cell at `y = 0`. |
+| `WorldStreamer::cell_lod` | `pub fn cell_lod(&self, cell: CellCoord) -> StreamLod` | Current loaded LOD of a cell (`Unloaded` when absent). |
+| `WorldStreamer::update` | `pub fn update(&mut self, focus_pos: Vec3, velocity_mps: Vec3) -> Vec<StreamingEvent>` | Apply hysteresis and velocity lookahead, emit deterministic closest/forward-first upgrades and farthest-first unloads within per-tick budgets. |
+| `WorldStreamer::stats` | `pub fn stats(&self) -> StreamingStats` | Occupancy and pending-upgrade summary. |
+| `WorldStreamer::loaded_cells` | `pub fn loaded_cells(&self) -> impl Iterator<Item = (CellCoord, StreamLod)> + '_` | Loaded cells with LOD in deterministic ascending `CellCoord` order. |
 
 ## JSON command shapes
 
@@ -96,13 +113,15 @@ out-of-range `ticks > 10000`, and `dt` outside `(0, 1]`. Errors never panic and 
 
 ## Tests
 
-- `nice -n 10 cargo test --release -p nocturne_world` — 33 unit tests: generational reuse and stale-id
+- `nice -n 10 cargo test --release -p nocturne_world` — 37 unit tests: generational reuse and stale-id
   rejection, dense component insert/get/remove, deterministic sorted-slot iteration, scene apply/snapshot
   round-trip, valid and invalid JSON commands (NaN, Inf, out-of-range dt/ticks, dead/stale/unknown entities,
   malformed JSON, unknown command, invalid scale/rotation/light), JSON parser escapes/duplicate keys/depth,
-  bit-deterministic fixed-step velocity integration, plus 7 environment tests covering season tints/daylight,
+  bit-deterministic fixed-step velocity integration, 7 environment tests covering season tints/daylight,
   climate weights, rain soak/dry and puddle lag, snow accumulation/melt and vehicle grip scaling, storm gust
-  sweep envelope, deterministic lightning/thunder triggers and time/calendar determinism.
+  sweep envelope, deterministic lightning/thunder triggers and time/calendar determinism, plus 4 streaming
+  tests covering deterministic three-ring 24x24 population, zero-thrash hysteresis across Near/Mid,
+  high-speed 200 km/h 3 km loop budget/lookahead/unload behavior and NaN/Inf/extreme config safety.
 
 ## Feature limits
 

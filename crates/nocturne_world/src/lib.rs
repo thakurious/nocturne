@@ -9,6 +9,7 @@ pub mod command;
 pub mod entity;
 pub mod environment;
 pub mod scene;
+pub mod streaming;
 
 pub use command::{
     handle_command, handle_command_json, json_f32, json_f64, parse_command_json,
@@ -23,6 +24,9 @@ pub use environment::{
     ClimateProfile, EnvironmentController, Season, WeatherPreset, WorldEnvironmentSnapshot,
 };
 pub use scene::{EntitySpec, SceneDesc};
+pub use streaming::{
+    CellCoord, StreamLod, StreamingConfig, StreamingEvent, StreamingStats, WorldStreamer,
+};
 
 #[cfg(test)]
 mod tests {

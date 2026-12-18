@@ -18,8 +18,9 @@ No game-specific layouts, material recipes or models live here; games build thos
 - `src/settlement.rs`: terrain-conforming settlements for any height query (`SettlementKind`, `SettlementSpec`, `RoadStrip`, `PlacedBuilding`, `Settlement`, `generate_settlement`) with curved cobblestone roads, plaza + well, slope-aware grounded buildings (no floating corners or overlapping footprints), perimeter walls, gate arch, lantern posts, banners and scatter props.
 - `src/texgen/graph.rs`: composable data-driven PBR material graph (`PatternLayer`, `WearLayer`, `MaterialBlueprint`, `MaterialTextureSet`, `synthesize_material`) with tileable albedo/normal/ORM and optional emissive masks for windows and neon signage.
 - `src/grammar/mod.rs`: universal blueprint-over-grammar architectural engine: `blueprint` (theme-agnostic `SiteBlueprint`, `ArchitectureBlueprint`, `FacadeRule` with `bevel_m`, `MassingTier`, `RoofRule`, `DistrictRule`, rules for walls/landmarks/bridges/furniture), `bevel` (watertight chamfered `beveled_box`, `beveled_pillar`, `beveled_cornice`, `beveled_viaduct_deck`, `chamfered_window_frame` with weighted bevel normals), `facade` (data-driven facades, beveled corner fins/piers/cornices/window frames, pointed arches, rose windows, roofs, bridges), `building` (enterable hero interiors with fixed jamb clearance), `props` (detail street furniture / ruined arches / watchtowers plus the `SignageAtlasLayout` UV-region contract and `build_signage_panel` housing + beveled frame + emissive atlas face + glass rim), `city` (instancing, terrain-conforming streets/plazas/walls, colliders, lights, banners, waypoints) and `presets` (500 m cyberpunk metropolis, 500 m fantasy kingdom, 100 m ruined arena blueprints + material palettes).
+- `src/city_plan.rs`: data-driven macro city blueprint and per-cell content generator (Track D1): `CityBlueprint` with generic `DistrictDef`, `HighwaySpline` (Catmull-Rom sampling/pillars/bridges/tunnels), `RailSpline` (elevated Mag-Rail stations), `WaterwaySpline` (automatic bridge crossing detection), `BridgeCrossing`, deterministic per-cell `ParcelBuilding` / `RoadChunk` / `PropSlot` / `SignSlot` / `CityCellPlan` content with `CellLod` filtering, real road-graph `HighwayExitGantry` labels, the full 24-hour `evaluate_city_time_of_day` atmosphere schedule, and the 3 km x 3 km seven-district `CityBlueprint::cyberpunk_metropolis_3km(seed)` preset.
 - `src/types.rs`: generic level contract (`LevelGenParams`, `LevelDesc`, `NamedMesh`, `MaterialDef`, `StaticProp`, `ScatterBatch`, `PropKind`, `PropDef`, `LightDef`, `PartLibrary`, `WaterVolume`).
-- `src/lib.rs`: re-exports all `types`.
+- `src/lib.rs`: re-exports all `types` and `city_plan`.
 
 ## Entry points
 
@@ -105,6 +106,40 @@ No game-specific layouts, material recipes or models live here; games build thos
 | `cyberpunk_metropolis_500m` | `pub fn cyberpunk_metropolis_500m(seed: u64) -> SiteBlueprint` | Flagship 500 m x 500 m night sci-fi metropolis blueprint (megatower, neon canyon, residential alleys, industrial rim, skybridges). |
 | `fantasy_kingdom_500m` | `pub fn fantasy_kingdom_500m(seed: u64) -> SiteBlueprint` | Flagship 500 m x 500 m terraced gothic fantasy city blueprint (cathedral, viaducts, townhouse wards, curtain wall). |
 | `gothic_sanctuary_arena_100m` | `pub fn gothic_sanctuary_arena_100m(seed: u64) -> SiteBlueprint` | 100 m x 100 m ruined gothic sanctuary arena blueprint with clear 36 m combat ring, broken arches, braziers and banners. |
+| `DistrictId` | `pub struct DistrictId(pub u16)` | Unique district identifier used by districts, buildings, props and signs. |
+| `DistrictKind` | `pub enum DistrictKind` | Generic zoning archetype (`CorpCore`, `NeonMarket`, `TransitPlaza`, `HarborCanal`, `Megadocks`, `TheStacks`, `CliffSkyway`, `Custom(u16)`). |
+| `MassingArchetype` | `pub enum MassingArchetype` | Building massing vocabulary (supertall, twin skybridge, megablock, blade tower, midrise, shopfront, warehouse, rotunda). |
+| `PodiumStyle` | `pub enum PodiumStyle` | Ground-floor podium treatment vocabulary. |
+| `ShaftStyle` | `pub enum ShaftStyle` | Tower shaft facade language vocabulary. |
+| `CrownStyle` | `pub enum CrownStyle` | Rooftop crown treatment vocabulary. |
+| `DistrictDef` | `pub struct DistrictDef` | Data-driven district zoning: polygon, height range, parcel ranges, weathering, densities, massing weights, material palette and accent colours. |
+| `SplineWaypoint` | `pub struct SplineWaypoint` | Road spline control point (`pos`, `width_m`, `bank_rad`, `speed_limit_kmh`). |
+| `RoadTier` | `pub enum RoadTier` | Road hierarchy (`RingExpressway`, `ElevatedSkyway`, `ArterialBoulevard`, `LocalStreet`, `ServiceAlley`). |
+| `SplineSample` | `pub struct SplineSample` | Sampled spline state: `t`, `pos`, `tangent`, `right`, `elevation`, `bank_rad`, `curvature`, speed/width and automatic `is_bridge` / `is_tunnel`. |
+| `HighwaySpline` | `pub struct HighwaySpline` | Catmull-Rom road / elevated expressway spline with `sample`, `sample_uniform`, `pillar_positions` and automatic bridge/tunnel classification. |
+| `RailSpline` | `pub struct RailSpline` | Elevated rail viaduct spline with named stations (`sample`, `sample_uniform`, `pillar_positions`, `station_positions`). |
+| `WaterwaySample` | `pub struct WaterwaySample` | Sampled canal centreline point with tangent, right vector and channel width. |
+| `WaterwaySpline` | `pub struct WaterwaySpline` | Winding waterway with per-point width and automatic `detect_crossings` bridge detection against roads/rails. |
+| `BridgeKind` | `pub enum BridgeKind` | Auto-detected crossing structure family (`Suspension`, `TrussRailRoad`, `UrbanArch`). |
+| `BridgeCrossing` | `pub struct BridgeCrossing` | Crossing point, road direction, span, deck width, deck elevation and structural kind. |
+| `ParcelBuilding` | `pub struct ParcelBuilding` | Deterministic building parcel: unique id, footprint, yaw, height, district, massing styles, materials, tint, weathering, occupancy seed, dusk wake offset and optional skybridge. |
+| `RoadChunk` | `pub struct RoadChunk` | Sampled road/rail/viaduct centreline chunk clipped to one cell with tier, lanes, deck width, pillars and bridge/tunnel flags. |
+| `PropSlotKind` | `pub enum PropSlotKind` | Semantic prop placement vocabulary (`CurbCorner`, `ShopThreshold`, `AlleyWallHigh`, `ViaductPier`, `HighwayShoulder`, `DockYard`, `WaterfrontBollard`, `StreetLamp`, `TrafficSignal`). |
+| `PropSlot` | `pub struct PropSlot` | Deterministic prop placement record (position, yaw, kind, district, seed). |
+| `SignSlotKind` | `pub enum SignSlotKind` | Semantic signage vocabulary (`BladeNeon`, `FasciaBoard`, `RooftopMonolith`, `EyeLevelPoster`, `WallStencil`, `HighwayExitGantry`). |
+| `SignSlot` | `pub struct SignSlot` | Deterministic sign placement record with size, accent colour, label hint and seed. |
+| `CellLod` | `pub enum CellLod` | City cell LOD (`Far`, `Mid`, `Near`) with `from_stream_lod` conversion from `StreamLod`. |
+| `CityCellPlan` | `pub struct CityCellPlan` | Complete deterministic content of one cell at a requested LOD: buildings, road/rail chunks, bridges, prop slots and sign slots. |
+| `CityTimeOfDayState` | `pub struct CityTimeOfDayState` | Smooth 24-hour atmosphere outputs: sun arc, lamps, neon, lit windows, ambient haze, traffic, sky glow and LUT weights. |
+| `evaluate_city_time_of_day` | `pub fn evaluate_city_time_of_day(hour_0_to_24: f32) -> CityTimeOfDayState` | Evaluate the continuous wrapping 24-hour city atmosphere/emissive schedule. |
+| `CityBlueprint` | `pub struct CityBlueprint` | Generic data-driven macro city blueprint with cached spline samples, building exclusion corridors and auto-detected bridges. |
+| `CityBlueprint::new` | `pub fn new(seed: u64, name: impl Into<String>, size_m: f32, cell_size_m: f32, districts: Vec<DistrictDef>, highways: Vec<HighwaySpline>, rails: Vec<RailSpline>, waterways: Vec<WaterwaySpline>) -> Self` | Construct any centred city blueprint from generic data and precompute caches. |
+| `CityBlueprint::cyberpunk_metropolis_3km` | `pub fn cyberpunk_metropolis_3km(seed: u64) -> Self` | Built-in data-driven 3 km x 3 km seven-district cyberpunk metropolis preset (`[-1500, 1500]`, 24x24 cells, outer ring, inner skyway, 2 rail loops + 4 stations, canal + 3 auto bridges, 3 arterials). |
+| `CityBlueprint::generate_cell` | `pub fn generate_cell(&self, cell: CellCoord, lod: CellLod) -> CityCellPlan` | Deterministic per-cell content; `Far` keeps only buildings >= 38 m, `Mid` adds major roads/rails/bridges, `Near` adds all local roads, props and signs. |
+| `CityBlueprint::district_id_at` | `pub fn district_id_at(&self, x: f32, z: f32) -> Option<DistrictId>` | Point-in-polygon district lookup in world XZ. |
+| `CityBlueprint::dominant_district_for_cell` | `pub fn dominant_district_for_cell(&self, cell: CellCoord) -> DistrictId` | Sampled majority district for a cell. |
+| `CityBlueprint::bridge_crossings` | `pub fn bridge_crossings(&self) -> &[BridgeCrossing]` | All automatically detected waterway bridge crossings for the blueprint. |
+| `CityBlueprint::detect_bridge_crossings` | `pub fn detect_bridge_crossings(&self) -> Vec<BridgeCrossing>` | Owned clone of the auto-detected bridge crossings. |
 
 ## Tests
 
@@ -117,6 +152,11 @@ No game-specific layouts, material recipes or models live here; games build thos
   plaza, stairs and enterable doorways, and the 100 m gothic sanctuary arena. Track B4 adds `grammar::bevel::tests`
   (watertight closed shells, valid outward normals/tangents, 1.6x structural pier/frame triangle budgets) and
   `grammar::props::tests` (signage atlas grid/UV sanitisation + panel housing/frame/emissive/glass contract).
+  Track D1 adds `city_plan::tests` covering bit-deterministic 3 km preset construction, 7-district coverage
+  (24x24 = 576 cells, CorpCore >= 220 m supertalls, NeonMarket 14..52 m, 780+ unique architectural combinations),
+  zero building overlap with highways/arterials/rails/canal, exact 3 auto-detected bridges, real
+  `HighwayExitGantry` district/distance labels, monotonic LOD filtering and Near cell generation speed
+  (~0.06 ms average in release), plus the continuous 24-hour atmosphere/emissive schedule.
 - `nice -n 10 cargo run --release -p nocturne_samples --example gen_level` — generic terrain + meshkit + scatter +
   PBR texture sample using only this crate (see `docs/ENGINE_GUIDE.md`).
 - `flock /data/nocturne/target/gpu.lock nice -n 10 cargo run --release -p nocturne_procgen --example settlement_showcase`

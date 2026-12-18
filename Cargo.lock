@@ -1363,6 +1363,7 @@ dependencies = [
  "nocturne_core",
  "nocturne_physics",
  "nocturne_render",
+ "nocturne_world",
  "png",
 ]
 

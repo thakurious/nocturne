@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 nocturne_core = { workspace = true }
+nocturne_world = { workspace = true }
 glam = { workspace = true }
 
 [dev-dependencies]
