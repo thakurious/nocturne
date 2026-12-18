@@ -34,7 +34,9 @@ raycasts), `nocturne_gameplay` (`SpringArmCamera`, `CameraShake`, `StaticProbe`)
 | `tire.rs` | Pacejka Magic Formula lateral/longitudinal forces, low-speed `sqrt(v_long^2 + eps^2)` regularization, combined-slip friction ellipse, `SurfaceKind` grip table, tire load sensitivity and weather grip scaling. |
 | `drivetrain.rs` | Piecewise-linear engine torque curve with soft rev limiter, automatic 6-speed + Reverse/Neutral gearbox with shift hysteresis, differential split, Ackermann steering, ABS modulation, traction-control torque trimming and aero drag/downforce. |
 | `controller.rs` | `Vehicle` runtime body, `VehicleInput`, `VehicleTelemetry`, assist steering/yaw logic, force/torque integration into `PhysicsWorld`, cached pose, `wheel_world_pose`, grounding, `SkidEvent` and `ground_track_stamps()` emission. |
-| `camera.rs` | `VehicleCameraRig` built on `SpringArmCamera` + `CameraShake`: look-ahead yaw, smooth reverse flip, 60°→74° speed FOV, landing/bump shake, `StaticProbe` pull-in. |
+| `archetypes.rs` | Nine engine-generic road/utility `VehicleClass` archetypes (`LuxurySedan`, `CyberHypercar`, `MuscleCoupe`, `CorpInterceptor`, `CityTaxi`, `CompactHatchback`, `UrbanSuv`, `DeliveryVan`, `HeavyFreightTruck`) bundling calibrated `VehicleDesc`, top speed/acceleration/turn/roll metadata, interior anchors and door/steering hinge points. |
+| `articulation.rs` | `VehicleArticulation`: spring-damped four-door hinges (`0..=1.08 rad`) with latch events, driver enter/exit state machine, auto-close above 12 km/h, multi-turn steering wheel tracking, brake/reverse/turn/hazard lamps and emergency strobe phase. |
+| `camera.rs` | `VehicleCameraRig` built on `SpringArmCamera` + `CameraShake`: third-person look-ahead chase yaw, smooth reverse flip, 60°→74° speed FOV, landing/bump shake and `StaticProbe` pull-in, plus `FpsCockpit` / `Hood` modes with `CockpitCameraConfig`, apex look, acceleration pitch, road bob and clamped free look. |
 
 ## Types and Functions
 
@@ -104,12 +106,45 @@ raycasts), `nocturne_gameplay` (`SpringArmCamera`, `CameraShake`, `StaticProbe`)
 | `VehicleInput::new` | Construct a driver input. |
 | `VehicleInput::sanitized` | Clamp finite ranges for throttle, brake and steer. |
 | `VehicleCameraRig::new` | Create a chase rig with 5.6 m arm and 60°..74° dynamic FOV. |
-| `VehicleCameraRig::update` | Advance yaw, reverse flip, FOV, shake and the spring arm from vehicle state and optional probe. |
-| `VehicleCameraRig::camera` | Resolved `Camera` with shake applied. |
+| `VehicleCameraRig::update` | Advance yaw, reverse flip, FOV, shake and the spring arm from vehicle state and optional probe; updates cockpit/hood poses too. |
+| `VehicleCameraRig::camera` | Resolved `Camera` for the active mode with shake applied. |
 | `VehicleCameraRig::fov_deg` | Current smoothed vertical FOV in degrees. |
 | `VehicleCameraRig::yaw` | Current camera look yaw in radians. |
 | `VehicleCameraRig::shake` | Read-only access to `CameraShake`. |
 | `VehicleCameraRig::set_distance` | Set desired chase distance within rig limits. |
+| `VehicleCameraRig::mode` | Current `VehicleCameraMode` (`TpsChase`, `FpsCockpit`, `Hood`). |
+| `VehicleCameraRig::set_mode` | Select a camera presentation mode. |
+| `VehicleCameraRig::cycle_mode` | Advance to the next camera mode and return it. |
+| `VehicleCameraRig::set_cockpit_config` | Replace and sanitize the first-person `CockpitCameraConfig`. |
+| `VehicleCameraRig::cockpit_config` | Current sanitized first-person configuration. |
+| `VehicleCameraRig::set_free_look` | Set relative cockpit/hood free-look yaw/pitch (clamped to config limits). |
+| `VehicleCameraRig::free_look` | Current smoothed free-look `(yaw, pitch)` radians. |
+| `VehicleCameraMode` | Camera mode enum: `TpsChase`, `FpsCockpit`, `Hood`. |
+| `VehicleCameraMode::next` | Next mode in the deterministic cycle. |
+| `CockpitCameraConfig` | First-person config: `eye_local`, `fov_deg`, `apex_look_max_rad`, `accel_pitch_rad`, `road_bob_scale`, free-look yaw/pitch limits. |
+| `CockpitCameraConfig::sanitized` | Clamp cockpit config fields to finite safe ranges. |
+| `VehicleClass` | Nine road/utility archetype classes with `id()` and `all()`. |
+| `VehicleClass::id` | Stable lowercase class identifier. |
+| `VehicleClass::all` | All nine classes in fixed deterministic order. |
+| `VehicleArchetype` | Full calibrated archetype bundle: `desc`, `top_speed_kmh`, `accel_0_100_s`, `comfortable_decel_mps2`, `min_turn_radius_m`, `body_roll_gain`, `driver_eye_local`, `door_hinges_local`, `steering_wheel_local`, `steering_column_pitch_rad` and `sound_profile_id`. |
+| `VehicleArchetype::for_class` | Look up the calibrated archetype for a `VehicleClass`. |
+| `VehicleArchetype::all` | All nine archetypes in fixed order. |
+| `DoorSlot` | Door slot enum: `FrontLeft`, `FrontRight`, `RearLeft`, `RearRight`. |
+| `DoorSlot::all` | All door slots in fixed `[FL, FR, RL, RR]` order. |
+| `DoorSlot::index` | Array index (`0..=3`) of a door slot. |
+| `DoorLatchEvent` | Door latch event enum: `Opened(DoorSlot)`, `Closed(DoorSlot)`. |
+| `OccupancyState` | Driver occupancy enum: `Empty`, `Entering { progress }`, `DriverSeated`, `Exiting { progress }`. |
+| `VehicleLightsState` | Light state: headlights, high beams, `brake_intensity`, reverse, turn signals/hazard, blink phase/lit, emergency strobe phase. |
+| `VehicleArticulation` | Per-vehicle articulation state: spring-damped door hinges, occupancy transition, steering wheel angle and lights. |
+| `VehicleArticulation::new` | Create articulation anchored to an archetype's interior/hinge layout. |
+| `VehicleArticulation::door_angle` | Current hinge angle for a door slot in radians (`0..=1.08`). |
+| `VehicleArticulation::door_target_open` | Whether a door slot is commanded open. |
+| `VehicleArticulation::toggle_door` | Toggle a door's open/closed target. |
+| `VehicleArticulation::set_door_target` | Command a door open or shut. |
+| `VehicleArticulation::begin_enter` | Start the driver entry sequence (wake door, enter, close). |
+| `VehicleArticulation::begin_exit` | Start the driver exit sequence (wake door, exit, close). |
+| `VehicleArticulation::step` | Advance doors, occupancy, steering wheel, lights and blink/strobe phases by `dt`; returns latch events. |
+| `MAX_DOOR_ANGLE_RAD` | Maximum door hinge swing in radians (`1.08`, ~62°). |
 | `cast_wheel` | Sphere-cast one suspension strut against statics/terrain/other bodies, ignoring the chassis. |
 | `cast_wheel_arc` | Sphere-cast plus heading-aware 3-ray longitudinal wheel-arc fallback contact query. |
 | `wheel_force` | Spring + asymmetric damper + progressive bump-stop force for one wheel. |
@@ -238,15 +273,11 @@ Use `desc.ride_height()` to spawn the chassis origin on flat ground.
 Run all CPU tests (release, zero warnings):
 
 ```sh
-nice -n 10 cargo test --release -p nocturne_vehicle --lib --tests
+nice -n 10 cargo test --release -p nocturne_vehicle
 ```
 
 `crates/nocturne_vehicle/tests/vehicle_physics.rs` covers eleven deterministic 60 Hz suites:
-all seven original checks (flat/slope rest settling, acceleration and gear shifts, ABS braking
-distance, cornering body-roll and tarmac-vs-sand slip/arc differences, sinusoidal moguls + 1.2 m
-ramp jump with bump-stop landing and no tunneling, chase camera/FOV/probe/shake/reverse behavior,
-helper primitive safety) plus four W6-3b checks:
-
+all seven original checks plus four W6-3b checks:
 1. `curb_and_ramp_lip_smooth_rollover` — sphere-cast wheels roll smoothly over a 0.14 m curb and
    raised platform lip without pinhole compression pops, snagging or excessive roll.
 2. `weather_grip_scale_increases_stopping_and_drift_slip` — `0.58` weather grip measurably lengthens
@@ -255,6 +286,10 @@ helper primitive safety) plus four W6-3b checks:
    yaw/lateral kick without spinning out compared with raw `simulation` assists.
 4. `telemetry_and_ground_track_stamps_emitted` — per-tick telemetry ranges/peak values, shift and
    landing impacts, sand rut ground-track stamps and `< 0.08 ms/tick` physics CPU budget.
+
+`crates/nocturne_vehicle/tests/vehicle_archetypes_d2d3.rs` adds three D2/D3 suites covering all nine
+archetype spawns/top-speed ordering/hypercar-vs-truck physics, articulated doors/occupancy/steering/
+lights/auto-close and multi-mode TPS/FPS/Hood/free-look cameras.
 
 Docs/architecture gates:
 

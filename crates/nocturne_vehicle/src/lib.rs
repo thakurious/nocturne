@@ -1,9 +1,11 @@
-//! Realistic raycast-suspension, Pacejka tire, drivetrain and chase-camera vehicle engine.
+//! Realistic raycast-suspension, Pacejka tire, drivetrain and multi-mode vehicle camera engine.
 //!
 //! `nocturne_vehicle` is a self-contained, renderer-agnostic vehicle dynamics crate built on
 //! `nocturne_physics` (Rapier 0.36.1 + deterministic `Heightfield` raycasts) and `nocturne_gameplay`
 //! (`SpringArmCamera`, `CameraShake`). It is completely decoupled from any specific game or mesh.
 
+pub mod archetypes;
+pub mod articulation;
 pub mod camera;
 pub mod config;
 pub mod controller;
@@ -11,7 +13,12 @@ pub mod drivetrain;
 pub mod suspension;
 pub mod tire;
 
-pub use camera::VehicleCameraRig;
+pub use archetypes::{VehicleArchetype, VehicleClass};
+pub use articulation::{
+    DoorLatchEvent, DoorSlot, OccupancyState, VehicleArticulation, VehicleLightsState,
+    MAX_DOOR_ANGLE_RAD,
+};
+pub use camera::{CockpitCameraConfig, VehicleCameraMode, VehicleCameraRig};
 pub use config::{
     AssistConfig, DrivetrainKind, EngineDesc, GearboxDesc, SuspensionDesc, TireDesc, VehicleDesc, WheelDesc,
     GRAVITY,

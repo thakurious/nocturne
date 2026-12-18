@@ -19,6 +19,7 @@ generated from code at startup.
 - `src/music.rs`: adaptive score (pad, bass, percussion, arpeggio), quantised bars/beats, stingers.
 - `src/ring.rs`: lock-free SPSC ring used between game thread and audio thread.
 - `src/synth/mod.rs`: DSP toolkit and sound designs (`bank`, `design`, `osc`, `noise`, `filter`, `fx`, `env`, `physical`, `loudness`, `sounds`).
+- `src/vehicle_audio.rs`: sample/neural multi-band vehicle audio engine (`AudioClip`, `VehicleAudioBank`, `VehicleAudioFrame`, `VehicleAudioPlayer`, `compute_doppler_pitch`) with WAV stems, RPM pitch crossfade, cabin low-pass/rain, foley one-shots and procedural fallback.
 - `src/analysis.rs`: FFT, spectrum, RMS/peak/loudness report, spectrogram PNG data.
 - `src/wav.rs`: `write_wav`, `write_wav_f32`, `read_wav`, `parse_wav`.
 
@@ -49,12 +50,36 @@ generated from code at startup.
 | `SmoothedAcousticState` | `pub struct SmoothedAcousticState` | Exponential temporal smoothing helper for doorway transitions. |
 | `AcousticMixerBridge` | `pub struct AcousticMixerBridge` | Track voices and update propagation + room acoustics against an `AcousticScene` each frame. |
 | `write_wav` | `pub fn write_wav<P: AsRef<Path>>(path: P, sample_rate: u32, channels: u16, samples: &[f32]) -> io::Result<()>` | Dump interleaved samples as 16-bit PCM WAV. |
+| `write_wav_f32` | `pub fn write_wav_f32<P: AsRef<Path>>(path: P, sample_rate: u32, channels: u16, samples: &[f32]) -> io::Result<()>` | Dump interleaved samples as 32-bit float WAV. |
+| `AudioClip` | `pub struct AudioClip` | Mono/stereo interleaved `f32` PCM clip with `samples`, `channels` and `sample_rate`, safe fractional-phase sampling and WAV loading. |
+| `AudioClip::from_samples` | `pub fn from_samples(samples: Vec<f32>, sample_rate: u32) -> Self` | Build a mono clip. |
+| `AudioClip::from_interleaved` | `pub fn from_interleaved(samples: Vec<f32>, channels: u16, sample_rate: u32) -> Self` | Build a mono/stereo clip with sanitized samples. |
+| `AudioClip::from_wav_bytes` | `pub fn from_wav_bytes(bytes: &[u8]) -> Result<Self, String>` | Decode WAV bytes (PCM 8/16/24/32 or float32) into a clip. |
+| `AudioClip::from_wav_file` | `pub fn from_wav_file<P: AsRef<Path>>(path: P) -> Result<Self, String>` | Load a WAV file into a clip. |
+| `AudioClip::frame_count` | `pub fn frame_count(&self) -> usize` | Sample frames in the clip. |
+| `AudioClip::duration_s` | `pub fn duration_s(&self) -> f32` | Playback duration in seconds. |
+| `AudioClip::is_empty` | `pub fn is_empty(&self) -> bool` | True when the clip has no frames. |
+| `AudioClip::resampled_to` | `pub fn resampled_to(&self, sample_rate: u32) -> Self` | Kaiser-sinc resample into a copy at the target rate. |
+| `AudioClip::sample_loop` | `pub fn sample_loop(&self, phase: f32) -> (f32, f32)` | Cubic Hermite wrapped loop sample at fractional frame phase (mono duplicated L/R). |
+| `AudioClip::sample_oneshot` | `pub fn sample_oneshot(&self, phase: f32) -> (f32, f32)` | Cubic Hermite one-shot sample, silent outside `[0, frame_count)`. |
+| `VehicleAudioBank` | `pub struct VehicleAudioBank` | Optional WAV/neural stems (`engine_low_loop`, `engine_high_loop`, `wet_spray_loop`, `tire_screech_loop`, `cabin_rain_loop`, door/air-brake one-shots) plus RPM/pitch mapping fields. |
+| `VehicleAudioBank::empty` | `pub fn empty() -> Self` | Empty bank with neutral pitch/RPM defaults. |
+| `VehicleAudioBank::synthetic_fallback` | `pub fn synthetic_fallback(seed: u64) -> Self` | Deterministic procedural fallback stems for zero-asset use/tests. |
+| `VehicleAudioFrame` | `pub struct VehicleAudioFrame` | Per-block control frame: `rpm_norm`, `throttle_load`, `gear`, `speed_mps`, `skid_intensity`, `wetness`, `suspension_impact`, `in_cabin`, `doppler_pitch` and one-shot triggers. |
+| `VehicleAudioPlayer` | `pub struct VehicleAudioPlayer` | Allocation-free multi-band vehicle audio renderer. |
+| `VehicleAudioPlayer::new` | `pub fn new(bank: VehicleAudioBank, sample_rate: u32, seed: u64) -> Self` | Prepare the bank (resampling stems to the target rate) and DSP state. |
+| `VehicleAudioPlayer::render_block` | `pub fn render_block(&mut self, frame: &VehicleAudioFrame, out_stereo: &mut [f32])` | Render interleaved stereo from one frame: pitch-tracked equal-power engine crossfade, load low-pass/presence, spray, screech, thump, foley, cabin low-pass/bass/rain, soft clip. |
+| `VehicleAudioPlayer::sample_rate` | `pub fn sample_rate(&self) -> u32` | Player render sample rate in Hz. |
+| `VehicleAudioPlayer::phase_frame_count` | `pub fn phase_frame_count(&self) -> usize` | Suggested frames per 60 Hz control tick. |
+| `compute_doppler_pitch` | `pub fn compute_doppler_pitch(l: Vec3, listener_vel: Vec3, s: Vec3, source_vel: Vec3, speed_of_sound: f32) -> f32` | Clamped (`0.55..=1.65`) NaN-safe Doppler pitch multiplier. |
 | `analysis::report` | `pub fn report(samples: &[f32], channels: usize, sr: f32) -> Report` | Numeric sound check: peak, RMS, crest, loudness, centroid, clipping count. |
 
 ## Tests and offline tools
 
-- `nice -n 10 cargo test --release -p nocturne_audio` — all unit/integration tests pass with 0 warnings;
-  the hardware device test is ignored by default.
+- `nice -n 10 cargo test --release -p nocturne_audio` — all unit/integration tests pass with 0 warnings
+  (54 passed, 1 ignored hardware-device test); `crates/nocturne_audio/tests/vehicle_audio_tests.rs` adds
+  6 sample/neural vehicle-audio tests (WAV round-trip, RPM crossfade spectral shift, Doppler math,
+  foley triggers, determinism/NaN soft-clip and ~17.9 dB cabin high-band attenuation above 2.2 kHz).
 - `nice -n 10 cargo run --release -p nocturne_audio --example acoustics_showcase` — renders the W6-6 storm
   walk WAV, acoustic field map PNG and spectrogram walkthrough PNG into `/data/nocturne-scratch/w6-6/`, and
   prints acoustic metrics, 32-source timing and artifact paths as one JSON line.
@@ -67,7 +92,7 @@ generated from code at startup.
 
 - No audio playback in agents' tasks: use `AudioEngine::offline` and WAV analysis; the device test is ignored by default.
 - Maximum 48 real voices by default (`AudioConfig::max_real_voices`); quieter voices advance as virtual voices.
-- All sounds are synthesised in code; there is no sample-file streaming or decoding except WAV read/write for verification.
+- Spatial game sounds are synthesised in code; WAV decoding is used for verification and the `vehicle_audio` stem player, which loads optional WAV/neural loops and falls back to `VehicleAudioBank::synthetic_fallback(seed)`.
 - Music is procedural and starts disabled (`MusicDirector::set_enabled(true)` required); no externally authored tracks.
 - Acoustic geometry is first-order (direct transmission, one/two-hop portal diffraction and listener room rays);
   there is no HRTF, convolution reverb or full wave simulation.

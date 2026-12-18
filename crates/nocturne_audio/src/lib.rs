@@ -18,6 +18,7 @@ pub mod ring;
 pub mod resample; // W4-W5
 pub mod synth;
 pub mod types;
+pub mod vehicle_audio;
 pub mod voice;
 pub mod wav;
 
@@ -28,4 +29,7 @@ pub use occluder::{AcousticGeometry, AcousticHit, AcousticMaterial, AcousticPort
 pub use propagation::{AcousticSolver, DirectPropagation, PropagationConfig, RoomAcoustics, SmoothedAcousticState};
 pub use synth::bank::{SoundBank, SoundKind};
 pub use types::*;
+pub use vehicle_audio::{
+    compute_doppler_pitch, AudioClip, VehicleAudioBank, VehicleAudioFrame, VehicleAudioPlayer,
+};
 pub use wav::{read_wav, write_wav, write_wav_f32};

@@ -20,6 +20,7 @@ following/queues and small utility scoring. World queries come in as closures or
 - `src/perception/stimulus.rs`: `Stimulus`, `StimulusKind`, `StimulusLog`.
 - `src/bt/mod.rs`: `Status`, `Tick`, `Node`, `BehaviorTree`; `nodes.rs` (`seq`, `sel`, `parallel`, decorators, `Build`) and `blackboard.rs` (`BbSchema`, `Blackboard`, `Key`, `Value`).
 - `src/steering/mod.rs`: behaviours (`seek`, `flee`, `arrive`, `pursue`, `evade`, `Wander`), `predictive_avoid`, `Whiskers`, `Arbiter`, `Orca`, `Vehicle`.
+- `src/traffic.rs`: engine-generic multi-lane AI traffic (`TrafficNode`, `TrafficLane`, `TrafficNetwork`, `IntersectionSignalState`, `SignalColor`, `SignalPhase`, `TrafficVehicleSpec`, `TrafficObstacle`, `TrafficAgent`, `TrafficConfig`, `TrafficSim`) with IDM car-following, signalized grid axis groups, obstacle yielding and focus-bubble recycling.
 - `src/utility.rs`: `Curve`, `Consideration`, `Chooser`, `combine` for utility scoring.
 
 ## Entry points
@@ -55,10 +56,40 @@ following/queues and small utility scoring. World queries come in as closures or
 | `action` | `pub fn action<C: 'static>(name: &str, f: impl FnMut(&mut Tick<C>) -> Status + 'static) -> N<C>` | Leaf action node in a behaviour tree. |
 | `seek` | `pub fn seek<V: Vector>(pos: V, target: V, max_speed: f32) -> V` | Steering desired velocity toward a target (works for `Vec2` and `Vec3`). |
 | `Vehicle` | `pub struct Vehicle<V: Vector>` | Acceleration- and turn-rate-limited point mass; `step` integrates steering. |
+| `TrafficNode` | `pub struct TrafficNode` | Graph intersection/waypoint with `id`, `pos`, `is_signalized` and `is_roundabout`. |
+| `TrafficLane` | `pub struct TrafficLane` | Directed lane with `from_node`, `to_node`, `speed_limit_mps`, `width_m`, `waypoints` and `next_lanes`. |
+| `TrafficNetwork` | `pub struct TrafficNetwork` | Precomputed lane graph with cumulative arc lengths, smooth position/tangent sampling, stop-line distances and lane axes. |
+| `TrafficNetwork::from_nodes_and_lanes` | `pub fn from_nodes_and_lanes(nodes: Vec<TrafficNode>, lanes: Vec<TrafficLane>) -> Self` | Build/sanitize the network and precompute lane geometry/links. |
+| `TrafficNetwork::sample_lane` | `pub fn sample_lane(&self, lane_id: u32, dist_m: f32) -> (Vec3, Vec3)` | Smoothly sample `(position, unit tangent)` at arc distance along a lane. |
+| `TrafficNetwork::lane_length` | `pub fn lane_length(&self, lane_id: u32) -> f32` | Arc length of a lane in metres. |
+| `TrafficNetwork::stop_line_distance` | `pub fn stop_line_distance(&self, lane_id: u32) -> f32` | Stop-line distance from lane start before the end node. |
+| `TrafficNetwork::lane_axis` | `pub fn lane_axis(&self, lane_id: u32) -> u8` | Flow axis (`0` = N/S along Z, `1` = E/W along X). |
+| `TrafficNetwork::node` | `pub fn node(&self, id: u32) -> Option<&TrafficNode>` | Node lookup by id. |
+| `TrafficNetwork::lane` | `pub fn lane(&self, id: u32) -> Option<&TrafficLane>` | Lane lookup by id. |
+| `TrafficNetwork::node_count` | `pub fn node_count(&self) -> usize` | Node count. |
+| `TrafficNetwork::lane_count` | `pub fn lane_count(&self) -> usize` | Lane count. |
+| `STOP_LINE_BACKOFF_M` | `pub const STOP_LINE_BACKOFF_M: f32` | Stop-line backoff before lane end (`3.0 m`). |
+| `SignalColor` | `pub enum SignalColor` | `Green`, `Yellow`, `Red`. |
+| `SignalPhase` | `pub enum SignalPhase` | `Green`, `Yellow`, `AllRed`. |
+| `IntersectionSignalState` | `pub struct IntersectionSignalState` | `node_id`, `phase_timer_s`, `green_axis` (`0` = N/S, `1` = E/W) and `phase`. |
+| `IntersectionSignalState::color_for_dir` | `pub fn color_for_dir(&self, dir_xz: Vec2) -> SignalColor` | Lamp color for traffic travelling along `dir_xz`. |
+| `TrafficVehicleSpec` | `pub struct TrafficVehicleSpec` | Multi-class dimensions/IDM parameters: `class_id`, length/width, max speed/accel, comfortable decel, min gap, headway and wheel radius. |
+| `TrafficObstacle` | `pub struct TrafficObstacle` | Dynamic obstacle (`pos`, `vel`, `radius_m`) such as the player car / hazards for lane yielding. |
+| `TrafficAgent` | `pub struct TrafficAgent` | Live traffic actor state: id/class/color seed, lane/dist/speed/accel, pos/forward/yaw/steer/wheel spin, brake/headlights and body pitch/roll. |
+| `TrafficConfig` | `pub struct TrafficConfig` | Bubble/spawn/despawn radii, target active count and green/yellow/all-red signal durations. |
+| `TrafficSim` | `pub struct TrafficSim` | Deterministic traffic simulator: signals, IDM following, red-light stops, obstacle yielding, lane transitions and recycling. |
+| `TrafficSim::new` | `pub fn new(network: TrafficNetwork, specs: Vec<TrafficVehicleSpec>, config: TrafficConfig, seed: u64) -> Self` | Create signals and deterministic state for a network/spec set. |
+| `TrafficSim::populate_initial` | `pub fn populate_initial(&mut self, focus_pos: Vec3)` | Fill the focus bubble with safely spaced non-overlapping agents. |
+| `TrafficSim::spawn_on_lane` | `pub fn spawn_on_lane(&mut self, lane_id: u32, dist_m: f32, speed_mps: f32, class_index: usize) -> Option<usize>` | Deterministically place one extra agent on a lane. |
+| `TrafficSim::step` | `pub fn step(&mut self, dt: f32, focus_pos: Vec3, obstacles: &[TrafficObstacle], headlights_on: bool)` | Advance signals, IDM following, stops/yielding, transitions and bubble respawning. |
+| `TrafficSim::agents` | `pub fn agents(&self) -> &[TrafficAgent]` | Current agents in stable slot order. |
+| `TrafficSim::signal_state` | `pub fn signal_state(&self, node_id: u32) -> Option<&IntersectionSignalState>` | Signal state for a signalized node id. |
+| `TrafficSim::nearest_agents` | `pub fn nearest_agents(&self, pos: Vec3, max_count: usize) -> Vec<usize>` | Nearest agent slot indices sorted by horizontal distance for audio/Doppler budgeting. |
 
 ## Tests
 
-- `nice -n 10 cargo test --release -p nocturne_ai` — 61 passed, 0 failed, 2 ignored across the lib unit tests and integration suites.
+- `nice -n 10 cargo test --release -p nocturne_ai` — all unit/integration tests pass (61 pre-existing + 5 traffic tests = 66 passed, 0 failed, 2 ignored).
+- Traffic tests (`crates/nocturne_ai/tests/traffic_tests.rs`): 5 passed covering the 100-agent 3x3 km grid stress test (zero overlaps, red-light stops + green restarts, measured ~0.027 ms/step release CPU), focused signal yellow/all-red/green cycle, player-car obstacle brake-and-resume, 1.5 km focus bubble recycling and deterministic replay/nearest-agent queries.
 - Tiled navigation tests (`crates/nocturne_ai/tests/tiled_nav_tests.rs`): 7 passed covering single-tile and cross-tile detours,
   river bridge string pulling, 5x5 km streaming/eviction with cheaper road preference, unreachable island/cliff queries,
   dynamic tile rebuild rerouting, tile metadata/erosion, and determinism/performance.
@@ -76,4 +107,5 @@ following/queues and small utility scoring. World queries come in as closures or
 - Grid resolution is uniform (`cell_size` 0.5 to 1.0 m typical); 1M-cell worlds cost about 11.6 MB and 100 ms to build.
 - Behaviour tree nodes require `C: 'static`; machine AI in `kestrel_enemies` uses explicit state machines instead.
 - Perception line of sight and occlusion are closures; the crate never touches physics, render or audio directly.
-- No crowd simulation beyond ORCA/avoidance helpers; no cover graph search beyond the sample-based `find_cover`.
+- No polygon-navmesh crowd simulation beyond `TrafficSim` lane-based IDM traffic, ORCA/avoidance helpers and sample-based cover search.
+- `TrafficSim` is a lane-graph simulator (no free-roam off-road driving, no car-vs-car physics collision response beyond IDM gaps/clamps); it stays dependency-free and takes player/hazard positions as `TrafficObstacle` inputs.
