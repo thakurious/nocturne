@@ -14,6 +14,7 @@ use glam::{Vec2, Vec3};
 use nocturne_core::rng::splitmix64;
 use nocturne_core::Rng;
 pub use nocturne_world::{CellCoord, StreamLod};
+use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 /// Unique district identifier.
@@ -236,6 +237,52 @@ impl RoadTier {
             self,
             RoadTier::RingExpressway | RoadTier::ElevatedSkyway | RoadTier::ArterialBoulevard
         )
+    }
+}
+
+/// One drivable node (intersection, ramp junction or roundabout point) in a [`RoadGraph`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoadNode {
+    pub id: u32,
+    pub pos: Vec3,
+    pub is_signalized: bool,
+    pub is_roundabout: bool,
+    pub district: DistrictId,
+    /// Indices into [`RoadGraph::edges`] incident on this node.
+    pub connected_edges: Vec<u32>,
+}
+
+/// One drivable road segment between two [`RoadNode`]s.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoadEdge {
+    pub id: u32,
+    pub from: u32,
+    pub to: u32,
+    pub tier: RoadTier,
+    pub lanes_per_dir: u8,
+    pub width_m: f32,
+    pub speed_limit_kmh: f32,
+    pub length_m: f32,
+    /// Intermediate centreline points between `from` and `to` (excluding the two node positions).
+    pub waypoints: Vec<Vec3>,
+}
+
+/// Engine-generic drivable road network graph derived from a [`CityBlueprint`]'s highway and street
+/// splines, split at real geometric intersections and ramp connections.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoadGraph {
+    pub nodes: Vec<RoadNode>,
+    pub edges: Vec<RoadEdge>,
+    pub total_road_km: f32,
+}
+
+impl RoadGraph {
+    /// Number of nodes with three or more incident edges (real T / cross intersections).
+    pub fn intersection_count(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|n| n.connected_edges.len() >= 3)
+            .count()
     }
 }
 
@@ -784,8 +831,8 @@ pub fn evaluate_city_time_of_day(hour_0_to_24: f32) -> CityTimeOfDayState {
     let sun_elevation_rad = 1.18 * day_phase.sin();
     let sun_azimuth_rad = TAU * (h - 6.0) / 24.0;
 
-    // Lamps ramp up 17:45..19:30 and fade out 05:30..07:00.
-    let lamp_up = smoothstep(17.75, 19.5, h);
+    // Lamps ramp up through golden dusk into blue hour (16:54..19:06) and fade out 05:30..07:00.
+    let lamp_up = smoothstep(16.5, 18.8, h);
     let lamp_down = 1.0 - smoothstep(5.5, 7.0, h);
     let streetlamp_intensity = lamp_up.max(lamp_down).clamp(0.0, 1.0);
 
@@ -844,6 +891,8 @@ pub struct CityBlueprint {
     pub origin_xz: [f32; 2],
     pub districts: Vec<DistrictDef>,
     pub highways: Vec<HighwaySpline>,
+    /// Surface internal streets, embankment boulevards, roundabouts and highway ramps.
+    pub streets: Vec<HighwaySpline>,
     pub rails: Vec<RailSpline>,
     pub waterways: Vec<WaterwaySpline>,
     caches: Caches,
@@ -854,12 +903,15 @@ struct Caches {
     exclusion_roads: Vec<ExclusionSeg>,
     exclusion_rails: Vec<ExclusionSeg>,
     exclusion_water: Vec<ExclusionSeg>,
+    exclusion_grid: BTreeMap<(i32, i32), Vec<ExclusionSeg>>,
     water_segs: Vec<WaterCacheSeg>,
     road_samples: Vec<Vec<SplineSample>>,
+    street_samples: Vec<Vec<SplineSample>>,
     rail_samples: Vec<Vec<SplineSample>>,
     water_samples: Vec<Vec<WaterwaySample>>,
     road_pillars: Vec<Vec<Vec3>>,
     rail_pillars: Vec<Vec<Vec3>>,
+    street_chunks: BTreeMap<CellCoord, Vec<RoadChunk>>,
     bridges: Vec<BridgeCrossing>,
 }
 
@@ -868,6 +920,7 @@ struct ExclusionSeg {
     a: Vec2,
     b: Vec2,
     half_width: f32,
+    circle: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -892,10 +945,12 @@ struct LocalLayout {
     blocks_z: [(f32, f32); 2],
 }
 
-const ROAD_BUILDING_CLEARANCE: f32 = 3.5;
+const ROAD_BUILDING_CLEARANCE: f32 = 1.8;
 const RAIL_BUILDING_CLEARANCE: f32 = 3.5;
 const WATER_BUILDING_CLEARANCE: f32 = 4.5;
 const SAMPLE_STEP_M: f32 = 6.0;
+const EXCLUSION_BUCKET_M: f32 = 80.0;
+const EXCLUSION_RADIUS_PAD: f32 = 56.0;
 
 impl CityBlueprint {
     /// Construct a blueprint and precompute spline samples, exclusion corridors and automatic
@@ -923,7 +978,15 @@ impl CityBlueprint {
         } else {
             [-size_m * 0.5, -size_m * 0.5]
         };
-        let caches = build_caches(&highways, &rails, &waterways);
+        let caches = build_caches(
+            size_m,
+            cell_size_m,
+            origin_xz,
+            &highways,
+            &[],
+            &rails,
+            &waterways,
+        );
         Self {
             seed,
             name: name.into(),
@@ -932,10 +995,18 @@ impl CityBlueprint {
             origin_xz,
             districts,
             highways,
+            streets: Vec::new(),
             rails,
             waterways,
             caches,
         }
+    }
+
+    /// Attach an explicit network of internal streets / ramps to this blueprint and rebuild caches.
+    pub fn with_streets(mut self, streets: Vec<HighwaySpline>) -> Self {
+        self.streets = streets;
+        self.rebuild_caches();
+        self
     }
 
     /// Construct a centred blueprint covering `[-size/2, +size/2]` in X and Z.
@@ -967,7 +1038,15 @@ impl CityBlueprint {
     /// Recompute cached spline samples, exclusions and bridge crossings after mutating public
     /// blueprint data.
     pub fn rebuild_caches(&mut self) {
-        self.caches = build_caches(&self.highways, &self.rails, &self.waterways);
+        self.caches = build_caches(
+            self.size_m,
+            self.cell_size_m,
+            self.origin_xz,
+            &self.highways,
+            &self.streets,
+            &self.rails,
+            &self.waterways,
+        );
     }
 
     /// Grid dimensions `(nx, nz)`.
@@ -1168,10 +1247,21 @@ impl CityBlueprint {
 
                 let w_range = sanitize_pair(district.parcel_width_range, 16.0, 36.0);
                 let d_range = sanitize_pair(district.parcel_depth_range, 14.0, 32.0);
-                let max_w = (block_w - 4.0).max(4.0);
-                let max_d = (block_d - 4.0).max(4.0);
-                let world_w = rng_build.range(w_range[0], w_range[1]).clamp(4.0, max_w);
-                let world_d = rng_build.range(d_range[0], d_range[1]).clamp(4.0, max_d);
+                let fill = match district.kind {
+                    DistrictKind::CorpCore => 0.80,
+                    DistrictKind::NeonMarket => 0.82,
+                    DistrictKind::TransitPlaza => 0.72,
+                    DistrictKind::HarborCanal => 0.78,
+                    DistrictKind::Megadocks => 0.82,
+                    DistrictKind::TheStacks => 0.82,
+                    DistrictKind::CliffSkyway => 0.78,
+                    DistrictKind::Custom(_) => 0.70,
+                };
+                let aspect_w = ((w_range[0] + w_range[1]) / (d_range[0] + d_range[1]).max(1.0)).clamp(0.80, 1.25);
+                let max_w = (block_w * fill * aspect_w).clamp(4.0, block_w * 0.84);
+                let max_d = (block_d * fill / aspect_w).clamp(4.0, block_d * 0.84);
+                let world_w = rng_build.range(max_w * 0.72, max_w).clamp(4.0, max_w);
+                let world_d = rng_build.range(max_d * 0.72, max_d).clamp(4.0, max_d);
                 let rotate = rng_build.chance(0.25);
                 let yaw_roll = rng_build.f32();
                 let yaw = if rotate {
@@ -1188,8 +1278,8 @@ impl CityBlueprint {
                 };
                 let slack_x = ((block_w - world_w) * 0.5).max(0.0);
                 let slack_z = ((block_d - world_d) * 0.5).max(0.0);
-                let cx = 0.5 * (bx0 + bx1) + rng_build.range(-0.6 * slack_x, 0.6 * slack_x);
-                let cz = 0.5 * (bz0 + bz1) + rng_build.range(-0.6 * slack_z, 0.6 * slack_z);
+                let cx = 0.5 * (bx0 + bx1) + rng_build.range(-0.12 * slack_x, 0.12 * slack_x);
+                let cz = 0.5 * (bz0 + bz1) + rng_build.range(-0.12 * slack_z, 0.12 * slack_z);
 
                 let weather = sanitize_pair(district.weathering_range, 0.1, 0.8);
                 let weathering = rng_build.range(weather[0], weather[1]).clamp(0.0, 1.0);
@@ -1202,8 +1292,9 @@ impl CityBlueprint {
                 let emissive_dusk_offset_hr =
                     (rng_build.range(-0.75, 1.25) + phase_bias).clamp(-1.2, 1.8);
 
-                let radius = 0.5 * (world_w * world_w + world_d * world_d).sqrt();
-                let blocked = self.point_blocked(cx, cz, radius);
+                let radius = 0.5 * (local_w * local_w + local_d * local_d).sqrt();
+                let blocked = self.external_circle_blocked(cx, cz, radius)
+                    || self.street_footprint_blocked(cx, cz, local_w * 0.5, local_d * 0.5, yaw);
                 if !blocked {
                     all_buildings.push(ParcelBuilding {
                         building_id: make_building_id(self.seed, cell, block_idx),
@@ -1300,8 +1391,18 @@ impl CityBlueprint {
                 .collect();
         }
 
-        if lod == CellLod::Near {
-            add_local_street_chunks(&mut road_chunks, cell, &layout);
+        if lod != CellLod::Far {
+            if self.streets.is_empty() {
+                if lod == CellLod::Near {
+                    add_local_street_chunks(&mut road_chunks, cell, &layout);
+                }
+            } else if let Some(chunks) = self.caches.street_chunks.get(&cell) {
+                for c in chunks {
+                    if lod == CellLod::Near || c.tier.is_major() {
+                        road_chunks.push(c.clone());
+                    }
+                }
+            }
         }
 
         let prop_slots = if lod == CellLod::Near {
@@ -1337,6 +1438,7 @@ impl CityBlueprint {
         let highways = cyberpunk_highways();
         let rails = cyberpunk_rails();
         let waterways = cyberpunk_waterways();
+        let streets = cyberpunk_streets(&districts, &highways, &waterways);
         Self::new(
             seed,
             "Cyberpunk Metropolis 3km",
@@ -1347,10 +1449,28 @@ impl CityBlueprint {
             rails,
             waterways,
         )
+        .with_streets(streets)
     }
 
     fn point_blocked(&self, x: f32, z: f32, radius: f32) -> bool {
+        if !x.is_finite() || !z.is_finite() || !radius.is_finite() {
+            return true;
+        }
         let p = Vec2::new(x, z);
+        if radius <= EXCLUSION_RADIUS_PAD {
+            let key = (
+                (x / EXCLUSION_BUCKET_M).floor() as i32,
+                (z / EXCLUSION_BUCKET_M).floor() as i32,
+            );
+            if let Some(bucket) = self.caches.exclusion_grid.get(&key) {
+                for seg in bucket {
+                    if point_segment_distance(p, seg.a, seg.b) <= radius + seg.half_width {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
         for seg in &self.caches.exclusion_roads {
             if point_segment_distance(p, seg.a, seg.b) <= radius + seg.half_width {
                 return true;
@@ -1369,6 +1489,65 @@ impl CityBlueprint {
         false
     }
 
+    fn external_circle_blocked(&self, x: f32, z: f32, radius: f32) -> bool {
+        let p = Vec2::new(x, z);
+        if radius <= EXCLUSION_RADIUS_PAD {
+            let key = (
+                (x / EXCLUSION_BUCKET_M).floor() as i32,
+                (z / EXCLUSION_BUCKET_M).floor() as i32,
+            );
+            if let Some(bucket) = self.caches.exclusion_grid.get(&key) {
+                for seg in bucket {
+                    if seg.circle && point_segment_distance(p, seg.a, seg.b) <= radius + seg.half_width {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        for seg in self
+            .caches
+            .exclusion_roads
+            .iter()
+            .chain(self.caches.exclusion_rails.iter())
+            .chain(self.caches.exclusion_water.iter())
+        {
+            if seg.circle && point_segment_distance(p, seg.a, seg.b) <= radius + seg.half_width {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn street_footprint_blocked(&self, cx: f32, cz: f32, hx: f32, hz: f32, yaw: f32) -> bool {
+        let radius = (hx * hx + hz * hz).sqrt();
+        if radius > EXCLUSION_RADIUS_PAD {
+            for seg in &self.caches.exclusion_roads {
+                if !seg.circle && segment_hits_oriented_box(seg.a, seg.b, cx, cz, hx, hz, yaw, seg.half_width) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        let key = (
+            (cx / EXCLUSION_BUCKET_M).floor() as i32,
+            (cz / EXCLUSION_BUCKET_M).floor() as i32,
+        );
+        if let Some(bucket) = self.caches.exclusion_grid.get(&key) {
+            for seg in bucket {
+                if !seg.circle && segment_hits_oriented_box(seg.a, seg.b, cx, cz, hx, hz, yaw, seg.half_width) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Build the drivable [`RoadGraph`] for this blueprint from its highways and internal streets.
+    pub fn road_graph(&self) -> RoadGraph {
+        build_road_graph(self)
+    }
+
     fn link_skybridges(&self, buildings: &mut [ParcelBuilding]) {
         let n = buildings.len();
         if n < 2 {
@@ -1376,7 +1555,7 @@ impl CityBlueprint {
         }
         for i in 0..n {
             let want = matches!(buildings[i].massing, MassingArchetype::TwinSkybridge)
-                || (i + buildings[i].building_id as usize) % 3 == 0;
+                || (i + buildings[i].building_id as usize) % 2 == 0;
             if !want || buildings[i].height_m < 24.0 || buildings[i].has_skybridge_to.is_some() {
                 continue;
             }
@@ -1388,7 +1567,7 @@ impl CityBlueprint {
                 let dx = buildings[j].center_xz[0] - buildings[i].center_xz[0];
                 let dz = buildings[j].center_xz[1] - buildings[i].center_xz[1];
                 let d2 = dx * dx + dz * dz;
-                if d2 >= 36.0 && d2 <= 62.0 * 62.0 {
+                if d2 >= 36.0 && d2 <= 92.0 * 92.0 {
                     let d = d2.sqrt();
                     if best.map_or(true, |(bj, bd)| d < bd || (d == bd && j < bj)) {
                         best = Some((j, d));
@@ -1413,27 +1592,59 @@ impl CityBlueprint {
         let center_x = 0.5 * (min_x + max_x);
         let center_z = 0.5 * (min_z + max_z);
         let cw = self.cell_size_m;
-        let margin = (cw * 0.04).clamp(2.0, 8.0);
-        let corridor_h_w = (cw * 0.056).clamp(4.0, 9.0);
-        let alley_hash = splitmix64(
-            self.seed
-                ^ ((cell.x as u32 as u64) << 32)
-                ^ (cell.z as u32 as u64)
-                ^ (kind_tag(kind) << 8)
-                ^ 0x5EED_A11E,
-        );
-        let roll = ((alley_hash >> 40) as f32) / 16_777_216.0;
-        let vertical_alley = match kind {
-            DistrictKind::TheStacks
-            | DistrictKind::NeonMarket
-            | DistrictKind::HarborCanal => roll < 0.60,
-            _ => roll < 0.15,
-        };
-        let corridor_v_w = if vertical_alley {
-            (cw * 0.036).clamp(3.0, 6.0)
-        } else {
-            (cw * 0.048).clamp(3.5, 8.0)
-        };
+        let margin = (cw * 0.018).clamp(1.5, 4.0);
+        let mut corridor_h_w = (cw * 0.056).clamp(4.0, 9.0);
+        let mut vertical_alley = false;
+        let mut corridor_v_w = (cw * 0.048).clamp(3.5, 8.0);
+        let mut grid_streets_found = false;
+        if !self.streets.is_empty() {
+            if let Some(chunks) = self.caches.street_chunks.get(&cell) {
+                let mut h_w = None;
+                let mut v_w = None;
+                let mut v_alley = false;
+                for c in chunks {
+                    if c.spline_id < 100_000 || c.spline_id >= 200_000 {
+                        continue;
+                    }
+                    let (Some(a), Some(b)) = (c.centerline.first(), c.centerline.last()) else {
+                        continue;
+                    };
+                    if (b.x - a.x).abs() >= (b.z - a.z).abs() {
+                        h_w = Some(c.deck_width_m.max(3.0));
+                    } else {
+                        v_w = Some(c.deck_width_m.max(3.0));
+                        v_alley = c.tier == RoadTier::ServiceAlley;
+                    }
+                }
+                if h_w.is_some() || v_w.is_some() {
+                    corridor_h_w = h_w.unwrap_or(corridor_h_w);
+                    corridor_v_w = v_w.unwrap_or(corridor_v_w);
+                    vertical_alley = v_alley;
+                    grid_streets_found = true;
+                }
+            }
+        }
+        if !grid_streets_found {
+            let alley_hash = splitmix64(
+                self.seed
+                    ^ ((cell.x as u32 as u64) << 32)
+                    ^ (cell.z as u32 as u64)
+                    ^ (kind_tag(kind) << 8)
+                    ^ 0x5EED_A11E,
+            );
+            let roll = ((alley_hash >> 40) as f32) / 16_777_216.0;
+            vertical_alley = match kind {
+                DistrictKind::TheStacks
+                | DistrictKind::NeonMarket
+                | DistrictKind::HarborCanal => roll < 0.60,
+                _ => roll < 0.15,
+            };
+            corridor_v_w = if vertical_alley {
+                (cw * 0.036).clamp(3.0, 6.0)
+            } else {
+                (cw * 0.048).clamp(3.5, 8.0)
+            };
+        }
         let inner_min_x = min_x + margin;
         let inner_max_x = max_x - margin;
         let inner_min_z = min_z + margin;
@@ -1939,7 +2150,7 @@ impl CityBlueprint {
             dist += (dx * dx + dz * dz).sqrt();
             prev = s.pos;
             if let Some(id) = self.district_id_at(s.pos.x, s.pos.z) {
-                if current_id.map_or(true, |c| c != id) && dist >= 40.0 {
+                if current_id.map_or(true, |c| c != id) && dist >= 120.0 {
                     let name = self
                         .district_by_id(id)
                         .map(|d| d.name.to_uppercase())
@@ -1956,7 +2167,11 @@ impl CityBlueprint {
 }
 
 fn build_caches(
+    size_m: f32,
+    cell_size_m: f32,
+    origin_xz: [f32; 2],
     highways: &[HighwaySpline],
+    streets: &[HighwaySpline],
     rails: &[RailSpline],
     waterways: &[WaterwaySpline],
 ) -> Caches {
@@ -1969,11 +2184,77 @@ fn build_caches(
                 a: Vec2::new(w[0].pos.x, w[0].pos.z),
                 b: Vec2::new(w[1].pos.x, w[1].pos.z),
                 half_width: width * 0.5 + ROAD_BUILDING_CLEARANCE,
+                circle: true,
             });
         }
         let pillars = pillars_from_samples(&samples, 28.0);
         caches.road_samples.push(samples);
         caches.road_pillars.push(pillars);
+    }
+    let nx = (size_m / cell_size_m).ceil().max(1.0) as i32;
+    let nz = nx;
+    for street in streets {
+        let mut samples = street.sample_uniform(SAMPLE_STEP_M);
+        if street.closed_loop && samples.len() >= 2 {
+            let first = samples[0];
+            samples.push(first);
+        }
+        for w in samples.windows(2) {
+            let width = 0.5 * (w[0].width_m + w[1].width_m);
+            caches.exclusion_roads.push(ExclusionSeg {
+                a: Vec2::new(w[0].pos.x, w[0].pos.z),
+                b: Vec2::new(w[1].pos.x, w[1].pos.z),
+                half_width: width * 0.5 + ROAD_BUILDING_CLEARANCE,
+                circle: false,
+            });
+        }
+        let pillars = pillars_from_samples(&samples, 28.0);
+        if !samples.is_empty() {
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_z = f32::INFINITY;
+            let mut max_z = f32::NEG_INFINITY;
+            for s in &samples {
+                min_x = min_x.min(s.pos.x);
+                max_x = max_x.max(s.pos.x);
+                min_z = min_z.min(s.pos.z);
+                max_z = max_z.max(s.pos.z);
+            }
+            let cx0 = ((min_x - origin_xz[0]) / cell_size_m).floor() as i32 - 1;
+            let cx1 = ((max_x - origin_xz[0]) / cell_size_m).floor() as i32 + 1;
+            let cz0 = ((min_z - origin_xz[1]) / cell_size_m).floor() as i32 - 1;
+            let cz1 = ((max_z - origin_xz[1]) / cell_size_m).floor() as i32 + 1;
+            for cz in cz0.max(0)..=cz1.min(nz - 1) {
+                for cx in cx0.max(0)..=cx1.min(nx - 1) {
+                    let cmin = [
+                        origin_xz[0] + cx as f32 * cell_size_m,
+                        origin_xz[1] + cz as f32 * cell_size_m,
+                    ];
+                    let cmax = [cmin[0] + cell_size_m, cmin[1] + cell_size_m];
+                    let mut tmp = Vec::new();
+                    append_chunks(
+                        &mut tmp,
+                        street.id,
+                        &street.name,
+                        street.tier,
+                        street.lanes_per_dir,
+                        false,
+                        &samples,
+                        &pillars,
+                        cmin,
+                        cmax,
+                    );
+                    if !tmp.is_empty() {
+                        caches
+                            .street_chunks
+                            .entry(CellCoord::new(cx, cz))
+                            .or_default()
+                            .extend(tmp);
+                    }
+                }
+            }
+        }
+        caches.street_samples.push(samples);
     }
     for rail in rails {
         let samples = rail.sample_uniform(SAMPLE_STEP_M);
@@ -1982,6 +2263,7 @@ fn build_caches(
                 a: Vec2::new(w[0].pos.x, w[0].pos.z),
                 b: Vec2::new(w[1].pos.x, w[1].pos.z),
                 half_width: 1.8 + RAIL_BUILDING_CLEARANCE,
+                circle: true,
             });
         }
         let pillars = pillars_from_samples(&samples, 26.0);
@@ -1998,6 +2280,7 @@ fn build_caches(
                 a,
                 b,
                 half_width: width * 0.5 + WATER_BUILDING_CLEARANCE,
+                circle: true,
             });
             caches.water_segs.push(WaterCacheSeg { a, b, width });
         }
@@ -2015,7 +2298,38 @@ fn build_caches(
             .then_with(|| a.pos.z.total_cmp(&b.pos.z))
             .then_with(|| bridge_kind_rank(a.kind).cmp(&bridge_kind_rank(b.kind)))
     });
+    for seg in caches
+        .exclusion_roads
+        .iter()
+        .chain(caches.exclusion_rails.iter())
+        .chain(caches.exclusion_water.iter())
+    {
+        insert_exclusion_grid(&mut caches.exclusion_grid, *seg);
+    }
     caches
+}
+
+fn insert_exclusion_grid(
+    grid: &mut BTreeMap<(i32, i32), Vec<ExclusionSeg>>,
+    seg: ExclusionSeg,
+) {
+    let pad = seg.half_width + EXCLUSION_RADIUS_PAD;
+    let x0 = seg.a.x.min(seg.b.x) - pad;
+    let x1 = seg.a.x.max(seg.b.x) + pad;
+    let z0 = seg.a.y.min(seg.b.y) - pad;
+    let z1 = seg.a.y.max(seg.b.y) + pad;
+    let ix0 = (x0 / EXCLUSION_BUCKET_M).floor() as i32;
+    let ix1 = (x1 / EXCLUSION_BUCKET_M).floor() as i32;
+    let iz0 = (z0 / EXCLUSION_BUCKET_M).floor() as i32;
+    let iz1 = (z1 / EXCLUSION_BUCKET_M).floor() as i32;
+    if (ix1 - ix0).abs() > 256 || (iz1 - iz0).abs() > 256 {
+        return;
+    }
+    for iz in iz0..=iz1 {
+        for ix in ix0..=ix1 {
+            grid.entry((ix, iz)).or_default().push(seg);
+        }
+    }
 }
 
 fn add_local_street_chunks(
@@ -2541,6 +2855,49 @@ fn segment_intersection_2d(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> Option<(Vec2, 
     }
 }
 
+fn clip_aabb_axis(p: f32, d: f32, min: f32, max: f32, t0: &mut f32, t1: &mut f32) -> bool {
+    if d.abs() < 1.0e-8 {
+        return p >= min && p <= max;
+    }
+    let mut ta = (min - p) / d;
+    let mut tb = (max - p) / d;
+    if ta > tb {
+        std::mem::swap(&mut ta, &mut tb);
+    }
+    *t0 = t0.max(ta);
+    *t1 = t1.min(tb);
+    *t0 <= *t1
+}
+
+/// Whether capsule of radius `pad` around segment `a..b` intersects the oriented box centred at
+/// `(cx, cz)` with local half extents `(hx, hz)` rotated by `yaw`.
+fn segment_hits_oriented_box(a: Vec2, b: Vec2, cx: f32, cz: f32, hx: f32, hz: f32, yaw: f32, pad: f32) -> bool {
+    let (s, c) = yaw.sin_cos();
+    let to_local = |p: Vec2| -> Vec2 {
+        let dx = p.x - cx;
+        let dz = p.y - cz;
+        Vec2::new(dx * c - dz * s, dx * s + dz * c)
+    };
+    let la = to_local(a);
+    let lb = to_local(b);
+    let lx = hx + pad;
+    let lz = hz + pad;
+    if la.x.max(lb.x) < -lx
+        || la.x.min(lb.x) > lx
+        || la.y.max(lb.y) < -lz
+        || la.y.min(lb.y) > lz
+    {
+        return false;
+    }
+    let d = lb - la;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    if !clip_aabb_axis(la.x, d.x, -lx, lx, &mut t0, &mut t1) {
+        return false;
+    }
+    clip_aabb_axis(la.y, d.y, -lz, lz, &mut t0, &mut t1)
+}
+
 fn point_segment_distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {
     let ab = b - a;
     let len2 = ab.length_squared();
@@ -2616,7 +2973,9 @@ fn segment_indices(n: usize, closed: bool, t: f32) -> (usize, usize, f32) {
         let s = t * (n - 1) as f32;
         let floor = s.floor();
         let i = (floor as isize).clamp(0, (n - 2) as isize) as usize;
-        let u = (s - floor).clamp(0.0, 1.0);
+        // At t = 1 `floor` is n - 1 and clamped `i` is n - 2, so derive u from the clamped
+        // segment index to land exactly on the last waypoint (ramps reach the ground target).
+        let u = (s - i as f32).clamp(0.0, 1.0);
         (i, i + 1, u)
     }
 }
@@ -3178,15 +3537,15 @@ fn cyberpunk_rails() -> Vec<RailSpline> {
                 Vec3::new(520.0, 11.0, -1120.0),
                 Vec3::new(980.0, 13.0, -700.0),
                 Vec3::new(1040.0, 11.0, -150.0),
-                Vec3::new(820.0, 10.0, 280.0),
-                Vec3::new(300.0, 9.0, 420.0),
-                Vec3::new(-250.0, 9.0, 480.0),
-                Vec3::new(-750.0, 10.0, 260.0),
+                Vec3::new(820.0, 10.0, 270.0),
+                Vec3::new(170.0, 9.0, 262.0),
+                Vec3::new(-265.0, 8.0, 262.0),
+                Vec3::new(-745.0, 10.0, 245.0),
                 Vec3::new(-1000.0, 11.0, -120.0),
             ],
             station_ts: vec![
                 (0.12, "Corp Core Central".into()),
-                (0.52, "Transit Plaza Interchange".into()),
+                (0.66, "Transit Plaza Interchange".into()),
             ],
         },
         RailSpline {
@@ -3233,6 +3592,864 @@ fn cyberpunk_waterways() -> Vec<WaterwaySpline> {
             (Vec3::new(700.0, -1.8, 1500.0), 30.0),
         ],
     }]
+}
+
+const WATER_STREET_KEEP_M: f32 = 12.0;
+
+fn district_kind_at(districts: &[DistrictDef], x: f32, z: f32) -> DistrictKind {
+    for d in districts {
+        if d.contains_xz(x, z) {
+            return d.kind;
+        }
+    }
+    DistrictKind::Custom(0)
+}
+
+fn grid_street_profile(
+    kind: DistrictKind,
+    cx: i32,
+    cz: i32,
+    horizontal: bool,
+) -> (RoadTier, u8, f32, f32) {
+    let even = if horizontal { cz % 2 == 0 } else { cx % 2 == 0 };
+    match kind {
+        DistrictKind::CorpCore => {
+            if even {
+                (RoadTier::ArterialBoulevard, 2, 18.0, 55.0)
+            } else {
+                (RoadTier::LocalStreet, 1, 11.5, 40.0)
+            }
+        }
+        DistrictKind::NeonMarket => {
+            if horizontal && !even {
+                (RoadTier::ServiceAlley, 1, 5.6, 20.0)
+            } else {
+                (RoadTier::LocalStreet, 1, 9.0, 35.0)
+            }
+        }
+        DistrictKind::TransitPlaza => (RoadTier::LocalStreet, 1, 10.5, 38.0),
+        DistrictKind::HarborCanal => (RoadTier::LocalStreet, 1, 10.0, 36.0),
+        DistrictKind::Megadocks => {
+            if even {
+                (RoadTier::ArterialBoulevard, 2, 18.0, 55.0)
+            } else {
+                (RoadTier::ArterialBoulevard, 2, 14.0, 50.0)
+            }
+        }
+        DistrictKind::TheStacks => {
+            if horizontal && !even {
+                (RoadTier::LocalStreet, 1, 10.0, 35.0)
+            } else {
+                (RoadTier::ArterialBoulevard, 2, 13.0, 45.0)
+            }
+        }
+        DistrictKind::CliffSkyway => (RoadTier::LocalStreet, 1, 11.0, 42.0),
+        DistrictKind::Custom(_) => (RoadTier::LocalStreet, 1, 9.0, 35.0),
+    }
+}
+
+fn water_blocks_point(p: Vec2, water_segs: &[(Vec2, Vec2, f32)], margin: f32) -> bool {
+    for &(a, b, half_w) in water_segs {
+        if point_segment_distance(p, a, b) <= half_w + margin {
+            return true;
+        }
+    }
+    false
+}
+
+fn grid_street_runs(
+    a: Vec2,
+    b: Vec2,
+    water_segs: &[(Vec2, Vec2, f32)],
+    margin: f32,
+) -> Vec<(Vec2, Vec2)> {
+    let len = (b - a).length();
+    if !len.is_finite() || len < 18.0 {
+        return Vec::new();
+    }
+    let steps = ((len / 2.0).ceil().max(1.0) as usize).min(4096);
+    let mut runs = Vec::new();
+    let mut run_start: Option<Vec2> = None;
+    let mut prev_clear = false;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let p = a.lerp(b, t);
+        let blocked = water_blocks_point(p, water_segs, margin);
+        if !blocked {
+            if !prev_clear {
+                run_start = Some(p);
+            }
+            prev_clear = true;
+        } else {
+            if prev_clear {
+                if let Some(s) = run_start.take() {
+                    let end = a.lerp(b, (i as f32 - 1.0) / steps as f32);
+                    if (end - s).length() >= 24.0 {
+                        runs.push((s, end));
+                    }
+                }
+            }
+            prev_clear = false;
+        }
+    }
+    if prev_clear {
+        if let Some(s) = run_start.take() {
+            if (b - s).length() >= 24.0 {
+                runs.push((s, b));
+            }
+        }
+    }
+    runs
+}
+
+fn nearest_grid_intersection(
+    p: Vec2,
+    min_dist: f32,
+    max_dist: f32,
+    avoid_roundabout: bool,
+) -> Option<Vec2> {
+    let mut best: Option<(f32, Vec2)> = None;
+    for cz in 0..24 {
+        for cx in 0..24 {
+            let x = -1500.0 + (cx as f32 + 0.5) * 125.0;
+            let z = -1500.0 + (cz as f32 + 0.5) * 125.0;
+            if x.abs() > 1400.0 || z.abs() > 1400.0 {
+                continue;
+            }
+            let q = Vec2::new(x, z);
+            if avoid_roundabout && q.length() < 90.0 {
+                continue;
+            }
+            let d = (q - p).length();
+            if d < min_dist || d > max_dist {
+                continue;
+            }
+            if best.map_or(true, |(bd, _)| d < bd) {
+                best = Some((d, q));
+            }
+        }
+    }
+    best.map(|(_, q)| q)
+}
+
+fn cyberpunk_streets(
+    districts: &[DistrictDef],
+    highways: &[HighwaySpline],
+    waterways: &[WaterwaySpline],
+) -> Vec<HighwaySpline> {
+    let mut out: Vec<HighwaySpline> = Vec::new();
+    let mut next_grid_id: u32 = 100_000;
+    let mut next_special_id: u32 = 50_000;
+    let mut next_ramp_id: u32 = 60_000;
+
+    // Water exclusion corridor segments for clipping ground grid streets at the canal banks.
+    let mut water_segs: Vec<(Vec2, Vec2, f32)> = Vec::new();
+    for w in waterways {
+        let samples = w.sample_uniform(10.0);
+        for pair in samples.windows(2) {
+            let a = Vec2::new(pair[0].pos.x, pair[0].pos.z);
+            let b = Vec2::new(pair[1].pos.x, pair[1].pos.z);
+            let half_w = 0.5 * (pair[0].width_m + pair[1].width_m);
+            water_segs.push((a, b, half_w));
+        }
+    }
+
+    // Per-cell 125 m grid streets: continuous across cell boundaries and tailored per district.
+    let cell_m = 125.0f32;
+    let origin = -1500.0f32;
+    for cz in 0..24 {
+        for cx in 0..24 {
+            let center_x = origin + (cx as f32 + 0.5) * cell_m;
+            let center_z = origin + (cz as f32 + 0.5) * cell_m;
+            let kind = district_kind_at(districts, center_x, center_z);
+            let min_x = origin + cx as f32 * cell_m;
+            let max_x = min_x + cell_m;
+            let min_z = origin + cz as f32 * cell_m;
+            let max_z = min_z + cell_m;
+
+            let (h_tier, h_lanes, h_width, h_speed) =
+                grid_street_profile(kind, cx, cz, true);
+            for (a, b) in grid_street_runs(
+                Vec2::new(min_x, center_z),
+                Vec2::new(max_x, center_z),
+                &water_segs,
+                WATER_STREET_KEEP_M,
+            ) {
+                let name = match h_tier {
+                    RoadTier::ArterialBoulevard => "District Avenue",
+                    RoadTier::ServiceAlley => "Service Alley",
+                    _ => "District Cross Street",
+                };
+                out.push(HighwaySpline {
+                    id: next_grid_id,
+                    name: format!("{name} {},{}", cx, cz),
+                    tier: h_tier,
+                    lanes_per_dir: h_lanes,
+                    closed_loop: false,
+                    elevated_clearance_m: 0.0,
+                    waypoints: vec![
+                        wp(a.x, a.y, 0.0, h_width, 0.0, h_speed),
+                        wp(b.x, b.y, 0.0, h_width, 0.0, h_speed),
+                    ],
+                });
+                next_grid_id += 1;
+            }
+
+            let (v_tier, v_lanes, v_width, v_speed) =
+                grid_street_profile(kind, cx, cz, false);
+            for (a, b) in grid_street_runs(
+                Vec2::new(center_x, min_z),
+                Vec2::new(center_x, max_z),
+                &water_segs,
+                WATER_STREET_KEEP_M,
+            ) {
+                let name = match v_tier {
+                    RoadTier::ArterialBoulevard => "District Avenue",
+                    RoadTier::ServiceAlley => "Service Alley",
+                    _ => "District Cross Street",
+                };
+                out.push(HighwaySpline {
+                    id: next_grid_id,
+                    name: format!("{name} {},{} V", cx, cz),
+                    tier: v_tier,
+                    lanes_per_dir: v_lanes,
+                    closed_loop: false,
+                    elevated_clearance_m: 0.0,
+                    waypoints: vec![
+                        wp(a.x, a.y, 0.0, v_width, 0.0, v_speed),
+                        wp(b.x, b.y, 0.0, v_width, 0.0, v_speed),
+                    ],
+                });
+                next_grid_id += 1;
+            }
+        }
+    }
+
+    // Continuous North & South canal embankment boulevards following both banks.
+    for w in waterways.iter() {
+        let samples = w.sample_uniform(22.0);
+        if samples.len() < 2 {
+            continue;
+        }
+        for (side_idx, side) in [-1.0f32, 1.0f32].into_iter().enumerate() {
+            let mut wps = Vec::new();
+            for s in &samples {
+                let off = s.width_m * 0.5 + WATER_STREET_KEEP_M;
+                let px = (s.pos.x + s.right_xz[0] * side * off).clamp(-1485.0, 1485.0);
+                let pz = (s.pos.z + s.right_xz[1] * side * off).clamp(-1485.0, 1485.0);
+                wps.push(wp(px, pz, 0.0, 12.0, 0.0, 45.0));
+            }
+            out.push(HighwaySpline {
+                id: next_special_id,
+                name: if side_idx == 0 {
+                    format!("South Embankment Boulevard {}", w.id)
+                } else {
+                    format!("North Embankment Boulevard {}", w.id)
+                },
+                tier: RoadTier::ArterialBoulevard,
+                lanes_per_dir: 1,
+                closed_loop: false,
+                elevated_clearance_m: 0.0,
+                waypoints: wps,
+            });
+            next_special_id += 1;
+        }
+    }
+
+    // Megadocks freight dockyard perimeter loop (north of the canal channel).
+    if let Some(docks) = districts
+        .iter()
+        .find(|d| d.kind == DistrictKind::Megadocks)
+    {
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_z = f32::INFINITY;
+        let mut max_z = f32::NEG_INFINITY;
+        for p in &docks.polygon_xz {
+            min_x = min_x.min(p[0]);
+            max_x = max_x.max(p[0]);
+            min_z = min_z.min(p[1]);
+            max_z = max_z.max(p[1]);
+        }
+        if min_x.is_finite() && max_x > min_x + 250.0 {
+            let x0 = min_x + 75.0;
+            let x1 = max_x - 75.0;
+            let z0 = min_z + 70.0;
+            let z1 = (min_z + 720.0).min(max_z - 130.0);
+            let loop_pts = [
+                (x0, z0),
+                (0.5 * (x0 + x1), z0 - 12.0),
+                (x1, z0),
+                (x1 + 10.0, 0.5 * (z0 + z1)),
+                (x1, z1),
+                (0.5 * (x0 + x1), z1 + 12.0),
+                (x0, z1),
+                (x0 - 10.0, 0.5 * (z0 + z1)),
+            ];
+            let wps = loop_pts
+                .iter()
+                .map(|&(x, z)| wp(x.clamp(-1485.0, 1485.0), z.clamp(-1485.0, 1485.0), 0.0, 15.0, 0.0, 50.0))
+                .collect();
+            out.push(HighwaySpline {
+                id: next_special_id,
+                name: "Megadocks Dockyard Loop".into(),
+                tier: RoadTier::ArterialBoulevard,
+                lanes_per_dir: 1,
+                closed_loop: true,
+                elevated_clearance_m: 0.0,
+                waypoints: wps,
+            });
+            next_special_id += 1;
+        }
+    }
+
+    // The Stacks: terraced brutalist avenues weaving through the megablock footprints.
+    if let Some(stacks) = districts.iter().find(|d| d.kind == DistrictKind::TheStacks) {
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_z = f32::INFINITY;
+        let mut max_z = f32::NEG_INFINITY;
+        for p in &stacks.polygon_xz {
+            min_x = min_x.min(p[0]);
+            max_x = max_x.max(p[0]);
+            min_z = min_z.min(p[1]);
+            max_z = max_z.max(p[1]);
+        }
+        if min_x.is_finite() {
+            let mut weave_ns = |x_base: f32, phase: f32, id: u32, name: &str| {
+                let mut wps = Vec::new();
+                for k in 0..=10 {
+                    let f = k as f32 / 10.0;
+                    let z = lerp(min_z + 60.0, 235.0, f);
+                    let x = x_base + 70.0 * (f * TAU * 0.9 + phase).sin();
+                    wps.push(wp(x.clamp(-1470.0, 430.0), z, 0.0, 12.0, 0.0, 42.0));
+                }
+                out.push(HighwaySpline {
+                    id,
+                    name: name.to_string(),
+                    tier: RoadTier::ArterialBoulevard,
+                    lanes_per_dir: 1,
+                    closed_loop: false,
+                    elevated_clearance_m: 0.0,
+                    waypoints: wps,
+                });
+            };
+            let id_a = next_special_id;
+            next_special_id += 1;
+            weave_ns(-1150.0, 0.0, id_a, "Stack Terrace West Avenue");
+            let id_b = next_special_id;
+            next_special_id += 1;
+            weave_ns(-560.0, 1.7, id_b, "Stack Terrace East Avenue");
+            let mut wps_ew = Vec::new();
+            for k in 0..=10 {
+                let f = k as f32 / 10.0;
+                let x = lerp(-1440.0, -340.0, f);
+                let z = -40.0 + 130.0 * (f * TAU * 0.8 + 0.6).sin();
+                wps_ew.push(wp(x, z.clamp(-255.0, 255.0), 0.0, 12.0, 0.0, 42.0));
+            }
+            out.push(HighwaySpline {
+                id: next_special_id,
+                name: "Stack Terrace Cross Avenue".into(),
+                tier: RoadTier::ArterialBoulevard,
+                lanes_per_dir: 1,
+                closed_loop: false,
+                elevated_clearance_m: 0.0,
+                waypoints: wps_ew,
+            });
+            next_special_id += 1;
+        }
+    }
+
+    // Transit Plaza central roundabout hub + 8 radial avenues converging into it.
+    let hub = Vec2::new(0.0, 0.0);
+    let hub_r = 34.0f32;
+    let mut round_wps = Vec::new();
+    for k in 0..16 {
+        let ang = k as f32 / 16.0 * TAU;
+        round_wps.push(wp(
+            hub.x + hub_r * ang.cos(),
+            hub.y + hub_r * ang.sin(),
+            0.0,
+            14.0,
+            0.0,
+            30.0,
+        ));
+    }
+    out.push(HighwaySpline {
+        id: next_special_id,
+        name: "Transit Plaza Roundabout".into(),
+        tier: RoadTier::ArterialBoulevard,
+        lanes_per_dir: 1,
+        closed_loop: true,
+        elevated_clearance_m: 0.0,
+        waypoints: round_wps,
+    });
+    next_special_id += 1;
+    for k in 0..8 {
+        let ang = k as f32 / 8.0 * TAU;
+        let dir = Vec2::new(ang.cos(), ang.sin());
+        let wps = vec![
+            wp(hub.x + dir.x * hub_r, hub.y + dir.y * hub_r, 0.0, 16.0, 0.0, 45.0),
+            wp(hub.x + dir.x * 190.0, hub.y + dir.y * 190.0, 0.0, 16.0, 0.0, 45.0),
+            wp(hub.x + dir.x * 380.0, hub.y + dir.y * 380.0, 0.0, 16.0, 0.0, 45.0),
+        ];
+        out.push(HighwaySpline {
+            id: next_special_id,
+            name: format!("Transit Radial Avenue {}", k + 1),
+            tier: RoadTier::ArterialBoulevard,
+            lanes_per_dir: 2,
+            closed_loop: false,
+            elevated_clearance_m: 0.0,
+            waypoints: wps,
+        });
+        next_special_id += 1;
+    }
+
+    // Cliff Skyway scenic switchback linking the coastal highway into the central grid.
+    if let Some(coastal) = highways
+        .iter()
+        .find(|h| h.name.to_ascii_lowercase().contains("cliffside"))
+    {
+        let start = coastal.sample(0.50).pos;
+        let end = Vec2::new(437.5, -187.5);
+        let sw = vec![
+            wp(start.x, start.z, start.y.max(1.5), 12.0, 0.0, 42.0),
+            wp(820.0, -40.0, 2.0, 12.0, 0.0, 42.0),
+            wp(660.0, 45.0, 1.2, 12.0, 0.0, 42.0),
+            wp(760.0, -140.0, 0.8, 12.0, 0.0, 42.0),
+            wp(560.0, -255.0, 0.4, 12.0, 0.0, 42.0),
+            wp(end.x, end.y, 0.0, 12.0, 0.0, 42.0),
+        ];
+        out.push(HighwaySpline {
+            id: next_special_id,
+            name: "Cliff Skyway Switchback".into(),
+            tier: RoadTier::ArterialBoulevard,
+            lanes_per_dir: 1,
+            closed_loop: false,
+            elevated_clearance_m: 0.0,
+            waypoints: sw,
+        });
+    }
+
+    // Highway on-ramps / off-ramps smoothly connecting the Ring Expressway and Inner Skyway to the
+    // surface grid intersections.
+    let junction_specs: &[(u32, f32, &str, f32, f32)] = &[
+        (1, 0.05, "Outer Ring On-Ramp North", 45.0, 150.0),
+        (1, 0.28, "Outer Ring Off-Ramp East", 45.0, 150.0),
+        (1, 0.50, "Outer Ring On-Ramp South", 45.0, 150.0),
+        (1, 0.76, "Outer Ring Off-Ramp West", 45.0, 150.0),
+        (2, 0.10, "Inner Skyway On-Ramp", 100.0, 230.0),
+        (2, 0.38, "Inner Skyway Off-Ramp", 100.0, 230.0),
+        (2, 0.64, "Inner Skyway On-Ramp B", 100.0, 230.0),
+        (2, 0.88, "Inner Skyway Off-Ramp B", 100.0, 230.0),
+    ];
+    for &(highway_id, t, name, min_d, max_d) in junction_specs {
+        let Some(hw) = highways.iter().find(|h| h.id == highway_id) else {
+            continue;
+        };
+        let s = hw.sample(t);
+        let start = Vec2::new(s.pos.x, s.pos.z);
+        let Some(target) = nearest_grid_intersection(start, min_d, max_d, true) else {
+            continue;
+        };
+        if water_blocks_point(target, &water_segs, 10.0) {
+            continue;
+        }
+        let flat = target - start;
+        let flen = flat.length();
+        if !flen.is_finite() || flen < 35.0 {
+            continue;
+        }
+        let dir = flat / flen;
+        let right = Vec2::new(-dir.y, dir.x);
+        let bend = if s.pos.y > 5.0 { 22.0 } else { 8.0 };
+        let p1 = start + dir * (flen * 0.32) + right * bend;
+        let p2 = start + dir * (flen * 0.68) + right * (bend * 0.55);
+        let mut clear = true;
+        for p in [p1, p2, target] {
+            if water_blocks_point(p, &water_segs, 4.0) {
+                clear = false;
+                break;
+            }
+        }
+        if !clear {
+            continue;
+        }
+        let y0 = s.pos.y.max(0.0);
+        out.push(HighwaySpline {
+            id: next_ramp_id,
+            name: name.to_string(),
+            tier: RoadTier::ArterialBoulevard,
+            lanes_per_dir: 1,
+            closed_loop: false,
+            elevated_clearance_m: y0,
+            waypoints: vec![
+                wp(start.x, start.y, y0, 10.0, 0.0, 45.0),
+                wp(p1.x, p1.y, y0 * 0.62, 10.0, 0.0, 45.0),
+                wp(p2.x, p2.y, y0 * 0.22, 10.0, 0.0, 45.0),
+                wp(target.x, target.y, 0.0, 10.0, 0.0, 45.0),
+            ],
+        });
+        next_ramp_id += 1;
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Generic RoadGraph builder
+// ---------------------------------------------------------------------------------------------
+
+struct GraphPolyline {
+    pts: Vec<Vec3>,
+    cum: Vec<f32>,
+    widths: Vec<f32>,
+    speeds: Vec<f32>,
+    total: f32,
+    tier: RoadTier,
+    lanes_per_dir: u8,
+    is_roundabout: bool,
+}
+
+impl GraphPolyline {
+    fn point_at(&self, d: f32) -> (Vec3, f32, f32) {
+        let n = self.pts.len();
+        if n == 0 {
+            return (Vec3::ZERO, 8.0, 60.0);
+        }
+        if n == 1 || self.total <= 1.0e-4 {
+            return (self.pts[0], self.widths[0], self.speeds[0]);
+        }
+        let d = d.clamp(0.0, self.total);
+        let idx = self.cum.partition_point(|&c| c < d).clamp(1, n - 1);
+        let c0 = self.cum[idx - 1];
+        let c1 = self.cum[idx];
+        let t = if (c1 - c0).abs() > 1.0e-6 {
+            ((d - c0) / (c1 - c0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (
+            self.pts[idx - 1].lerp(self.pts[idx], t),
+            lerp(self.widths[idx - 1], self.widths[idx], t),
+            lerp(self.speeds[idx - 1], self.speeds[idx], t),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GraphSeg {
+    poly: usize,
+    a: Vec2,
+    b: Vec2,
+    y0: f32,
+    y1: f32,
+    cum0: f32,
+    len: f32,
+}
+
+fn build_road_graph(bp: &CityBlueprint) -> RoadGraph {
+    let mut polylines: Vec<GraphPolyline> = Vec::new();
+    let mut push_spline = |spline: &HighwaySpline| {
+        let mut samples = spline.sample_uniform(SAMPLE_STEP_M);
+        if samples.is_empty() {
+            return;
+        }
+        if spline.closed_loop && samples.len() >= 2 {
+            let first = samples[0];
+            samples.push(first);
+        }
+        if samples.len() < 2 {
+            return;
+        }
+        let mut pts = Vec::with_capacity(samples.len());
+        let mut cum = Vec::with_capacity(samples.len());
+        let mut widths = Vec::with_capacity(samples.len());
+        let mut speeds = Vec::with_capacity(samples.len());
+        let mut acc = 0.0f32;
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_z = f32::INFINITY;
+        let mut max_z = f32::NEG_INFINITY;
+        for (i, s) in samples.iter().enumerate() {
+            if i > 0 {
+                let d = (s.pos - samples[i - 1].pos).length();
+                if d.is_finite() {
+                    acc += d;
+                }
+            }
+            pts.push(s.pos);
+            cum.push(acc);
+            widths.push(s.width_m.max(1.0));
+            speeds.push(s.speed_limit_kmh.max(5.0));
+            min_x = min_x.min(s.pos.x);
+            max_x = max_x.max(s.pos.x);
+            min_z = min_z.min(s.pos.z);
+            max_z = max_z.max(s.pos.z);
+        }
+        let diag = ((max_x - min_x).powi(2) + (max_z - min_z).powi(2)).sqrt();
+        let is_roundabout = spline.closed_loop && diag.is_finite() && diag < 190.0 && spline.tier != RoadTier::RingExpressway;
+        polylines.push(GraphPolyline {
+            pts,
+            cum,
+            widths,
+            speeds,
+            total: acc,
+            tier: spline.tier,
+            lanes_per_dir: spline.lanes_per_dir.max(1),
+            is_roundabout,
+        });
+    };
+    for h in &bp.highways {
+        push_spline(h);
+    }
+    for s in &bp.streets {
+        push_spline(s);
+    }
+
+    let mut segs: Vec<GraphSeg> = Vec::new();
+    for (pi, poly) in polylines.iter().enumerate() {
+        for j in 0..poly.pts.len().saturating_sub(1) {
+            let a = poly.pts[j];
+            let b = poly.pts[j + 1];
+            let len = (b - a).length();
+            if !len.is_finite() || len < 1.0e-4 {
+                continue;
+            }
+            segs.push(GraphSeg {
+                poly: pi,
+                a: Vec2::new(a.x, a.z),
+                b: Vec2::new(b.x, b.z),
+                y0: a.y,
+                y1: b.y,
+                cum0: poly.cum[j],
+                len,
+            });
+        }
+    }
+
+    const SEG_BUCKET: f32 = 24.0;
+    let mut seg_hash: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
+    for (si, seg) in segs.iter().enumerate() {
+        let x0 = seg.a.x.min(seg.b.x) - 0.1;
+        let x1 = seg.a.x.max(seg.b.x) + 0.1;
+        let z0 = seg.a.y.min(seg.b.y) - 0.1;
+        let z1 = seg.a.y.max(seg.b.y) + 0.1;
+        let ix0 = (x0 / SEG_BUCKET).floor() as i32;
+        let ix1 = (x1 / SEG_BUCKET).floor() as i32;
+        let iz0 = (z0 / SEG_BUCKET).floor() as i32;
+        let iz1 = (z1 / SEG_BUCKET).floor() as i32;
+        for iz in iz0..=iz1 {
+            for ix in ix0..=ix1 {
+                seg_hash.entry((ix, iz)).or_default().push(si);
+            }
+        }
+    }
+
+    let mut splits: Vec<Vec<f32>> = polylines
+        .iter()
+        .map(|p| vec![0.0, p.total])
+        .collect();
+
+    // Segment/segment crossings at compatible elevation.
+    for (si, s) in segs.iter().enumerate() {
+        let x0 = s.a.x.min(s.b.x) - 0.05;
+        let x1 = s.a.x.max(s.b.x) + 0.05;
+        let z0 = s.a.y.min(s.b.y) - 0.05;
+        let z1 = s.a.y.max(s.b.y) + 0.05;
+        let ix0 = (x0 / SEG_BUCKET).floor() as i32;
+        let ix1 = (x1 / SEG_BUCKET).floor() as i32;
+        let iz0 = (z0 / SEG_BUCKET).floor() as i32;
+        let iz1 = (z1 / SEG_BUCKET).floor() as i32;
+        for iz in iz0..=iz1 {
+            for ix in ix0..=ix1 {
+                let Some(list) = seg_hash.get(&(ix, iz)) else {
+                    continue;
+                };
+                for &oi in list {
+                    if oi <= si {
+                        continue;
+                    }
+                    let o = &segs[oi];
+                    if o.poly == s.poly {
+                        continue;
+                    }
+                    if let Some((_, t, u)) = segment_intersection_2d(s.a, s.b, o.a, o.b) {
+                        let ys = lerp(s.y0, s.y1, t);
+                        let yo = lerp(o.y0, o.y1, u);
+                        if (ys - yo).abs() > 1.5 {
+                            continue;
+                        }
+                        splits[s.poly].push(s.cum0 + t * s.len);
+                        splits[o.poly].push(o.cum0 + u * o.len);
+                    }
+                }
+            }
+        }
+    }
+
+    // Endpoint-to-segment T junctions / shared boundaries / ramp landings.
+    for (pi, poly) in polylines.iter().enumerate() {
+        if poly.pts.is_empty() {
+            continue;
+        }
+        for ep_idx in [0usize, poly.pts.len() - 1] {
+            let p = poly.pts[ep_idx];
+            let p2 = Vec2::new(p.x, p.z);
+            let bx = (p.x / SEG_BUCKET).floor() as i32;
+            let bz = (p.z / SEG_BUCKET).floor() as i32;
+            for iz in (bz - 1)..=(bz + 1) {
+                for ix in (bx - 1)..=(bx + 1) {
+                    let Some(list) = seg_hash.get(&(ix, iz)) else {
+                        continue;
+                    };
+                    for &oi in list {
+                        let o = &segs[oi];
+                        if o.poly == pi {
+                            continue;
+                        }
+                        let ab = o.b - o.a;
+                        let len2 = ab.length_squared();
+                        if len2 <= 1.0e-8 {
+                            continue;
+                        }
+                        let t = ((p2 - o.a).dot(ab) / len2).clamp(0.0, 1.0);
+                        let q = o.a + ab * t;
+                        if (p2 - q).length() <= 2.6 {
+                            let yq = lerp(o.y0, o.y1, t);
+                            if (p.y - yq).abs() <= 2.6 {
+                                splits[o.poly].push(o.cum0 + t * o.len);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut node_pos: Vec<Vec3> = Vec::new();
+    let mut node_round: Vec<bool> = Vec::new();
+    let mut node_hash: BTreeMap<(i32, i32), Vec<u32>> = BTreeMap::new();
+    let mut get_node = |pos: Vec3, round: bool, node_pos: &mut Vec<Vec3>, node_round: &mut Vec<bool>, node_hash: &mut BTreeMap<(i32, i32), Vec<u32>>| -> u32 {
+        const NODE_BUCKET: f32 = 8.0;
+        let bx = (pos.x / NODE_BUCKET).floor() as i32;
+        let bz = (pos.z / NODE_BUCKET).floor() as i32;
+        for iz in (bz - 1)..=(bz + 1) {
+            for ix in (bx - 1)..=(bx + 1) {
+                if let Some(list) = node_hash.get(&(ix, iz)) {
+                    for &nid in list {
+                        let q = node_pos[nid as usize];
+                        if (q.x - pos.x).powi(2) + (q.z - pos.z).powi(2) <= 2.6 * 2.6
+                            && (q.y - pos.y).abs() <= 2.2
+                        {
+                            if round {
+                                node_round[nid as usize] = true;
+                            }
+                            return nid;
+                        }
+                    }
+                }
+            }
+        }
+        let id = node_pos.len() as u32;
+        node_pos.push(pos);
+        node_round.push(round);
+        node_hash.entry((bx, bz)).or_default().push(id);
+        id
+    };
+
+    let mut poly_chain: Vec<Vec<(f32, u32)>> = Vec::with_capacity(polylines.len());
+    for (pi, poly) in polylines.iter().enumerate() {
+        let mut sp = splits[pi].clone();
+        sp.sort_by(|a, b| a.total_cmp(b));
+        sp.dedup_by(|a, b| (*a - *b).abs() <= 0.45);
+        if sp.is_empty() || *sp.first().unwrap() > 0.2 {
+            sp.insert(0, 0.0);
+        }
+        if *sp.last().unwrap() < poly.total - 0.2 {
+            sp.push(poly.total);
+        }
+        let mut chain = Vec::with_capacity(sp.len());
+        for d in sp {
+            let (pos, _, _) = poly.point_at(d);
+            let nid = get_node(
+                pos,
+                poly.is_roundabout,
+                &mut node_pos,
+                &mut node_round,
+                &mut node_hash,
+            );
+            chain.push((d, nid));
+        }
+        poly_chain.push(chain);
+    }
+
+    let mut edges: Vec<RoadEdge> = Vec::new();
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); node_pos.len()];
+    for (pi, chain) in poly_chain.iter().enumerate() {
+        let poly = &polylines[pi];
+        for w in chain.windows(2) {
+            let (d0, from) = w[0];
+            let (d1, to) = w[1];
+            if from == to {
+                continue;
+            }
+            let length = d1 - d0;
+            if !length.is_finite() || length < 0.8 {
+                continue;
+            }
+            let (_, w0, s0) = poly.point_at(d0);
+            let (_, w1, s1) = poly.point_at(d1);
+            let mut waypoints = Vec::new();
+            for j in 0..poly.pts.len() {
+                let cd = poly.cum[j];
+                if cd > d0 + 0.6 && cd < d1 - 0.6 {
+                    let p = poly.pts[j];
+                    if waypoints.last().map_or(true, |q: &Vec3| (*q - p).length() > 0.25) {
+                        waypoints.push(p);
+                    }
+                }
+            }
+            let id = edges.len() as u32;
+            edges.push(RoadEdge {
+                id,
+                from,
+                to,
+                tier: poly.tier,
+                lanes_per_dir: poly.lanes_per_dir,
+                width_m: 0.5 * (w0 + w1),
+                speed_limit_kmh: 0.5 * (s0 + s1),
+                length_m: length,
+                waypoints,
+            });
+            adj[from as usize].push(id);
+            adj[to as usize].push(id);
+        }
+    }
+
+    let mut nodes: Vec<RoadNode> = Vec::with_capacity(node_pos.len());
+    for (i, &pos) in node_pos.iter().enumerate() {
+        let district = bp.district_id_at(pos.x, pos.z).unwrap_or(DistrictId(0));
+        let is_roundabout = node_round[i];
+        let mut connected_edges = adj[i].clone();
+        connected_edges.sort_unstable();
+        let is_signalized =
+            !is_roundabout && pos.y < 3.0 && connected_edges.len() >= 3;
+        nodes.push(RoadNode {
+            id: i as u32,
+            pos,
+            is_signalized,
+            is_roundabout,
+            district,
+            connected_edges,
+        });
+    }
+    let total_km: f32 = edges.iter().map(|e| e.length_m).sum::<f32>() / 1000.0;
+    RoadGraph {
+        nodes,
+        edges,
+        total_road_km: total_km,
+    }
 }
 
 #[cfg(test)]
@@ -3398,8 +4615,8 @@ mod tests {
             "NeonMarket heights must stay in 14..52 m, got {neon_min}..{neon_max}"
         );
         assert!(
-            combos.len() >= 80,
-            "expected 80+ unique (massing,podium,shaft,crown,material) combos, got {}",
+            combos.len() >= 200,
+            "expected 200+ unique (massing,podium,shaft,crown,material) combos, got {}",
             combos.len()
         );
         assert!(total_buildings > 500, "expected a dense city, got {total_buildings} buildings");
@@ -3635,6 +4852,101 @@ mod tests {
         assert!(dusk.sky_horizon_intensity > noon.sky_horizon_intensity);
         assert!(evaluate_city_time_of_day(f32::NAN).sun_elevation_rad.is_finite());
         assert_eq!(evaluate_city_time_of_day(f32::NAN), noon);
+    }
+
+    #[test]
+    fn internal_road_network_is_dense_and_connected() {
+        let bp = CityBlueprint::cyberpunk_metropolis_3km(42);
+        let graph = bp.road_graph();
+        assert!(
+            graph.total_road_km >= 45.0,
+            "expected >= 45 km of drivable roads, got {:.2} km",
+            graph.total_road_km
+        );
+        assert!(
+            graph.intersection_count() >= 120,
+            "expected >= 120 real intersections, got {}",
+            graph.intersection_count()
+        );
+        assert!(graph.edges.len() > 1000, "expected a dense road graph, got {} edges", graph.edges.len());
+        assert!(graph.nodes.iter().any(|n| n.is_roundabout), "Transit Plaza roundabout node missing");
+        assert!(graph.edges.iter().any(|e| e.tier == RoadTier::ServiceAlley), "drivable service alleys missing");
+        assert!(graph.edges.iter().any(|e| e.tier == RoadTier::ElevatedSkyway), "elevated skyway edges missing");
+        assert!(graph.edges.iter().any(|e| e.tier == RoadTier::RingExpressway), "ring expressway edges missing");
+        assert!(graph.nodes.iter().any(|n| n.is_signalized), "signalized intersections missing");
+        let mut edge_ids: BTreeSet<u32> = BTreeSet::new();
+        for e in &graph.edges {
+            assert!(edge_ids.insert(e.id));
+            assert!(e.length_m.is_finite() && e.length_m > 0.0);
+            assert!(e.width_m.is_finite() && e.width_m > 0.0);
+            assert!(e.speed_limit_kmh.is_finite() && e.speed_limit_kmh > 0.0);
+            assert!(e.waypoints.iter().all(|w| w.is_finite()));
+            assert!(graph.nodes.get(e.from as usize).map_or(false, |n| n.connected_edges.contains(&e.id)));
+            assert!(graph.nodes.get(e.to as usize).map_or(false, |n| n.connected_edges.contains(&e.id)));
+        }
+        // All seven districts own internal street edges.
+        let mut districts_with_edges: BTreeSet<DistrictId> = BTreeSet::new();
+        for e in &graph.edges {
+            if let Some(n) = graph.nodes.get(e.from as usize) {
+                districts_with_edges.insert(n.district);
+            }
+        }
+        assert_eq!(districts_with_edges.len(), 7, "all 7 districts must have drivable edges");
+        // The network is dominated by one connected drivable component (ramps tie highways to surface streets).
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); graph.nodes.len()];
+        for e in &graph.edges {
+            adj[e.from as usize].push(e.to);
+            adj[e.to as usize].push(e.from);
+        }
+        let mut visited = vec![false; graph.nodes.len()];
+        let start = graph
+            .nodes
+            .iter()
+            .position(|n| n.connected_edges.len() >= 3)
+            .expect("an intersection");
+        let mut stack = vec![start];
+        visited[start] = true;
+        let mut reach = 0usize;
+        while let Some(v) = stack.pop() {
+            reach += 1;
+            for &u in &adj[v] {
+                if !visited[u as usize] {
+                    visited[u as usize] = true;
+                    stack.push(u as usize);
+                }
+            }
+        }
+        assert!(
+            reach * 100 / graph.nodes.len() >= 92,
+            "largest road component covers {reach}/{} nodes",
+            graph.nodes.len()
+        );
+        // Internal streets also avoid building footprints.
+        let mut corridors: Vec<(Vec2, Vec2, f32)> = Vec::new();
+        for st in &bp.streets {
+            let samples = st.sample_uniform(4.0);
+            for w in samples.windows(2) {
+                corridors.push((
+                    Vec2::new(w[0].pos.x, w[0].pos.z),
+                    Vec2::new(w[1].pos.x, w[1].pos.z),
+                    0.25 * (w[0].width_m + w[1].width_m),
+                ));
+            }
+        }
+        for cell in all_cells(&bp) {
+            let plan = bp.generate_cell(cell, CellLod::Near);
+            for b in &plan.buildings {
+                let hx = b.size_xz[0] * 0.5;
+                let hz = b.size_xz[1] * 0.5;
+                for &(a, c, half_w) in &corridors {
+                    assert!(
+                        !segment_hits_oriented_box(a, c, b.center_xz[0], b.center_xz[1], hx, hz, b.yaw, half_w - 0.05),
+                        "building {:?} overlaps internal street corridor {a:?}->{c:?} half_w {half_w}",
+                        b.building_id
+                    );
+                }
+            }
+        }
     }
 
     #[test]
