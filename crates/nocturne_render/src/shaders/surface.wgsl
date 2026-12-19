@@ -14,6 +14,12 @@ struct Surface {
     // Two-layer clearcoat (appended at the end per the Surface contract):
     clearcoat: f32,           // 0..1 coat weight (0 = off, skip the lobe cleanly)
     clearcoat_roughness: f32, // perceptual coat roughness, clamped >= 0.04
+    // Organic PBR additions (appended at the end; 0 = exact legacy PBR):
+    subsurface: f32,          // 0..1 wrap/backlit transmission strength
+    subsurface_color: vec3f,  // linear RGB transmission tint
+    sheen: f32,               // 0..1 Charlie cloth/velvet sheen weight
+    sheen_roughness: f32,     // perceptual sheen roughness, clamped 0.08..1
+    sheen_color: vec3f,       // linear RGB sheen tint
 }
 
 // Karis' analytic split-sum approximation (no LUT): returns (scale, bias) so that F_env = f0 * scale + bias.
@@ -40,6 +46,21 @@ fn make_surface_coated(albedo: vec3f, roughness: f32, metallic: f32, ao: f32, ng
     s.energy_comp = vec3f(1.0) + s.f0 * (1.0 / max(e, 1e-3) - 1.0);
     s.clearcoat = clamp(clearcoat, 0.0, 1.0);
     s.clearcoat_roughness = clamp(clearcoat_roughness, 0.04, 1.0);
+    s.subsurface = 0.0;
+    s.subsurface_color = vec3f(1.0, 0.35, 0.20);
+    s.sheen = 0.0;
+    s.sheen_roughness = 0.5;
+    s.sheen_color = vec3f(1.0);
+    return s;
+}
+
+fn make_surface_organic(albedo: vec3f, roughness: f32, metallic: f32, ao: f32, ng: vec3f, n_dot_v: f32, clearcoat: f32, clearcoat_roughness: f32, subsurface: f32, subsurface_color: vec3f, sheen: f32, sheen_roughness: f32, sheen_color: vec3f) -> Surface {
+    var s = make_surface_coated(albedo, roughness, metallic, ao, ng, n_dot_v, clearcoat, clearcoat_roughness);
+    s.subsurface = clamp(subsurface, 0.0, 1.0);
+    s.subsurface_color = max(subsurface_color, vec3f(0.0));
+    s.sheen = clamp(sheen, 0.0, 1.0);
+    s.sheen_roughness = select(0.5, clamp(sheen_roughness, 0.08, 1.0), sheen_roughness == sheen_roughness);
+    s.sheen_color = max(sheen_color, vec3f(0.0));
     return s;
 }
 

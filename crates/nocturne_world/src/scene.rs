@@ -2,6 +2,7 @@
 
 use glam::Vec3;
 
+use crate::anim_player::AnimPlayer;
 use crate::entity::{
     Bounds, ColliderRef, EntityId, Kind, LightNode, MeshRef, Name, Tags, Transform, Velocity, World,
 };
@@ -18,6 +19,7 @@ pub struct EntitySpec {
     pub light: Option<LightNode>,
     pub mesh: Option<String>,
     pub collider: Option<String>,
+    pub anim_player: Option<AnimPlayer>,
 }
 
 impl EntitySpec {
@@ -37,6 +39,11 @@ impl EntitySpec {
 
     pub fn with_transform(mut self, transform: Transform) -> Self {
         self.transform = Some(transform);
+        self
+    }
+
+    pub fn with_anim_player(mut self, player: AnimPlayer) -> Self {
+        self.anim_player = Some(player);
         self
     }
 }
@@ -102,6 +109,9 @@ impl SceneDesc {
             if let Some(collider) = &spec.collider {
                 world.insert(id, ColliderRef(collider.clone()));
             }
+            if let Some(player) = &spec.anim_player {
+                world.set_anim_player(id, player.clone());
+            }
             ids.push(id);
         }
         ids
@@ -121,6 +131,7 @@ impl SceneDesc {
                 light: world.get::<LightNode>(id).cloned(),
                 mesh: world.get::<MeshRef>(id).map(|m| m.0.clone()),
                 collider: world.get::<ColliderRef>(id).map(|c| c.0.clone()),
+                anim_player: world.anim_player(id).cloned(),
             };
             entities.push(spec);
         }

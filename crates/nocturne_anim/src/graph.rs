@@ -379,6 +379,7 @@ pub struct AnimGraphOutput {
 }
 
 /// Composable layered animation graph.
+#[derive(Clone)]
 pub struct AnimGraph {
     pub inertializer: Inertializer,
     pub hooks: PostGraphHooks,

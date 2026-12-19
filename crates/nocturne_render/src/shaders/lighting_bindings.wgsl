@@ -49,8 +49,7 @@ var<private> LIGHT_WORLD: vec4f;
 @group(1) @binding(4) var<storage, read> clusters: ClusterBuffer;
 @group(1) @binding(5) var ao_tex: texture_2d<f32>;          // R8Unorm, render resolution (1.0 = unoccluded)
 @group(1) @binding(6) var lin_samp: sampler;                // linear clamp
-@group(1) @binding(7) var sky_lut_a: texture_2d<f32>;       // atmosphere slot A (e.g. sky-view LUT); stub 1x1
-@group(1) @binding(8) var sky_lut_b: texture_2d<f32>;       // atmosphere slot B (e.g. transmittance LUT); stub 1x1
+@group(1) @binding(7) var sky_lut_ab: texture_2d_array<f32>; // sky-view LUTs: layer 0 sun, layer 1 moon
 @group(1) @binding(9) var aerial_lut: texture_3d<f32>;      // aerial perspective froxels; stub 1x1x1
 @group(1) @binding(10) var prepass_depth: texture_depth_2d;   // prepass depth (reverse-Z, jittered), render resolution
 // Probe irradiance (gi.rs): 6 faces side by side along x (64 probes each), near grid in y 0..8 and far grid in
@@ -59,3 +58,13 @@ var<private> LIGHT_WORLD: vec4f;
 // Local shadow atlas (passes/shadows.rs): 4x4 grid of 512px tiles in one 2048x2048 depth texture.
 // (Grass's toroidal track map moved to the grass pass's private group 3 to stay within 16 sampled textures.)
 @group(1) @binding(12) var local_shadow_atlas: texture_depth_2d;
+// Reflection probe / environment cubemap fallback (reflection_probe.rs): Rgba16Float cube with
+// GGX-prefiltered roughness mips. Default 1x1 fallback with probe_weight = 0 (bit-identical ambient).
+@group(1) @binding(13) var reflection_probe_tex: texture_cube<f32>;
+// probe_data: params = (weight 0..1, max mip, intensity, box-project 0/1); center xyz; extents xyz.
+struct ReflectionProbeData {
+    params: vec4f,
+    center: vec4f,
+    extents: vec4f,
+}
+@group(1) @binding(14) var<uniform> probe_data: ReflectionProbeData;

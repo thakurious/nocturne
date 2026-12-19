@@ -172,6 +172,34 @@ fn ambient_radiance(d: vec3f, roughness: f32) -> vec3f {
     return mix(ground_dark, sky, t);
 }
 
+// Optional parallax box-projection correction for the reflection probe. Returns the
+// probe-space lookup direction normalized; when box projection is off or no world
+// position is available the raw reflection direction is returned unchanged.
+fn reflection_probe_dir(r: vec3f, _roughness: f32) -> vec3f {
+    let rlen = length(r);
+    let d = select(vec3f(0.0, 0.0, 1.0), r / max(rlen, 1e-5), rlen > 1e-5);
+    if (probe_data.params.w <= 0.5 || LIGHT_WORLD.w <= 0.5) { return d; }
+    let ext = probe_data.extents.xyz;
+    if (any(ext <= vec3f(1e-4))) { return d; }
+    let p = LIGHT_WORLD.xyz - probe_data.center.xyz;
+    let sgn = vec3f(select(-1.0, 1.0, d.x >= 0.0), select(-1.0, 1.0, d.y >= 0.0), select(-1.0, 1.0, d.z >= 0.0));
+    let rinv = sgn / max(abs(d), vec3f(1e-4));
+    let delta = sgn * ext - p;
+    let t = max(min(min(delta.x * rinv.x, delta.y * rinv.y), delta.z * rinv.z), 0.0);
+    let hit = p + d * t;
+    let len2 = dot(hit, hit);
+    return select(d, hit / max(sqrt(len2), 1e-5), len2 > 1e-8);
+}
+
+fn sample_reflection_probe(r: vec3f, roughness: f32) -> vec3f {
+    if (probe_data.params.x <= 0.0) { return vec3f(0.0); }
+    let dir = reflection_probe_dir(r, roughness);
+    let max_mip = max(probe_data.params.y, 0.0);
+    let lod = clamp(roughness, 0.0, 1.0) * max_mip;
+    let col = textureSampleLevel(reflection_probe_tex, lin_samp, dir, lod).rgb;
+    return max(col, vec3f(0.0)) * max(probe_data.params.z, 0.0);
+}
+
 //   n: shading normal, v: unit vector towards the camera, ao: 0..1 occlusion (AO texture * material AO).
 // The caller has set LIGHT_FRAG.
 fn ambient_light(n: vec3f, v: vec3f, s: Surface, ao: f32) -> vec3f {
@@ -198,13 +226,25 @@ fn ambient_light(n: vec3f, v: vec3f, s: Surface, ao: f32) -> vec3f {
     let open_n = ambient_cube_irradiance(nd);
     let lum_w = vec3f(0.2126, 0.7152, 0.0722);
     let sky_seen = clamp(dot(irradiance, lum_w) / max(dot(open_n, lum_w), 1e-6), 0.0, 1.0);
-    let spec_env = mix(ambient_radiance(spec_dir, s.roughness), ambient_cube_irradiance(spec_dir) / PI, clamp(rough2 * 1.5, 0.0, 1.0)) * sky_seen;
+    let probe_w = clamp(probe_data.params.x, 0.0, 1.0);
+    var spec_env = mix(ambient_radiance(spec_dir, s.roughness), ambient_cube_irradiance(spec_dir) / PI, clamp(rough2 * 1.5, 0.0, 1.0)) * sky_seen;
+    if (probe_w > 0.0) {
+        spec_env = mix(spec_env, sample_reflection_probe(r, s.roughness), probe_w);
+    }
     // Specular occlusion from AO (Lagarde) and from the geometric horizon (reflections cannot come from below the surface).
     let spec_occ = clamp(pow(n_dot_v + ao, exp2(-16.0 * s.roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
     let h = clamp(1.0 + dot(r, s.ng), 0.0, 1.0);
     let specular = spec_env * ebrdf * s.energy_comp * spec_occ * h * h;
+    var base_amb = diffuse + specular;
+    if (s.sheen > 0.0) {
+        // Grazing cloth/velvet sheen picks up the surrounding environment at the silhouette.
+        let grazing = pow(1.0 - n_dot_v, 3.0);
+        let sheen_env = mix(ambient_radiance(spec_dir, s.sheen_roughness), ambient_cube_irradiance(spec_dir) / PI, clamp(s.sheen_roughness * s.sheen_roughness * 1.5, 0.0, 1.0)) * sky_seen;
+        let sheen_amt = s.sheen * max(1.0 - s.metallic, 0.0) * grazing * (0.55 + 0.45 * ao);
+        base_amb = base_amb + s.sheen_color * sheen_env * sheen_amt;
+    }
 
-    if (s.clearcoat <= 0.0) { return diffuse + specular; }
+    if (s.clearcoat <= 0.0) { return base_amb; }
     // Environment reflection of the top clearcoat layer: split-sum dielectric DFG at F0 = 0.04 along its own
     // sharper reflection direction, attenuating the base layers by the coat's reflected energy.
     let cc = s.clearcoat;
@@ -213,10 +253,13 @@ fn ambient_light(n: vec3f, v: vec3f, s: Surface, ao: f32) -> vec3f {
     let coat_dfg = dfg_approx(rc, n_dot_v);
     let coat_f = clamp(vec3f(0.04) * coat_dfg.x + vec3f(coat_dfg.y), vec3f(0.0), vec3f(1.0));
     let coat_dir = normalize(mix(r, n, rc2));
-    let coat_env = mix(ambient_radiance(coat_dir, rc), ambient_cube_irradiance(coat_dir) / PI, clamp(rc2 * 1.5, 0.0, 1.0)) * sky_seen;
+    var coat_env = mix(ambient_radiance(coat_dir, rc), ambient_cube_irradiance(coat_dir) / PI, clamp(rc2 * 1.5, 0.0, 1.0)) * sky_seen;
+    if (probe_w > 0.0) {
+        coat_env = mix(coat_env, sample_reflection_probe(r, rc), probe_w);
+    }
     let coat_occ = clamp(pow(n_dot_v + ao, exp2(-16.0 * rc - 1.0)) - 1.0 + ao, 0.0, 1.0);
     let coat_h = clamp(1.0 + dot(r, s.ng), 0.0, 1.0);
     let coat_spec = coat_env * coat_f * coat_occ * coat_h * coat_h * cc;
     let transmitted = vec3f(1.0) - coat_f * cc;
-    return (diffuse + specular) * transmitted + coat_spec;
+    return base_amb * transmitted + coat_spec;
 }

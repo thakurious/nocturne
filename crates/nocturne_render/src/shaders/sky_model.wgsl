@@ -2,13 +2,13 @@
 // OWNER: atmosphere engineer. Keep the two frozen signatures (`sky_radiance`, `sun_disc`); everything else here
 // is a private helper. IMPORTANT: this file is `#include`d by BOTH `ambient.wgsl` (inside forward.wgsl's
 // pipeline: groups 0/1/2 only) and `sky.wgsl` (groups 0/1/3). Every function here must therefore use ONLY
-// group 0 (`G`) and group 1 (`sky_lut_a`, `sky_lut_b`, `lin_samp`) resources -- never a private group 3
+// group 0 (`G`) and group 1 (`sky_lut_ab`, `lin_samp`) resources -- never a private group 3
 // binding (the LUT build itself, which DOES need group-3-only transmittance/multi-scatter textures, lives in
 // `sky_luts.wgsl` / `passes/sky.rs` instead). Values returned are scene-linear, NOT pre-exposed (the caller
 // multiplies the final sum by `G.exposure.x` once, per docs/WAVE2.md section 4).
 //
-// `sky_lut_a` = sky-view LUT for the sun (built for a unit sun; scaled here by `G.celestial_sun.w`, the real
-// top-of-atmosphere illuminance, klx -- so scrubbing time of day never rebuilds the expensive LUTs, 3.1.3).
+// `sky_lut_ab` layer 0 = sky-view LUT for the sun (built for a unit sun; scaled here by `G.celestial_sun.w`,
+// the real top-of-atmosphere illuminance, klx -- so scrubbing time of day never rebuilds the expensive LUTs).
 // `sky_lut_b` = sky-view LUT for the moon (unit source; scaled by `G.moon_color.xyz`, already the real
 // ground-referenced moonlight colour the lighting owner tuned, so the moon stays the stylised cool tint).
 #include "lighting_bindings.wgsl"
@@ -54,10 +54,10 @@ fn skyview_encode(dir: vec3f, light_dir: vec3f, r_km: f32) -> vec2f {
     return vec2f(sky_to_subuv(uv_x, SKYVIEW_W), sky_to_subuv(uv_y, SKYVIEW_H));
 }
 
-fn sample_sky_view(tex: texture_2d<f32>, dir: vec3f, light_dir: vec3f) -> vec3f {
+fn sample_sky_view(tex: texture_2d_array<f32>, layer: i32, dir: vec3f, light_dir: vec3f) -> vec3f {
     let r_km = camera_r_km();
     let uv = skyview_encode(dir, light_dir, r_km);
-    return textureSampleLevel(tex, lin_samp, uv, 0.0).rgb;
+    return textureSampleLevel(tex, lin_samp, uv, layer, 0.0).rgb;
 }
 
 // In-scattered sky radiance WITHOUT the sun/moon disc (safe to use for both the visible sky and ambient).
@@ -65,8 +65,8 @@ fn sky_radiance(dir: vec3f) -> vec3f {
     // The LUT's multiple-scattering approximation keeps a little light alive long after sunset, which showed up as
     // a pink band on the horizon at midnight. Real twilight is over once the sun is 18 degrees down.
     let twilight = smoothstep(-0.31, -0.10, G.celestial_sun.y);
-    let sun_part = sample_sky_view(sky_lut_a, dir, G.celestial_sun.xyz) * G.celestial_sun.w * twilight;
-    let moon_part = sample_sky_view(sky_lut_b, dir, G.celestial_moon.xyz) * G.moon_color.xyz;
+    let sun_part = sample_sky_view(sky_lut_ab, 0, dir, G.celestial_sun.xyz) * G.celestial_sun.w * twilight;
+    let moon_part = sample_sky_view(sky_lut_ab, 1, dir, G.celestial_moon.xyz) * G.moon_color.xyz;
     return max(sun_part + moon_part, vec3f(0.0));
 }
 

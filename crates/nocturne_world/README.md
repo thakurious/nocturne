@@ -11,12 +11,16 @@ deterministic, easy to snapshot and keeps command validation explicit. Archetype
 until archetype-scale query workloads require them later.
 
 Built-in components: `Name`, `Transform`, `Bounds`, `Tags`, `Kind`, `Velocity`, `LightNode` (aliases
-`LightComponent`, `TagSet`), plus `MeshRef` and `ColliderRef` for scene references.
+`LightComponent`, `TagSet`), `MeshRef`, `ColliderRef` and the data-driven `AnimPlayer` animation component.
 
 ## Modules
 
 - `src/entity.rs`: `EntityId`, `SparseSet`, `Component`, all built-in components, `World` and `WorldStats`.
-- `src/scene.rs`: `SceneDesc` and `EntitySpec` with deterministic `apply_to` and `snapshot`.
+- `src/anim_player.rs`: `AnimPlayer` playback state (`graph_id`, `clip_id`, time/speed/paused/looping,
+  blend weight, root-motion flag, named float/bool parameter maps, last root delta/yaw and active notify
+  names) with non-finite-safe parameter helpers.
+- `src/scene.rs`: `SceneDesc` and `EntitySpec` with deterministic `apply_to` and `snapshot` (including
+  `AnimPlayer` round-trips).
 - `src/command.rs`: `Command`, `CommandBus`, `CommandResult`, `CommandError`, `WorldEvent`, the
   zero-dependency `JsonValue` parser/serializer and strict validation/execution helpers.
 - `src/environment.rs`: the unified top/bottom **Environment & Weather Framework** (wave 6 W6-4b):
@@ -39,7 +43,20 @@ Built-in components: `Name`, `Transform`, `Bounds`, `Tags`, `Kind`, `Velocity`, 
 | `World::despawn` | `pub fn despawn(&mut self, id: EntityId) -> bool` | Remove an entity and all its components; stale ids return false. |
 | `World::iter` | `pub fn iter(&self) -> impl Iterator<Item = EntityId> + '_` | Deterministic ascending-slot iteration over alive entities. |
 | `World::integrate_velocity` | `pub fn integrate_velocity(&mut self, dt: f32) -> usize` | Fixed-step position integration for entities with `Velocity` and `Transform`. |
-| `World::stats` | `pub fn stats(&self) -> WorldStats` | Entity, slot, free-slot and per-component counts. |
+| `World::set_anim_player` | `pub fn set_anim_player(&mut self, id: EntityId, player: AnimPlayer) -> bool` | Attach or replace an `AnimPlayer` on a live entity. |
+| `World::anim_player` | `pub fn anim_player(&self, id: EntityId) -> Option<&AnimPlayer>` | Borrow an entity's `AnimPlayer`; stale/dead ids return `None`. |
+| `World::anim_player_mut` | `pub fn anim_player_mut(&mut self, id: EntityId) -> Option<&mut AnimPlayer>` | Mutably borrow an entity's `AnimPlayer`. |
+| `World::remove_anim_player` | `pub fn remove_anim_player(&mut self, id: EntityId) -> Option<AnimPlayer>` | Detach and return an entity's animation state. |
+| `World::anim_players_iter` | `pub fn anim_players_iter(&self) -> impl Iterator<Item = (EntityId, &AnimPlayer)> + '_` | Deterministic ascending-slot iteration over entities with `AnimPlayer`. |
+| `World::anim_players_iter_mut` | `pub fn anim_players_iter_mut(&mut self) -> impl Iterator<Item = (EntityId, &mut AnimPlayer)> + '_` | Mutable deterministic ascending-slot iteration over `AnimPlayer` components. |
+| `World::stats` | `pub fn stats(&self) -> WorldStats` | Entity, slot, free-slot and per-component counts (including `anim_players`). |
+| `AnimPlayer` | `pub struct AnimPlayer` | Data-driven animation playback component: graph/clip keys, time/speed/paused/looping, blend weight, root-motion flag, float/bool params, last root delta/yaw and active notify names. |
+| `AnimPlayer::new` | `pub fn new(graph_id: impl Into<String>) -> Self` | Create a player with neutral defaults (speed 1, looping, full weight, root motion on). |
+| `AnimPlayer::with_clip` | `pub fn with_clip(mut self, clip_id: impl Into<String>) -> Self` | Select the initial clip key. |
+| `AnimPlayer::set_float` | `pub fn set_float(&mut self, name: impl Into<String>, value: f32)` | Set/insert a named float parameter; non-finite values clamp safely to `0.0`. |
+| `AnimPlayer::get_float` | `pub fn get_float(&self, name: &str) -> f32` | Read a named float parameter (`0.0` when absent). |
+| `AnimPlayer::set_bool` | `pub fn set_bool(&mut self, name: impl Into<String>, value: bool)` | Set/insert a named boolean parameter. |
+| `AnimPlayer::get_bool` | `pub fn get_bool(&self, name: &str) -> bool` | Read a named boolean parameter (`false` when absent). |
 | `Transform` | `pub struct Transform { pub pos: Vec3, pub rot: Quat, pub scale: Vec3 }` | Position/rotation/scale component with `matrix()` and finite validation helper. |
 | `Name` | `pub struct Name(pub String)` | Optional human-readable entity name component. |
 | `Bounds` | `pub struct Bounds { pub half_extents: Vec3 }` | Local AABB half-extents component. |
@@ -50,7 +67,7 @@ Built-in components: `Name`, `Transform`, `Bounds`, `Tags`, `Kind`, `Velocity`, 
 | `MeshRef` | `pub struct MeshRef(pub String)` | Mesh asset reference component. |
 | `ColliderRef` | `pub struct ColliderRef(pub String)` | Collider reference component. |
 | `SceneDesc` | `pub struct SceneDesc` | Unified scene description: name, seed, time_of_day and entities. |
-| `EntitySpec` | `pub struct EntitySpec` | Optional component fields for one scene entity; builder helpers `with_name`, `with_kind`, `with_transform`. |
+| `EntitySpec` | `pub struct EntitySpec` | Optional component fields for one scene entity; builder helpers `with_name`, `with_kind`, `with_transform`, `with_anim_player`. |
 | `SceneDesc::apply_to` | `pub fn apply_to(&self, world: &mut World) -> Vec<EntityId>` | Spawn all described entities deterministically and return their ids. |
 | `SceneDesc::snapshot` | `pub fn snapshot(world: &World) -> SceneDesc` | Capture the world in deterministic ascending slot order. |
 | `Command` | `pub enum Command` | Typed commands: `Spawn`, `Despawn`, `SetTransform`, `SetVelocity`, `Step`, `QueryEntity`, `ListEntities`, `WorldStats`. |
@@ -113,8 +130,9 @@ out-of-range `ticks > 10000`, and `dt` outside `(0, 1]`. Errors never panic and 
 
 ## Tests
 
-- `nice -n 10 cargo test --release -p nocturne_world` — 37 unit tests: generational reuse and stale-id
+- `nice -n 10 cargo test --release -p nocturne_world` — 39 unit tests: generational reuse and stale-id
   rejection, dense component insert/get/remove, deterministic sorted-slot iteration, scene apply/snapshot
+  round-trip, `AnimPlayer` defaults/param clamping, CRUD + sorted iteration + despawn cleanup + scene
   round-trip, valid and invalid JSON commands (NaN, Inf, out-of-range dt/ticks, dead/stale/unknown entities,
   malformed JSON, unknown command, invalid scale/rotation/light), JSON parser escapes/duplicate keys/depth,
   bit-deterministic fixed-step velocity integration, 7 environment tests covering season tints/daylight,

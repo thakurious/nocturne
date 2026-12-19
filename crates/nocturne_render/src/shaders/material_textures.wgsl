@@ -42,6 +42,11 @@ struct MatOut {
     ao: f32,
     clearcoat: f32,
     clearcoat_roughness: f32,
+    subsurface: f32,
+    subsurface_color: vec3f,
+    sheen: f32,
+    sheen_roughness: f32,
+    sheen_color: vec3f,
 }
 
 struct Layer {
@@ -268,10 +273,17 @@ fn eval_material_core(mid: u32, p: vec3f, n: vec3f, t: vec4f, uv: vec2f, raw_ddx
     let cc_raw = bitcast<f32>(m.terrain.w);
     let clearcoat = clamp(m.emissive.w, 0.0, 1.0);
     let clearcoat_roughness = select(0.08, clamp(cc_raw, 0.04, 1.0), cc_raw == cc_raw);
+    let subsurface = clamp(m.organic.x, 0.0, 1.0);
+    let sheen = clamp(m.organic.y, 0.0, 1.0);
+    let sheen_roughness = select(0.5, clamp(m.organic.z, 0.08, 1.0), m.organic.z == m.organic.z);
+    let subsurface_color = max(m.organic_subsurface_color.rgb, vec3f(0.0));
+    let sheen_color = max(m.organic_sheen_color.rgb, vec3f(0.0));
     var o: MatOut;
     if ((u32(MK.b.y) & 8u) != 0u) {   // profiling floor: no texture fetches at all
         o.albedo = vec3f(0.3); o.normal = n; o.roughness = 0.6; o.metallic = 0.0; o.ao = 1.0;
         o.clearcoat = clearcoat; o.clearcoat_roughness = clearcoat_roughness;
+        o.subsurface = subsurface; o.subsurface_color = subsurface_color;
+        o.sheen = sheen; o.sheen_roughness = sheen_roughness; o.sheen_color = sheen_color;
         return o;
     }
     let to_eye = G.camera_pos.xyz - p;
@@ -322,6 +334,8 @@ fn eval_material_core(mid: u32, p: vec3f, n: vec3f, t: vec4f, uv: vec2f, raw_ddx
         o.ao = o_orm.r * vcol.a;
         o.clearcoat = clearcoat;
         o.clearcoat_roughness = clearcoat_roughness;
+        o.subsurface = subsurface; o.subsurface_color = subsurface_color;
+        o.sheen = sheen; o.sheen_roughness = sheen_roughness; o.sheen_color = sheen_color;
         return apply_detail(m, o, p, n, t, uv, duvdx, duvdy, ddx_p, ddy_p, true, dist);
     }
     var l: Layer;
@@ -341,6 +355,8 @@ fn eval_material_core(mid: u32, p: vec3f, n: vec3f, t: vec4f, uv: vec2f, raw_ddx
     o.ao = l.orm.r * vcol.a;
     o.clearcoat = clearcoat;
     o.clearcoat_roughness = clearcoat_roughness;
+    o.subsurface = subsurface; o.subsurface_color = subsurface_color;
+    o.sheen = sheen; o.sheen_roughness = sheen_roughness; o.sheen_color = sheen_color;
     return apply_detail(m, o, p, n, t, uv, duvdx, duvdy, ddx_p, ddy_p, tri, dist);
 }
 

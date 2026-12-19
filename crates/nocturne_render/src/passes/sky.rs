@@ -73,10 +73,11 @@ fn storage_rw_texture(device: &wgpu::Device, label: &str, size: (u32, u32), form
 }
 
 pub struct SkyPass {
-    pub lut_a: wgpu::TextureView,
-    pub lut_b: wgpu::TextureView,
+    /// Array view of both sky-view LUTs: layer 0 = sun, layer 1 = moon (group 1 binding 7).
+    pub sky_lut_view: wgpu::TextureView,
+    _lut_layer_views: [wgpu::TextureView; 2],
     pub aerial: wgpu::TextureView,
-    _keep: [wgpu::Texture; 3],
+    _keep: [wgpu::Texture; 2],
 
     // Kept alive for clarity even though the bind groups below hold their own references internally.
     _transmittance_view: wgpu::TextureView,
@@ -114,8 +115,31 @@ pub struct SkyPass {
 
 impl SkyPass {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, layouts: &BindLayouts) -> Self {
-        let (ta, lut_a) = storage_rw_texture(device, "sky-view LUT (sun)", SKYVIEW_SIZE, wgpu::TextureFormat::Rgba16Float);
-        let (tb, lut_b) = storage_rw_texture(device, "sky-view LUT (moon)", SKYVIEW_SIZE, wgpu::TextureFormat::Rgba16Float);
+        let lut_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sky-view LUT array (sun, moon)"),
+            size: wgpu::Extent3d { width: SKYVIEW_SIZE.0, height: SKYVIEW_SIZE.1, depth_or_array_layers: 2 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let sky_lut_view = lut_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let layer_view = |layer: u32| {
+            lut_tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: layer,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        };
+        let lut_a = layer_view(0);
+        let lut_b = layer_view(1);
         let t3 = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("aerial perspective volume"),
             size: wgpu::Extent3d { width: AERIAL_SIZE, height: AERIAL_SIZE, depth_or_array_layers: AERIAL_SIZE },
@@ -328,10 +352,10 @@ impl SkyPass {
         let fog_pipeline = mk("fog", "fs_fog", Some(fog_blend));
 
         Self {
-            lut_a,
-            lut_b,
+            sky_lut_view,
+            _lut_layer_views: [lut_a, lut_b],
             aerial,
-            _keep: [ta, tb, t3],
+            _keep: [lut_tex, t3],
             _transmittance_view: transmittance_view,
             _multiscatter_view: multiscatter_view,
             _keep_private: [transmittance_tex, multiscatter_tex],

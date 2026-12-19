@@ -5,11 +5,14 @@
 //! `SparseSet<T>` columns, and commands are parsed/serialised by the hand-written JSON codec in
 //! `command`. Library code never panics on bad input; command boundaries return structured errors.
 
+pub mod anim_player;
 pub mod command;
 pub mod entity;
 pub mod environment;
 pub mod scene;
 pub mod streaming;
+
+pub use anim_player::AnimPlayer;
 
 pub use command::{
     handle_command, handle_command_json, json_f32, json_f64, parse_command_json,
@@ -484,6 +487,63 @@ mod tests {
         assert!(!r.ok);
         assert_eq!(r.error.unwrap().code, "non_finite");
         assert_eq!(w.len(), 0);
+    }
+
+    #[test]
+    fn anim_player_crud_iteration_despawn_cleanup_and_scene_roundtrip() {
+        let mut w = World::new();
+        let a = spawn_default(&mut w);
+        let b = spawn_default(&mut w);
+        let mut pa = AnimPlayer::new("warrior").with_clip("walk_forward");
+        pa.set_float("speed", 2.0);
+        pa.set_bool("grip", true);
+        assert!(w.set_anim_player(a, pa.clone()));
+        assert!(w.set_anim_player(b, AnimPlayer::new("wyvern")));
+        assert!(!w.set_anim_player(EntityId::new(99, 1), AnimPlayer::new("ghost")));
+
+        assert_eq!(w.anim_player(a).unwrap().graph_id, "warrior");
+        assert_eq!(w.anim_player(a).unwrap().get_float("speed"), 2.0);
+        assert!(w.anim_player(a).unwrap().get_bool("grip"));
+        w.anim_player_mut(b).unwrap().set_float("phase", 0.4);
+        assert_eq!(w.anim_player(b).unwrap().get_float("phase"), 0.4);
+        assert_eq!(w.stats().anim_players, 2);
+
+        let immut: Vec<(u32, String)> = w
+            .anim_players_iter()
+            .map(|(id, p)| (id.index, p.graph_id.clone()))
+            .collect();
+        assert_eq!(immut, vec![(0, "warrior".into()), (1, "wyvern".into())]);
+        let mut count = 0usize;
+        for (id, p) in w.anim_players_iter_mut() {
+            p.time = id.index as f32 + 1.0;
+            count += 1;
+        }
+        assert_eq!(count, 2);
+        assert_eq!(w.anim_player(a).unwrap().time, 1.0);
+        assert_eq!(w.anim_player(b).unwrap().time, 2.0);
+
+        let scene = SceneDesc {
+            name: "anim".into(),
+            seed: 7,
+            time_of_day: 12.0,
+            entities: vec![
+                EntitySpec::new()
+                    .with_transform(Transform::from_pos(Vec3::new(1.0, 2.0, 3.0)))
+                    .with_anim_player(pa.clone()),
+            ],
+        };
+        let mut w2 = World::new();
+        let ids = scene.apply_to(&mut w2);
+        assert_eq!(w2.anim_player(ids[0]).unwrap(), &pa);
+        assert_eq!(scene.snapshot_named(&w2), scene);
+
+        let removed = w.remove_anim_player(a).unwrap();
+        assert_eq!(removed.graph_id, "warrior");
+        assert!(w.anim_player(a).is_none());
+        assert!(w.despawn(b));
+        assert_eq!(w.stats().anim_players, 0);
+        assert_eq!(w.anim_players_iter().count(), 0);
+        assert!(w.get::<AnimPlayer>(b).is_none());
     }
 
     #[test]

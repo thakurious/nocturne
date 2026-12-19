@@ -115,8 +115,15 @@ all compiled skills, swept blade tracker/ribbon validity, and the two-hero
 runtime performance budget. Unit tests live in `crates/nocturne_anim/src/unit_tests.rs`,
 and the 5-second wyvern gait gym test lives in `src/quadruped_gait.rs`
 (`wyvern_five_second_manoeuvre_locks_every_stance_paw_under_2mm`) plus the
-motion-matching trajectory predictor step-response test. 22 lib unit tests +
-6 acceptance tests pass.
+motion-matching trajectory predictor step-response test. The Wave 7 Pillar 1
+headless gym lives in `crates/nocturne_anim/tests/wave7_locomotion_gym.rs` and
+covers (1) biped flat + 18° slope + 0.22 m stair + 180° pivot locomotion through
+`AnimGraph` + `MotionMatching` + stride/orientation/slope `PoseWarping` +
+foot-locking (`< 2 mm/step` stance slip) plus target-aligned `MotionWarping`
+arrival; (2) `QuadrupedGaitSolver` four-paw tracking across ±0.35 m sinusoidal
+hills with smooth pelvis pitch/roll adaptation; and (3) an articulated
+`ActiveRagdollChain` PD-motor lateral-hit flinch and damped recovery. 22 lib
+unit tests + 6 acceptance tests + 3 Wave 7 gym tests pass.
 
 ```text
 nice -n 10 cargo test --release -p nocturne_anim --lib --test anim_combat_tests

@@ -206,7 +206,12 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
     let ao = ao_ss * mo.ao;
 #endif
 
-    let s = make_surface_coated(mo.albedo, mo.roughness, mo.metallic, ao, ng, max(dot(n, v), 1e-3), mo.clearcoat, mo.clearcoat_roughness);
+    let s = make_surface_organic(
+        mo.albedo, mo.roughness, mo.metallic, ao, ng, max(dot(n, v), 1e-3),
+        mo.clearcoat, mo.clearcoat_roughness,
+        mo.subsurface, mo.subsurface_color,
+        mo.sheen, mo.sheen_roughness, mo.sheen_color,
+    );
 
     // Key light (sun or moon), local lights, ambient: kept separate so the lighting debug views can isolate them.
     let sun_l = G.sun_dir.xyz;
@@ -216,7 +221,14 @@ fn fs_main(in: VsOut, @builtin(front_facing) front_facing: bool) -> FsOut {
     if (sun_vis > 0.01 && dot(G.sun_illum.xyz, vec3f(1.0)) > 1e-8 && (inst_flags & FLAG_VIEWMODEL) == 0u) {
         sun_vis *= contact_shadow(in.world, ng, view_depth);
     }
-    let direct = brdf_cos(n, v, sun_l, s) * G.sun_illum.xyz * sun_vis;
+    var direct = brdf_cos(n, v, sun_l, s) * G.sun_illum.xyz * sun_vis;
+    if (s.subsurface > 0.0) {
+        // Soft shadow floor so thin organic wings/ears/membranes glow when backlit.
+        let floor_vis = max(sun_vis, 0.22);
+        if (floor_vis > sun_vis) {
+            direct += subsurface_transmission(sun_l, n, v, s) * G.sun_illum.xyz * (floor_vis - sun_vis);
+        }
+    }
     let local = eval_local_lights(in.world, n, v, s);
 #ifdef FOLIAGE_CUTOUT
     // Upward-blended ambient normal lifts shadowed leaf undersides to rich deep canopy green.

@@ -104,7 +104,7 @@ Group 0 (`shaders/common.wgsl`, visible vertex+fragment):
 ```wgsl
 @group(0) @binding(0) var<uniform> G: Globals;
 @group(0) @binding(1) var<storage, read> instances: array<InstanceData>;   // 128 B each (culling.rs InstanceGpu)
-@group(0) @binding(2) var<storage, read> materials: array<Material>;       // 96 B each (resources.rs MaterialGpu)
+@group(0) @binding(2) var<storage, read> materials: array<Material>;       // 144 B each (resources.rs MaterialGpu; organic PBR fields appended)
 ```
 Group 1 (`shaders/lighting_bindings.wgsl`, fragment):
 ```wgsl
@@ -115,15 +115,18 @@ Group 1 (`shaders/lighting_bindings.wgsl`, fragment):
 @group(1) @binding(4) var<storage, read> clusters: ClusterBuffer; // dims + data: array<u32>  (stub)
 @group(1) @binding(5) var ao_tex: texture_2d<f32>;                // passes/gtao.rs R8Unorm, render res (stub 1x1 white)
 @group(1) @binding(6) var lin_samp: sampler;                      // linear clamp
-@group(1) @binding(7) var sky_lut_a: texture_2d<f32>;             // passes/sky.rs  (stub)
-@group(1) @binding(8) var sky_lut_b: texture_2d<f32>;
+@group(1) @binding(7) var sky_lut_ab: texture_2d_array<f32>;      // passes/sky.rs: layer 0 sun, layer 1 moon
 @group(1) @binding(9) var aerial_lut: texture_3d<f32>;
 @group(1) @binding(10) var prepass_depth: texture_depth_2d;
 @group(1) @binding(11) var gi_probes: texture_3d<f32>;
 @group(1) @binding(12) var local_shadow_atlas: texture_depth_2d;  // W9-B2 2048x2048 4x4 tile local shadow atlas
+@group(1) @binding(13) var reflection_probe_tex: texture_cube<f32>; // reflection probe / env fallback (Rgba16Float cube)
+@group(1) @binding(14) var<uniform> probe_data: ReflectionProbeData; // params(weight,max_mip,intensity,box), center, extents
 ```
 Grass's toroidal track map moved to the grass pass's private group 3 binding 4 so sampled textures per
-fragment stage stay within the 16-texture limit.
+fragment stage stay within the 16-texture limit. The two sky-view LUTs share one `texture_2d_array` binding
+(layer 0 = sun, layer 1 = moon), freeing one sampled-texture slot for the reflection-probe cubemap while
+keeping group 1 + group 2 at exactly 16 sampled textures per fragment stage.
 Group 2 (`shaders/material_textures.wgsl`): `tex_albedo` (Bc7 sRGB or Rgba8UnormSrgb), `tex_normal` (Bc5 or Rgba8, xy only), `tex_orm` (Bc7 or Rgba8) as
 `texture_2d_array<f32>` at bindings 0-2, `mat_samp` at 3 (trilinear, anisotropy and mip clamp from `RenderSettings::anisotropy` / `texture_detail`),
 `MK: MatKnobs` uniform at 4 (`RenderSettings::material`: detail, macro variation, dust, skirt, ablation bits; 64 B written every frame),
@@ -807,8 +810,9 @@ existing LUT presets untouched unless opted in).
   `shaders/ambient.wgsl`, `shaders/forward.wgsl`):**
   - `MaterialDesc::{clearcoat: f32, clearcoat_roughness: f32}` and
     `ImportedMaterialDesc::{clearcoat: f32, clearcoat_roughness: f32}` (defaults `0.0` / `0.08`; roughness
-    clamped `0.04..=1.0`). Packed into the existing 96-byte `MaterialGpu` without new buffers or layout
-    changes: `Material.emissive.w = clearcoat`, `Material.terrain.w = clearcoat_roughness` f32 bits.
+    clamped `0.04..=1.0`). Packed into the then-96-byte `MaterialGpu` (now 144 bytes with the appended
+    organic PBR fields below) without new buffers or layout changes to the existing fields:
+    `Material.emissive.w = clearcoat`, `Material.terrain.w = clearcoat_roughness` f32 bits.
   - `Surface` appends `clearcoat` / `clearcoat_roughness` at the end (existing `make_surface` callers stay
     compatible; `make_surface_coated` is used by the forward pass). Direct lighting evaluates a physically
     energy-conserving top dielectric clearcoat layer (GGX D + height-correlated Smith V + Schlick Fresnel
@@ -879,4 +883,51 @@ existing LUT presets untouched unless opted in).
     `+0.026 ms`; timing noise included).
   - Full render suite includes the two new GPU tests: 194 passed, 1 ignored doc-test across unit and
     integration binaries, 0 warnings, 0 wgpu validation errors, 0 unsafe.
+
+## Wave 7 Pillars 2–3: reflection probe fallback & organic PBR shading
+
+- **Reflection probe / environment cubemap fallback (`src/reflection_probe.rs`, `src/layouts.rs`,
+  `src/passes/sky.rs`, `shaders/ambient.wgsl`, `shaders/lighting_bindings.wgsl`):**
+  - `ReflectionProbeDesc` (re-exported from `lib.rs`) holds a linear HDR 6-face cube (`+X,-X,+Y,-Y,+Z,-Z`,
+    row-major `size x size`, `1..=256`), `intensity`, optional `center`/`extents` box bounds and `box_project`.
+    Constructors: `from_faces(size, &[[f32; 3]])` (sanitizing/padding bad data),
+    `solid_gradient(size, top, horizon, ground)` and `from_octahedral(size, &[[f32; 3]])`; builders
+    `with_intensity`, `with_bounds`, `with_box_project`.
+  - `Renderer::set_reflection_probe(&mut self, Option<&ReflectionProbeDesc>)` uploads an `Rgba16Float`
+    `TextureViewDimension::Cube` with a deterministic GGX-prefiltered roughness mip chain (32-sample
+    Hammersley GGX prefilter per mip). `None` binds a 1×1 black cube fallback with `probe_weight = 0` and
+    leaves `ambient_light` bit-identical to the analytic sky/ground environment.
+  - Group 1 binding 13 is the cube texture; binding 14 is a small uniform (`weight, max_mip, intensity,
+    box_project`, `center`, `extents`). `GlobalsGpu` stays at 1760 B. The sun/moon sky-view LUTs were packed
+    into binding 7 as one `texture_2d_array` so the fragment stage stays at exactly 16 sampled textures.
+  - When a probe is active, `ambient_light` blends its roughness-filtered sample into both base specular
+    and clearcoat reflection (with optional world-space box-projection parallax corrected lookup).
+- **Organic PBR shading (`src/types.rs`, `src/resources.rs`, `shaders/{common,surface,pbr,material_textures,forward,local_lights,ambient}.wgsl`):**
+  - `MaterialDesc` appends `subsurface: f32` (`0.0..=1.0`, default `0.0`), `subsurface_color: [f32; 3]`
+    (default `[1.0, 0.35, 0.20]`), `sheen: f32` (`0.0..=1.0`, default `0.0`),
+    `sheen_roughness: f32` (`0.08..=1.0`, default `0.5`) and `sheen_color: [f32; 3]` (default white).
+    `MaterialGpu` grows from 96 to 144 bytes (three appended `vec4` fields, 16-byte aligned, layout matches
+    WGSL `Material`); imported materials keep neutral organic defaults.
+  - **Subsurface (`subsurface > 0`)**: energy-conserving wrap diffuse + view-dependent backlit transmission
+    `pow(clamp(dot(v, -l - n * 0.35), 0.0, 1.0), 3.0) * subsurface * subsurface_color` (tinted by diffuse
+    albedo / π) driven by the key sun/moon light (with a soft `0.22` shadow floor so thin wings/ears/leaves
+    glow when backlit) and clustered local lights. `subsurface <= 0` takes the exact legacy PBR path.
+  - **Sheen (`sheen > 0`)**: Estevez-Kulla Charlie NDF + Neubelt visibility grazing lobe in `brdf_cos` plus
+    an ambient grazing environment sheen term in `ambient_light`, attenuated by `1 - metallic`.
+    `subsurface <= 0 && sheen <= 0` early-outs with zero extra lobe work and bit-identical shading.
+  - `photoreal_materials.rs` adds two GPU tests: `reflection_probe_fallback_illuminates_glossy_sphere_without_ssr`
+    (SSR off, metallic+clearcoat sphere: base RGB `[0.12, 0.12, 0.12]` -> probe RGB
+    `[191.6, 143.0, 242.0]`, clearing the probe restores the analytic baseline; 0 wgpu errors) and
+    `organic_subsurface_backlit_and_cloth_sheen_lobe` (backlit skin sphere luma `73.11 -> 114.72`, R/B
+    `2.27 -> 2.70`; dark cloth sphere grazing rim `7.49 -> 78.55` (10.5×) with center `11.36 -> 12.89`).
+
+### Entry points (Wave 7)
+
+| Name | Signature | When to use |
+|---|---|---|
+| `ReflectionProbeDesc` | `pub struct ReflectionProbeDesc` | Environment cubemap description (linear HDR faces, intensity, optional box bounds) for `Renderer::set_reflection_probe`. |
+| `ReflectionProbeDesc::from_faces` | `pub fn from_faces(size: u32, faces_rgb_f32: &[[f32; 3]]) -> Self` | Six-face linear RGB cube (`+X,-X,+Y,-Y,+Z,-Z`), sanitized/padded safely. |
+| `ReflectionProbeDesc::solid_gradient` | `pub fn solid_gradient(size: u32, top: [f32; 3], horizon: [f32; 3], ground: [f32; 3]) -> Self` | Baked procedural vertical sky/ground gradient probe. |
+| `ReflectionProbeDesc::from_octahedral` | `pub fn from_octahedral(size: u32, octa_rgb_f32: &[[f32; 3]]) -> Self` | Convert a square octahedral linear RGB map into six cube faces. |
+| `Renderer::set_reflection_probe` | `pub fn set_reflection_probe(&mut self, probe: Option<&crate::reflection_probe::ReflectionProbeDesc>)` | Install or clear (`None`) the roughness-prefiltered reflection probe fallback behind Hi-Z SSR. |
 

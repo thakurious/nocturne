@@ -58,12 +58,15 @@ impl BindLayouts {
                 buf(4, f, ro),
                 float_tex(5, f, TextureViewDimension::D2),
                 samp(6, f, SamplerBindingType::Filtering),
-                float_tex(7, f, TextureViewDimension::D2),
-                float_tex(8, f, TextureViewDimension::D2),
+                // Sky-view LUT array (layer 0 = sun, layer 1 = moon): one sampled slot frees binding 13
+                // for the reflection-probe cubemap while staying at 16 sampled textures/stage.
+                float_tex(7, f, TextureViewDimension::D2Array),
                 float_tex(9, f, TextureViewDimension::D3),
                 depth_tex(10, f, TextureViewDimension::D2), // scene depth (prepass), for contact shadows
                 float_tex(11, f, TextureViewDimension::D3), // probe irradiance (gi.rs)
                 depth_tex(12, f, TextureViewDimension::D2), // local shadow atlas (4x4 tiles)
+                float_tex(13, f, TextureViewDimension::Cube), // reflection probe / environment fallback
+                buf(14, f, BufferBindingType::Uniform), // reflection probe params/center/extents
             ],
         });
         let material = device.create_bind_group_layout(&BindGroupLayoutDescriptor {

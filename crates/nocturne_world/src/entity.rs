@@ -9,6 +9,8 @@ use std::fmt;
 
 use glam::{Quat, Vec3};
 
+use crate::anim_player::AnimPlayer;
+
 /// A stable handle to a spawned entity. Reusing a slot bumps its generation, so a
 /// stale handle is rejected instead of addressing the new occupant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -115,6 +117,28 @@ impl<T> SparseSet<T> {
         let mut order: Vec<usize> = (0..self.entities.len()).collect();
         order.sort_by_key(|&i| self.entities[i]);
         order.into_iter().map(move |i| (self.entities[i], &self.dense[i]))
+    }
+
+    /// Mutable entries sorted by entity slot index. Reorders the dense column once so
+    /// the returned iterator borrows the dense slice directly (safe, no `unsafe`).
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (u32, &mut T)> + '_ {
+        let entities_old = std::mem::take(&mut self.entities);
+        let dense_old = std::mem::take(&mut self.dense);
+        let mut pairs: Vec<(u32, T)> = entities_old.into_iter().zip(dense_old).collect();
+        pairs.sort_by_key(|(index, _)| *index);
+        let n = pairs.len();
+        let mut entities = Vec::with_capacity(n);
+        let mut dense = Vec::with_capacity(n);
+        self.sparse.clear();
+        for (dense_idx, (index, value)) in pairs.into_iter().enumerate() {
+            self.ensure_sparse(index as usize);
+            self.sparse[index as usize] = Some(dense_idx as u32);
+            entities.push(index);
+            dense.push(value);
+        }
+        self.entities = entities;
+        self.dense = dense;
+        self.entities.iter().copied().zip(self.dense.iter_mut())
     }
 }
 
@@ -246,6 +270,7 @@ impl_component!(Velocity, velocities);
 impl_component!(LightNode, lights);
 impl_component!(MeshRef, meshes);
 impl_component!(ColliderRef, colliders);
+impl_component!(AnimPlayer, anim_players);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Slot {
@@ -267,6 +292,7 @@ pub struct World {
     lights: SparseSet<LightNode>,
     meshes: SparseSet<MeshRef>,
     colliders: SparseSet<ColliderRef>,
+    anim_players: SparseSet<AnimPlayer>,
 }
 
 impl World {
@@ -304,6 +330,7 @@ impl World {
         let _ = self.lights.remove(index);
         let _ = self.meshes.remove(index);
         let _ = self.colliders.remove(index);
+        let _ = self.anim_players.remove(index);
         self.free.push(index);
         true
     }
@@ -372,6 +399,62 @@ impl World {
         T::remove_column(self, id.index)
     }
 
+    /// Attach (or replace) an [`AnimPlayer`] on a live entity.
+    pub fn set_anim_player(&mut self, id: EntityId, player: AnimPlayer) -> bool {
+        if !self.is_alive(id) {
+            return false;
+        }
+        self.anim_players.insert(id.index, player);
+        true
+    }
+
+    /// Borrow the entity's [`AnimPlayer`], if present.
+    pub fn anim_player(&self, id: EntityId) -> Option<&AnimPlayer> {
+        if !self.is_alive(id) {
+            return None;
+        }
+        self.anim_players.get(id.index)
+    }
+
+    /// Mutably borrow the entity's [`AnimPlayer`], if present.
+    pub fn anim_player_mut(&mut self, id: EntityId) -> Option<&mut AnimPlayer> {
+        if !self.is_alive(id) {
+            return None;
+        }
+        self.anim_players.get_mut(id.index)
+    }
+
+    /// Remove and return the entity's [`AnimPlayer`], if present.
+    pub fn remove_anim_player(&mut self, id: EntityId) -> Option<AnimPlayer> {
+        if !self.is_alive(id) {
+            return None;
+        }
+        self.anim_players.remove(id.index)
+    }
+
+    /// Iterate every live entity with an [`AnimPlayer`] in deterministic slot order.
+    pub fn anim_players_iter(&self) -> impl Iterator<Item = (EntityId, &AnimPlayer)> + '_ {
+        self.anim_players.iter().filter_map(move |(index, player)| {
+            let slot = self.slots.get(index as usize)?;
+            slot.alive
+                .then_some((EntityId::new(index, slot.generation), player))
+        })
+    }
+
+    /// Mutably iterate every live entity with an [`AnimPlayer`] in deterministic slot order.
+    pub fn anim_players_iter_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (EntityId, &mut AnimPlayer)> + '_ {
+        let slots = &self.slots;
+        self.anim_players
+            .iter_mut()
+            .filter_map(move |(index, player)| {
+                let slot = slots.get(index as usize)?;
+                slot.alive
+                    .then_some((EntityId::new(index, slot.generation), player))
+            })
+    }
+
     /// Fixed-step semi-implicit Euler position integration over entities with Velocity + Transform.
     /// Iterates slots in ascending index order so results are independent of spawn/despawn history.
     pub fn integrate_velocity(&mut self, dt: f32) -> usize {
@@ -407,6 +490,7 @@ impl World {
             lights: self.lights.len(),
             meshes: self.meshes.len(),
             colliders: self.colliders.len(),
+            anim_players: self.anim_players.len(),
         }
     }
 
@@ -426,12 +510,13 @@ pub struct WorldStats {
     pub lights: usize,
     pub meshes: usize,
     pub colliders: usize,
+    pub anim_players: usize,
 }
 
 impl WorldStats {
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"entities\":{},\"slots\":{},\"free_slots\":{},\"names\":{},\"transforms\":{},\"bounds\":{},\"tags\":{},\"kinds\":{},\"velocities\":{},\"lights\":{},\"meshes\":{},\"colliders\":{}}}",
+            "{{\"entities\":{},\"slots\":{},\"free_slots\":{},\"names\":{},\"transforms\":{},\"bounds\":{},\"tags\":{},\"kinds\":{},\"velocities\":{},\"lights\":{},\"meshes\":{},\"colliders\":{},\"anim_players\":{}}}",
             self.entities,
             self.slots,
             self.free_slots,
@@ -443,7 +528,8 @@ impl WorldStats {
             self.velocities,
             self.lights,
             self.meshes,
-            self.colliders
+            self.colliders,
+            self.anim_players
         )
     }
 }

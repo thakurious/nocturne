@@ -585,6 +585,17 @@ pub struct MaterialDesc<'a> {
     pub clearcoat: f32,
     /// Perceptual roughness of the clearcoat lobe, clamped `0.04..=1.0` (default 0.08).
     pub clearcoat_roughness: f32,
+    /// Organic subsurface wrap + backlit transmission strength `0.0..=1.0` (`0.0` = off, zero extra cost).
+    /// Suited to skin, dragon wing membranes, ears, leaves and wax.
+    pub subsurface: f32,
+    /// Linear RGB transmission tint for the subsurface term (default warm dermal `[1.0, 0.35, 0.20]`).
+    pub subsurface_color: [f32; 3],
+    /// Grazing cloth/velvet Charlie sheen lobe weight `0.0..=1.0` (`0.0` = off, zero extra cost).
+    pub sheen: f32,
+    /// Perceptual roughness of the sheen lobe, clamped `0.08..=1.0` (default 0.5).
+    pub sheen_roughness: f32,
+    /// Linear RGB tint of the sheen lobe (default neutral white `[1.0, 1.0, 1.0]`).
+    pub sheen_color: [f32; 3],
 }
 
 impl<'a> MaterialDesc<'a> {
@@ -607,6 +618,11 @@ impl<'a> MaterialDesc<'a> {
             double_sided: false, // W4-W8
             clearcoat: 0.0,
             clearcoat_roughness: 0.08,
+            subsurface: 0.0,
+            subsurface_color: [1.0, 0.35, 0.20],
+            sheen: 0.0,
+            sheen_roughness: 0.5,
+            sheen_color: [1.0, 1.0, 1.0],
         }
     }
 }

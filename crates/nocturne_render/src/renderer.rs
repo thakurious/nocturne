@@ -96,6 +96,8 @@ pub struct Renderer {
     tracks: TracksPass,    // [7a-] wave 6 W6-4: GPU toroidal ground deformation tracks (before opaque)
     trails: TrailPass,     // [8c] wave 7 W7-1A: additive/alpha blade ribbon trails before TAA/bloom
     ssr: SsrPass,          // [8d] W8-4A: screen-space reflections for wet puddles / glossy surfaces, before TAA
+    reflection_probe: crate::reflection_probe::ReflectionProbeResources, // group 1 binding 13 fallback
+    reflection_probe_buf: wgpu::Buffer, // group 1 binding 14: params/center/extents
     skinning: SkinnedGpu,  // wave 7 W7-1A: GPU dual-quaternion skinning resources
     skinned_instances: Vec<SkinnedInstance>,
     trail_ribbons: Vec<TrailRibbon>,
@@ -165,6 +167,14 @@ impl Renderer {
         let tracks = TracksPass::new(&device);
         let trails = TrailPass::new(&device, &layouts);
         let ssr = SsrPass::new(&device);
+        let reflection_probe = crate::reflection_probe::ReflectionProbeResources::fallback(&device, &queue);
+        let reflection_probe_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("reflection probe uniforms"),
+            size: 48,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&reflection_probe_buf, 0, &[0u8; 48]);
         materials.set_tracks_view(&device, &layouts.material, tracks.track_view().clone());
         let taa = TaaPass::new(&device);
         let post = PostPass::new(&device, &queue, &layouts);
@@ -210,6 +220,8 @@ impl Renderer {
             tracks,
             trails,
             ssr,
+            reflection_probe,
+            reflection_probe_buf,
             skinning,
             skinned_instances: Vec::new(),
             trail_ribbons: Vec::new(),
@@ -268,12 +280,13 @@ impl Renderer {
                 e(4, self.clusters.cluster_buffer.as_entire_binding()),
                 e(5, R::TextureView(self.gtao.ao_view())),
                 e(6, R::Sampler(&self.lin_sampler)),
-                e(7, R::TextureView(&self.sky.lut_a)),
-                e(8, R::TextureView(&self.sky.lut_b)),
+                e(7, R::TextureView(&self.sky.sky_lut_view)),
                 e(9, R::TextureView(&self.sky.aerial)),
                 e(10, R::TextureView(depth)),
                 e(11, R::TextureView(&self.gi.view)),
                 e(12, R::TextureView(&self.shadows.local_atlas_view)),
+                e(13, R::TextureView(&self.reflection_probe.view)),
+                e(14, self.reflection_probe_buf.as_entire_binding()),
             ],
         })
     }
@@ -351,6 +364,15 @@ impl Renderer {
 
     pub fn textures_compressed(&self) -> bool {
         self.materials.is_compressed()
+    }
+
+    /// Install (or clear with `None`) the reflection probe / environment fallback cubemap behind Hi-Z SSR.
+    /// `None` binds a 1x1 fallback cube with `probe_weight = 0`, keeping ambient radiance bit-identical.
+    pub fn set_reflection_probe(&mut self, probe: Option<&crate::reflection_probe::ReflectionProbeDesc>) {
+        self.reflection_probe = match probe {
+            Some(desc) => crate::reflection_probe::ReflectionProbeResources::upload(&self.device, &self.queue, desc),
+            None => crate::reflection_probe::ReflectionProbeResources::fallback(&self.device, &self.queue),
+        };
     }
 
     pub fn create_material(&mut self, desc: &MaterialDesc) -> MaterialId {
@@ -706,6 +728,21 @@ impl Renderer {
             wind_gust_strength: (self.weather.wind_boost.length() / 4.0).clamp(0.0, 1.0),
         });
         self.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
+        let probe_uniform: [f32; 12] = [
+            self.reflection_probe.params[0],
+            self.reflection_probe.params[1],
+            self.reflection_probe.params[2],
+            self.reflection_probe.params[3],
+            self.reflection_probe.center[0],
+            self.reflection_probe.center[1],
+            self.reflection_probe.center[2],
+            0.0,
+            self.reflection_probe.extents[0],
+            self.reflection_probe.extents[1],
+            self.reflection_probe.extents[2],
+            0.0,
+        ];
+        self.queue.write_buffer(&self.reflection_probe_buf, 0, bytemuck::cast_slice(&probe_uniform));
 
         let mut mat = settings.material;
         if mat.ground_radius == 0.0 {

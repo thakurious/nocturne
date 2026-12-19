@@ -133,10 +133,10 @@ fn water_sky(dir: vec3f) -> vec3f {
     var col = vec3f(0.0);
     let twilight = smoothstep(-0.31, -0.10, G.celestial_sun.y);
     if (twilight > 0.001 && G.celestial_sun.w > 0.0) {
-        col += sample_sky_view(sky_lut_a, dir, G.celestial_sun.xyz) * G.celestial_sun.w * twilight;
+        col += sample_sky_view(sky_lut_ab, 0, dir, G.celestial_sun.xyz) * G.celestial_sun.w * twilight;
     }
     if (dot(G.moon_color.xyz, vec3f(1.0)) > 1.0e-5) {
-        col += sample_sky_view(sky_lut_b, dir, G.celestial_moon.xyz) * G.moon_color.xyz;
+        col += sample_sky_view(sky_lut_ab, 1, dir, G.celestial_moon.xyz) * G.moon_color.xyz;
     }
     let night = clamp(1.0 - G.exposure.w, 0.0, 1.0);
     if (night > 0.001) {

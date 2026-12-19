@@ -22,15 +22,21 @@ fn eval_one_light(l: GpuLight, world_pos: vec3f, n: vec3f, v: vec3f, s: Surface)
         atten = atten * t * t * (3.0 - 2.0 * t);
     }
     if (atten <= 0.0) { return vec3f(0.0); }
+    let base_atten = atten;
+    var shadow_vis = 1.0;
     if (l.spot_params.y >= 0.0) {
         if (l.color_kind.w > 0.5) {
-            atten = atten * spot_shadow(u32(l.spot_params.y), world_pos, s.ng, ldir);
+            shadow_vis = spot_shadow(u32(l.spot_params.y), world_pos, s.ng, ldir);
         } else {
-            atten = atten * point_shadow(u32(l.spot_params.y), l.pos_radius.xyz, world_pos, s.ng, ldir);
+            shadow_vis = point_shadow(u32(l.spot_params.y), l.pos_radius.xyz, world_pos, s.ng, ldir);
         }
-        if (atten <= 0.0) { return vec3f(0.0); }
+        if (shadow_vis * base_atten <= 0.0 && s.subsurface <= 0.0) { return vec3f(0.0); }
     }
-    return brdf_cos(n, v, ldir, s) * l.color_kind.xyz * atten;
+    let lit = brdf_cos(n, v, ldir, s) * l.color_kind.xyz * (base_atten * shadow_vis);
+    if (s.subsurface <= 0.0 || shadow_vis >= 0.999) { return lit; }
+    // Thin-wing / leaf backlit glow keeps a soft shadow floor even when the light is occluded.
+    let floor_vis = max(shadow_vis, 0.22);
+    return lit + subsurface_transmission(ldir, n, v, s) * l.color_kind.xyz * (base_atten * (floor_vis - shadow_vis));
 }
 
 // Must match passes/clusters.rs (CL_Z_NEAR, CL_Z_FAR).

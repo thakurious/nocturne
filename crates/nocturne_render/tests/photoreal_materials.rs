@@ -742,6 +742,60 @@ fn photoreal_added_gpu_overhead_under_half_ms_1920x1200_high() {
     assert_eq!(gpu.errors(), 0);
 }
 
+fn sphere_mean_rgb(px: &[u8], w: u32, h: u32, cam: &Camera, center: Vec3, radius: f32) -> [f32; 3] {
+    let (cx, cy, depth) = project_px(cam, w, h, center);
+    let fov = cam.fov_y * 0.5;
+    let r_px = radius * (h as f32 * 0.5) / (depth * fov.tan()).max(1e-4);
+    let x0 = ((cx - r_px).floor() as i32).clamp(0, w as i32 - 1);
+    let x1 = ((cx + r_px).ceil() as i32).clamp(0, w as i32 - 1);
+    let y0 = ((cy - r_px).floor() as i32).clamp(0, h as i32 - 1);
+    let y1 = ((cy + r_px).ceil() as i32).clamp(0, h as i32 - 1);
+    let mut sum = [0.0f64; 3];
+    let mut n = 0usize;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            if dx * dx + dy * dy <= r_px * r_px {
+                let i = ((y as usize) * w as usize + x as usize) * 4;
+                for c in 0..3 {
+                    sum[c] += px[i + c] as f64;
+                }
+                n += 1;
+            }
+        }
+    }
+    let n = n.max(1) as f64;
+    [(sum[0] / n) as f32, (sum[1] / n) as f32, (sum[2] / n) as f32]
+}
+
+/// Mean luma over a radial band of a projected sphere (`r0`/`r1` fractions of the apparent radius).
+fn sphere_ring_luma(px: &[u8], w: u32, h: u32, cam: &Camera, center: Vec3, radius: f32, r0: f32, r1: f32) -> f32 {
+    let (cx, cy, depth) = project_px(cam, w, h, center);
+    let fov = cam.fov_y * 0.5;
+    let r_px = radius * (h as f32 * 0.5) / (depth * fov.tan()).max(1e-4);
+    let outer = (r_px * r1).ceil() as i32;
+    let x0 = ((cx - outer as f32).floor() as i32).clamp(0, w as i32 - 1);
+    let x1 = ((cx + outer as f32).ceil() as i32).clamp(0, w as i32 - 1);
+    let y0 = ((cy - outer as f32).floor() as i32).clamp(0, h as i32 - 1);
+    let y1 = ((cy + outer as f32).ceil() as i32).clamp(0, h as i32 - 1);
+    let mut sum = 0.0f64;
+    let mut n = 0usize;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let d2 = dx * dx + dy * dy;
+            if d2 >= (r_px * r0) * (r_px * r0) && d2 <= (r_px * r1) * (r_px * r1) {
+                let i = ((y as usize) * w as usize + x as usize) * 4;
+                sum += luma(&px[i..i + 4]) as f64;
+                n += 1;
+            }
+        }
+    }
+    (sum / n.max(1) as f64) as f32
+}
+
 fn region_luma_stats(px: &[u8], w: u32, h: u32, cam: &Camera, center: Vec3, radius: f32) -> (f32, f32, f32, f32) {
     let (cx, cy, depth) = project_px(cam, w, h, center);
     let fov = cam.fov_y * 0.5;
@@ -909,6 +963,341 @@ fn clearcoat_lacquer_ssr_reflection_and_wet_weathered_sheen() {
     assert!(
         wm > coat_mean * 0.35,
         "wet weathered clearcoat must not be crushed dark by pore weathering/puddle clamp: dry mean {coat_mean:.2}, wet mean {wm:.2}"
+    );
+    assert_eq!(gpu.errors(), 0);
+}
+
+fn organic_settings() -> RenderSettings {
+    let mut s = base_settings();
+    s.render_scale = 1.0;
+    s.taa = false;
+    s.bloom = false;
+    s.sharpen = 0.0;
+    s.post.grain = 0.0;
+    s.post.vignette = 0.0;
+    s.post.bloom_strength = 0.0;
+    s.post.contrast = 1.0;
+    s.post.saturation = 1.0;
+    s.post.color_grade = ColorGrade::default();
+    s.post.tonemapper = Tonemapper::Neutral;
+    s.material.weathering = 0.0;
+    s.volumetric_fog_quality = Level::Off;
+    s.fog_quality = Level::Off;
+    s.clouds_quality = Level::Off;
+    s.gtao_quality = Level::Off;
+    s.contact_shadows = Level::Off;
+    s.ssr_quality = Level::Off;
+    s.ssr = false;
+    s.shadows = ShadowSettings { size: 512, cascades: 0, distance: 40.0 };
+    s
+}
+
+#[test]
+fn reflection_probe_fallback_illuminates_glossy_sphere_without_ssr() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = match create_device(None) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("SKIP (no GPU): {e}");
+            return;
+        }
+    };
+    let (w, h) = (512u32, 320u32);
+    let mut settings = organic_settings();
+    settings.ssr_quality = Level::Off;
+    let mut r = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, w, h, settings);
+
+    let albedo = TextureData::solid(8, 8, TextureKind::Srgb, [170, 170, 170, 255]);
+    let normal = TextureData::solid(8, 8, TextureKind::Linear, [128, 128, 255, 255]);
+    let orm = TextureData::solid(8, 8, TextureKind::Linear, [255, 40, 255, 128]);
+    let mut desc = MaterialDesc::standard(&albedo, &normal, &orm);
+    desc.base_color = [1.0, 1.0, 1.0, 1.0];
+    desc.roughness = 1.0;
+    desc.metallic = 1.0;
+    desc.clearcoat = 1.0;
+    desc.clearcoat_roughness = 0.04;
+    let mat = r.create_material(&desc);
+
+    let sphere_mesh = r.upload_mesh(&uv_sphere(28, 44));
+    let center = Vec3::new(0.0, 0.0, 0.0);
+    let radius = 0.55f32;
+    let xf = Mat4::from_scale_rotation_translation(Vec3::splat(radius), Quat::IDENTITY, center);
+    let cam = Camera::look_at(Vec3::new(0.0, 0.0, 2.2), center, 42f32.to_radians());
+
+    let mut env = night_env();
+    env.sky_zenith = Vec3::splat(0.010);
+    env.sky_horizon = Vec3::splat(0.012);
+    env.ground_ambient = Vec3::splat(0.006);
+    env.ambient_fill = Vec3::ZERO;
+    env.ambient_cube = [Vec3::splat(0.010); 6];
+    env.sun_illuminance = Vec3::ZERO;
+    env.moon_illuminance = Vec3::ZERO;
+    env.ev100 = 9.7;
+    env.exposure_bias = 0.0;
+    env.cloud_coverage = 0.0;
+    env.fog_density = 0.0;
+
+    let render_one = |r: &mut Renderer| -> Vec<u8> {
+        let instances = [MeshInstance::new(sphere_mesh, mat, xf)];
+        let ui = UiDrawList::default();
+        let frame = RenderFrame {
+            camera: cam,
+            time: 0.4,
+            dt: 1.0 / 60.0,
+            env,
+            instances: &instances,
+            lights: &[],
+            particles: &[],
+            decals: &[],
+            lines: &[],
+            ui: &ui,
+            water: &[],
+            grass: None,
+            impostors: &[],
+        };
+        r.set_weather(&WeatherState::default());
+        r.reset_history();
+        let (px, _) = r.render_to_rgba8_with_stats(&frame);
+        assert_eq!(gpu.errors(), 0, "reflection probe frame must have zero wgpu validation errors");
+        assert!(px.chunks_exact(4).all(|p| p[3] == 255));
+        px
+    };
+
+    r.set_reflection_probe(None);
+    let base = render_one(&mut r);
+
+    // Vibrant magenta/cyan six-face probe with huge reflectivity shift.
+    let size = 16u32;
+    let face_colors: [[f32; 3]; 6] = [
+        [2.4, 0.03, 2.0], // +X magenta
+        [0.03, 2.0, 2.4], // -X cyan
+        [2.5, 0.08, 2.2], // +Y magenta
+        [0.05, 1.9, 2.1], // -Y cyan
+        [2.8, 0.03, 2.5], // +Z magenta
+        [0.03, 2.2, 2.6], // -Z cyan
+    ];
+    let mut faces = Vec::with_capacity((size * size * 6) as usize);
+    for face in 0..6usize {
+        for _ in 0..(size * size) {
+            faces.push(face_colors[face]);
+        }
+    }
+    let probe = ReflectionProbeDesc::from_faces(size, &faces)
+        .with_intensity(1.5)
+        .with_bounds(Vec3::ZERO, Vec3::splat(2.0))
+        .with_box_project(true);
+    r.set_reflection_probe(Some(&probe));
+    let probed = render_one(&mut r);
+
+    let base_rgb = sphere_mean_rgb(&base, w, h, &cam, center, radius);
+    let probe_rgb = sphere_mean_rgb(&probed, w, h, &cam, center, radius);
+    let center_i = ((h / 2) * w + w / 2) as usize * 4;
+    let corner_i = 0usize;
+    eprintln!(
+        "Reflection probe fallback (metallic+clearcoat sphere, SSR off): base RGB {:?} -> probe RGB {:?}; center base {:?} probe {:?}; corner base {:?} probe {:?}",
+        base_rgb,
+        probe_rgb,
+        &base[center_i..center_i + 4],
+        &probed[center_i..center_i + 4],
+        &base[corner_i..corner_i + 4],
+        &probed[corner_i..corner_i + 4]
+    );
+    assert!(base_rgb.iter().all(|v| v.is_finite()) && probe_rgb.iter().all(|v| v.is_finite()));
+    assert!(
+        probe_rgb[0] > base_rgb[0] + 10.0 && probe_rgb[2] > base_rgb[2] + 10.0,
+        "reflection probe must strongly raise magenta/cyan channels: base {:?} probe {:?}",
+        base_rgb,
+        probe_rgb
+    );
+    assert!(
+        probe_rgb[0] > probe_rgb[1] * 1.25 && probe_rgb[2] > probe_rgb[1] * 1.25,
+        "reflection probe chroma must match the magenta/cyan faces: probe {:?}",
+        probe_rgb
+    );
+
+    // Clearing the probe returns to the analytic baseline exactly.
+    r.set_reflection_probe(None);
+    let cleared = render_one(&mut r);
+    let cleared_rgb = sphere_mean_rgb(&cleared, w, h, &cam, center, radius);
+    for c in 0..3 {
+        assert!(
+            (cleared_rgb[c] - base_rgb[c]).abs() < 0.01,
+            "clearing the probe must restore exact analytic fallback (channel {c}: {:?} vs {:?})",
+            cleared_rgb,
+            base_rgb
+        );
+    }
+    assert_eq!(gpu.errors(), 0);
+}
+
+#[test]
+fn organic_subsurface_backlit_and_cloth_sheen_lobe() {
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = match create_device(None) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("SKIP (no GPU): {e}");
+            return;
+        }
+    };
+    let (w, h) = (512u32, 320u32);
+    let settings = organic_settings();
+    let mut r = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8UnormSrgb, w, h, settings);
+    r.set_reflection_probe(None);
+
+    let sphere_mesh = r.upload_mesh(&uv_sphere(28, 44));
+    let center = Vec3::new(0.0, 0.0, 0.0);
+    let radius = 0.55f32;
+    let xf = Mat4::from_scale_rotation_translation(Vec3::splat(radius), Quat::IDENTITY, center);
+    let cam = Camera::look_at(Vec3::new(0.0, 0.0, 2.2), center, 42f32.to_radians());
+
+    let render_one = |r: &mut Renderer, mat: MaterialId, env: Environment| -> Vec<u8> {
+        let instances = [MeshInstance::new(sphere_mesh, mat, xf)];
+        let ui = UiDrawList::default();
+        let frame = RenderFrame {
+            camera: cam,
+            time: 0.4,
+            dt: 1.0 / 60.0,
+            env,
+            instances: &instances,
+            lights: &[],
+            particles: &[],
+            decals: &[],
+            lines: &[],
+            ui: &ui,
+            water: &[],
+            grass: None,
+            impostors: &[],
+        };
+        r.set_weather(&WeatherState::default());
+        r.reset_history();
+        let (px, _) = r.render_to_rgba8_with_stats(&frame);
+        assert_eq!(gpu.errors(), 0, "organic PBR frame must have zero wgpu validation errors");
+        assert!(px.chunks_exact(4).all(|p| p[3] == 255));
+        px
+    };
+
+    // ---- 1. Subsurface scattering: backlit warm shadow-side transmission ----
+    let skin_albedo = TextureData::solid(8, 8, TextureKind::Srgb, [210, 160, 130, 255]);
+    let normal = TextureData::solid(8, 8, TextureKind::Linear, [128, 128, 255, 255]);
+    let skin_orm = TextureData::solid(8, 8, TextureKind::Linear, [255, 190, 0, 128]);
+    let mut skin_desc = MaterialDesc::standard(&skin_albedo, &normal, &skin_orm);
+    skin_desc.base_color = [1.0, 1.0, 1.0, 1.0];
+    skin_desc.roughness = 1.0;
+    skin_desc.metallic = 1.0;
+    let skin_plain = r.create_material(&skin_desc);
+    let mut skin_sub_desc = MaterialDesc::standard(&skin_albedo, &normal, &skin_orm);
+    skin_sub_desc.base_color = [1.0, 1.0, 1.0, 1.0];
+    skin_sub_desc.roughness = 1.0;
+    skin_sub_desc.metallic = 1.0;
+    skin_sub_desc.subsurface = 0.85;
+    skin_sub_desc.subsurface_color = [1.0, 0.35, 0.20];
+    let skin_sub = r.create_material(&skin_sub_desc);
+
+    // Light is directly behind the sphere relative to the camera (+Z camera, light -Z).
+    let mut backlit = night_env();
+    backlit.sun_dir = Vec3::new(0.0, 0.0, -1.0);
+    backlit.sun_illuminance = Vec3::splat(4.0);
+    backlit.moon_illuminance = Vec3::ZERO;
+    backlit.sky_zenith = Vec3::splat(0.60);
+    backlit.sky_horizon = Vec3::splat(0.70);
+    backlit.ground_ambient = Vec3::splat(0.50);
+    backlit.ambient_cube = [Vec3::splat(0.80); 6];
+    backlit.ambient_fill = Vec3::ZERO;
+    backlit.cloud_coverage = 0.0;
+    backlit.fog_density = 0.0;
+    backlit.ev100 = 9.7;
+    backlit.exposure_bias = 0.0;
+
+    let plain_px = render_one(&mut r, skin_plain, backlit);
+    let sub_px = render_one(&mut r, skin_sub, backlit);
+    let plain_rgb = sphere_mean_rgb(&plain_px, w, h, &cam, center, radius);
+    let sub_rgb = sphere_mean_rgb(&sub_px, w, h, &cam, center, radius);
+    let lum = |c: [f32; 3]| 0.2126 * c[0] + 7152.0 / 10000.0 * c[1] + 0.0722 * c[2];
+    let plain_lum = lum(plain_rgb);
+    let sub_lum = lum(sub_rgb);
+    let plain_rb = plain_rgb[0] / plain_rgb[2].max(0.5);
+    let sub_rb = sub_rgb[0] / sub_rgb[2].max(0.5);
+    eprintln!(
+        "Subsurface backlit sphere: plain RGB {:?} luma {:.2} R/B {:.3} -> subsurface RGB {:?} luma {:.2} R/B {:.3}",
+        plain_rgb, plain_lum, plain_rb, sub_rgb, sub_lum, sub_rb
+    );
+    assert!(
+        sub_lum > plain_lum * 1.25,
+        "subsurface=0.85 must measurably brighten the backlit shadow side: {:.2} -> {:.2}",
+        plain_lum,
+        sub_lum
+    );
+    assert!(
+        sub_rb > plain_rb * 1.10,
+        "subsurface transmission must warm the shadow side (R/B {:.3} -> {:.3})",
+        plain_rb,
+        sub_rb
+    );
+
+    // ---- 2. Cloth sheen: bright grazing rim while the center stays grounded ----
+    let cloth_albedo = TextureData::solid(8, 8, TextureKind::Srgb, [34, 31, 29, 255]);
+    let cloth_orm = TextureData::solid(8, 8, TextureKind::Linear, [255, 225, 0, 128]);
+    let mut cloth_plain_desc = MaterialDesc::standard(&cloth_albedo, &normal, &cloth_orm);
+    cloth_plain_desc.base_color = [1.0, 1.0, 1.0, 1.0];
+    cloth_plain_desc.roughness = 1.0;
+    cloth_plain_desc.metallic = 1.0;
+    let cloth_plain = r.create_material(&cloth_plain_desc);
+    let mut cloth_sheen_desc = MaterialDesc::standard(&cloth_albedo, &normal, &cloth_orm);
+    cloth_sheen_desc.base_color = [1.0, 1.0, 1.0, 1.0];
+    cloth_sheen_desc.roughness = 1.0;
+    cloth_sheen_desc.metallic = 1.0;
+    cloth_sheen_desc.sheen = 0.9;
+    cloth_sheen_desc.sheen_roughness = 0.35;
+    cloth_sheen_desc.sheen_color = [1.0, 0.95, 0.90];
+    let cloth_sheen = r.create_material(&cloth_sheen_desc);
+
+    let mut cloth_env = night_env();
+    cloth_env.sun_dir = Vec3::new(0.35, 0.45, 0.82).normalize();
+    cloth_env.sun_illuminance = Vec3::splat(3.5);
+    cloth_env.moon_illuminance = Vec3::ZERO;
+    cloth_env.sky_zenith = Vec3::new(0.26, 0.30, 0.36);
+    cloth_env.sky_horizon = Vec3::new(0.20, 0.21, 0.23);
+    cloth_env.ground_ambient = Vec3::new(0.06, 0.055, 0.05);
+    cloth_env.ambient_cube = [
+        Vec3::new(0.18, 0.19, 0.21),
+        Vec3::new(0.16, 0.17, 0.19),
+        Vec3::new(0.30, 0.34, 0.40),
+        Vec3::new(0.06, 0.055, 0.05),
+        Vec3::new(0.20, 0.21, 0.23),
+        Vec3::new(0.14, 0.15, 0.16),
+    ];
+    cloth_env.ambient_fill = Vec3::ZERO;
+    cloth_env.cloud_coverage = 0.0;
+    cloth_env.fog_density = 0.0;
+    cloth_env.ev100 = 9.7;
+    cloth_env.exposure_bias = -0.5;
+
+    let cloth_plain_px = render_one(&mut r, cloth_plain, cloth_env);
+    let cloth_sheen_px = render_one(&mut r, cloth_sheen, cloth_env);
+    let center_plain = sphere_ring_luma(&cloth_plain_px, w, h, &cam, center, radius, 0.0, 0.45);
+    let center_sheen = sphere_ring_luma(&cloth_sheen_px, w, h, &cam, center, radius, 0.0, 0.45);
+    let rim_plain = sphere_ring_luma(&cloth_plain_px, w, h, &cam, center, radius, 0.78, 0.97);
+    let rim_sheen = sphere_ring_luma(&cloth_sheen_px, w, h, &cam, center, radius, 0.78, 0.97);
+    eprintln!(
+        "Cloth sheen sphere: center {:.2} -> {:.2}, grazing rim {:.2} -> {:.2} ({:.2}x)",
+        center_plain,
+        center_sheen,
+        rim_plain,
+        rim_sheen,
+        rim_sheen / rim_plain.max(1e-4)
+    );
+    assert!(
+        rim_sheen > rim_plain * 1.35,
+        "sheen=0.9 must measurably brighten the grazing cloth rim: {:.2} -> {:.2}",
+        rim_plain,
+        rim_sheen
+    );
+    assert!(
+        center_sheen < center_plain * 1.5 + 3.0,
+        "sheen must leave the cloth center grounded: {:.2} -> {:.2}",
+        center_plain,
+        center_sheen
     );
     assert_eq!(gpu.errors(), 0);
 }

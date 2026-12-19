@@ -404,8 +404,14 @@ pub struct MaterialGpu {
     /// Terrain layer material ids (kind == 1) or packed f32 bits for InteriorGlass (kind == 2):
     /// x = room_depth, y = lit_ratio, z = mullion_width, w = clearcoat_roughness f32 bits.
     pub terrain: [u32; 4],
-    /// x detail_scale, y detail_strength, z parallax height scale
+    /// x detail_scale, y detail_strength, z parallax height scale, w alpha cutoff
     pub detail: [f32; 4],
+    /// x subsurface 0..1, y sheen 0..1, z sheen_roughness 0.08..1, w unused
+    pub organic: [f32; 4],
+    /// rgb subsurface transmission tint (linear), a unused
+    pub organic_subsurface_color: [f32; 4],
+    /// rgb sheen tint (linear), a unused
+    pub organic_sheen_color: [f32; 4],
 }
 
 /// Material quality knobs as the shader reads them (`MatKnobs` in material_textures.wgsl), 64 bytes.
@@ -1250,6 +1256,17 @@ impl MaterialTable {
             ),
         };
         terrain[3] = clearcoat_roughness.to_bits();
+        let subsurface = if desc.subsurface.is_finite() { desc.subsurface.clamp(0.0, 1.0) } else { 0.0 };
+        let sheen = if desc.sheen.is_finite() { desc.sheen.clamp(0.0, 1.0) } else { 0.0 };
+        let sheen_roughness = if desc.sheen_roughness.is_finite() { desc.sheen_roughness.clamp(0.08, 1.0) } else { 0.5 };
+        let sanitize_rgb = |c: [f32; 3], fb: [f32; 3]| -> [f32; 4] {
+            [
+                if c[0].is_finite() { c[0].max(0.0) } else { fb[0] },
+                if c[1].is_finite() { c[1].max(0.0) } else { fb[1] },
+                if c[2].is_finite() { c[2].max(0.0) } else { fb[2] },
+                0.0,
+            ]
+        };
         let g = MaterialGpu {
             base_color: desc.base_color,
             emissive: [desc.emissive[0], desc.emissive[1], desc.emissive[2], clearcoat],
@@ -1257,6 +1274,9 @@ impl MaterialTable {
             ids: [layer, kind, (desc.triplanar || kind == 1) as u32, DETAIL_LAYER],
             terrain,
             detail: [desc.detail_scale, desc.detail_strength.clamp(0.0, 1.0), desc.height_scale.max(0.0), desc.alpha_cutoff.unwrap_or(0.0)],
+            organic: [subsurface, sheen, sheen_roughness, 0.0],
+            organic_subsurface_color: sanitize_rgb(desc.subsurface_color, [1.0, 0.35, 0.20]),
+            organic_sheen_color: sanitize_rgb(desc.sheen_color, [1.0, 1.0, 1.0]),
         };
         let id = self.count;
         queue.write_buffer(&self.buffer, id as u64 * std::mem::size_of::<MaterialGpu>() as u64, bytemuck::bytes_of(&g));
@@ -1402,6 +1422,9 @@ impl MaterialTable {
             ids: [layer, 0, 0, DETAIL_LAYER],
             terrain: [0, 0, 0, clearcoat_roughness.to_bits()],
             detail: [0.0, 0.0, 0.0, d.alpha_cutoff.unwrap_or(0.0)],
+            organic: [0.0, 0.0, 0.5, 0.0],
+            organic_subsurface_color: [1.0, 0.35, 0.20, 0.0],
+            organic_sheen_color: [1.0, 1.0, 1.0, 0.0],
         };
         let id = self.count;
         queue.write_buffer(&self.buffer, id as u64 * std::mem::size_of::<MaterialGpu>() as u64, bytemuck::bytes_of(&g));
@@ -1457,7 +1480,7 @@ mod tests {
     #[test]
     fn vertex_is_40_bytes() {
         assert_eq!(std::mem::size_of::<Vertex>(), 40);
-        assert_eq!(std::mem::size_of::<MaterialGpu>(), 96);
+        assert_eq!(std::mem::size_of::<MaterialGpu>(), 144);
     }
 
     #[test]
