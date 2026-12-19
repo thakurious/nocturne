@@ -10,6 +10,7 @@
 //! Run under the shared GPU lock:
 //!   flock /data/nocturne/target/gpu.lock nice -n 10 cargo run --release -p nocturne_procgen --example cyberpunk_city_3km
 
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use nocturne_ai::{
     TrafficAgent, TrafficConfig, TrafficLane, TrafficNetwork, TrafficNode, TrafficObstacle, TrafficSim,
@@ -23,7 +24,8 @@ use nocturne_audio::{
     VehicleAudioFrame, VehicleAudioPlayer,
 };
 use nocturne_core::{MeshData, Obb, SurfaceKind, TextureData, TextureKind, SIM_DT};
-use nocturne_physics::PhysicsWorld;
+use nocturne_physics::{PhysicsWorld, StaticHandle};
+use nocturne_platform::surface::{configure_surface, set_cursor_grab, toggle_fullscreen};
 use nocturne_procgen::grammar::{beveled_box, SignageAtlasLayout};
 use nocturne_procgen::meshkit::prims;
 use nocturne_procgen::{
@@ -32,15 +34,22 @@ use nocturne_procgen::{
 };
 use nocturne_render::*;
 use nocturne_vehicle::{
-    AssistConfig, CockpitCameraConfig, DoorLatchEvent, DoorSlot, Vehicle, VehicleArchetype,
-    VehicleArticulation, VehicleCameraMode, VehicleCameraRig, VehicleClass, VehicleInput,
+    AssistConfig, CockpitCameraConfig, DoorLatchEvent, DoorSlot, OccupancyState, Vehicle, VehicleArchetype,
+    VehicleArticulation, VehicleCameraMode, VehicleCameraRig, VehicleClass, VehicleInput, MAX_DOOR_ANGLE_RAD,
 };
 use nocturne_world::{StreamingConfig, StreamingEvent, WorldStreamer};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
 
 const OUT_DIR: &str = "/data/nocturne-scratch/w9-city-3km";
 const PBR_ROOT: &str = "/data/nocturne-scratch/w9-photoreal/pbr";
@@ -10316,6 +10325,7 @@ struct TrafficMatCache {
 struct AudioStemSet {
     hero: VehicleAudioBank,
     supercar: VehicleAudioBank,
+    coupe: VehicleAudioBank,
     truck: VehicleAudioBank,
     loaded_files: usize,
 }
@@ -11239,12 +11249,11 @@ fn load_audio_stems() -> AudioStemSet {
         high_pitch_range: [0.9, 2.2],
         crossfade_center_rpm_norm: 0.5,
     };
-    let _ = coupe;
     if !missing.is_empty() {
         eprintln!("[drive:audio] warning: missing stems: {:?}", missing);
     }
     eprintln!("[drive:audio] verified {loaded} neural 48 kHz audio stems");
-    AudioStemSet { hero, supercar, truck, loaded_files: loaded }
+    AudioStemSet { hero, supercar, coupe, truck, loaded_files: loaded }
 }
 
 fn load_driving_assets(renderer: &mut Renderer) -> Result<DrivingAssets, String> {
@@ -13426,6 +13435,2699 @@ fn run_driving_showcase(
     Ok(())
 }
 
+// ------------------------------------------------------------------------------------------------
+// Interactive playable --play mode: PlaySession state machine, live audio, HUD, windowed runner
+// ------------------------------------------------------------------------------------------------
+
+const PLAY_DOOR_TARGET_DEG: [f32; 4] = [52.0, 40.0, 30.0, 24.0];
+const PLAY_TRAFFIC_TARGET: usize = 75;
+const PLAY_MOUSE_SENS: f32 = 0.0022;
+
+#[derive(Clone, Copy, Debug)]
+struct PlayConfig {
+    hour: f32,
+    rain: f32,
+    width: u32,
+    height: u32,
+    vsync: bool,
+    audio: bool,
+}
+
+impl Default for PlayConfig {
+    fn default() -> Self {
+        Self { hour: 20.5, rain: 0.45, width: 1280, height: 800, vsync: true, audio: true }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PlayTickInput {
+    throttle: f32,
+    brake: f32,
+    steer: f32,
+    handbrake: bool,
+    sprint: bool,
+    time_scrub: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlayWeather {
+    Clear,
+    DampStreet,
+    LightRain,
+    HeavyStorm,
+}
+
+impl PlayWeather {
+    const ALL: [PlayWeather; 4] = [PlayWeather::Clear, PlayWeather::DampStreet, PlayWeather::LightRain, PlayWeather::HeavyStorm];
+
+    fn next(self) -> Self {
+        match self {
+            PlayWeather::Clear => PlayWeather::DampStreet,
+            PlayWeather::DampStreet => PlayWeather::LightRain,
+            PlayWeather::LightRain => PlayWeather::HeavyStorm,
+            PlayWeather::HeavyStorm => PlayWeather::Clear,
+        }
+    }
+
+    fn from_rain(rain: f32) -> Self {
+        let r = if rain.is_finite() { rain.clamp(0.0, 1.0) } else { 0.45 };
+        if r < 0.10 {
+            PlayWeather::Clear
+        } else if r < 0.32 {
+            PlayWeather::DampStreet
+        } else if r < 0.72 {
+            PlayWeather::LightRain
+        } else {
+            PlayWeather::HeavyStorm
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            PlayWeather::Clear => 0,
+            PlayWeather::DampStreet => 1,
+            PlayWeather::LightRain => 2,
+            PlayWeather::HeavyStorm => 3,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            PlayWeather::Clear => "CLEAR",
+            PlayWeather::DampStreet => "DAMP STREET",
+            PlayWeather::LightRain => "LIGHT RAIN",
+            PlayWeather::HeavyStorm => "HEAVY STORM",
+        }
+    }
+
+    fn target_state(self) -> WeatherState {
+        match self {
+            PlayWeather::Clear => WeatherState::from_params(0.0, 0.0, 0.03, 0.0, 0.0)
+                .with_storm(Vec2::new(0.15, 0.08), 0.00005, Some(0.30)),
+            PlayWeather::DampStreet => WeatherState::from_params(0.05, 0.0, 0.58, 0.34, 0.0)
+                .with_storm(Vec2::new(0.45, 0.22), 0.0005, Some(0.52)),
+            PlayWeather::LightRain => WeatherState::from_params(0.42, 0.0, 0.76, 0.48, 0.0)
+                .with_storm(Vec2::new(0.85, 0.40), 0.0011, Some(0.72)),
+            PlayWeather::HeavyStorm => WeatherState::from_params(0.98, 0.0, 0.97, 0.86, 0.0)
+                .with_storm(Vec2::new(3.2, 1.5), 0.0027, Some(0.96)),
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Road elevation / bridge deck query and local physical road colliders
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct RoadSeg {
+    a: Vec3,
+    b: Vec3,
+    half_w: f32,
+}
+
+#[derive(Clone, Copy)]
+struct RoadQuery {
+    y: f32,
+    lateral: f32,
+    half_w: f32,
+    right: Vec2,
+    elevated: bool,
+}
+
+struct RoadIndex {
+    segs: Vec<RoadSeg>,
+    grid: BTreeMap<(i32, i32), Vec<u32>>,
+    cell: f32,
+}
+
+impl RoadIndex {
+    fn build(bp: &CityBlueprint) -> Self {
+        let cell = 40.0f32;
+        let mut segs: Vec<RoadSeg> = Vec::new();
+        for h in bp.highways.iter().chain(bp.streets.iter()) {
+            let samples = if h.closed_loop { spline_samples_closed(h, 6.0) } else { h.sample_uniform(6.0) };
+            for pair in samples.windows(2) {
+                let a = pair[0];
+                let b = pair[1];
+                let avg_y = 0.5 * (a.pos.y + b.pos.y);
+                let y_off = if avg_y > 0.65 { 0.02 } else { 0.035 };
+                let pa = Vec3::new(a.pos.x, a.pos.y + y_off, a.pos.z);
+                let pb = Vec3::new(b.pos.x, b.pos.y + y_off, b.pos.z);
+                let half_w = 0.25 * (a.width_m + b.width_m);
+                segs.push(RoadSeg { a: pa, b: pb, half_w: half_w.max(1.5) });
+            }
+        }
+        for br in bp.bridges() {
+            let dir = Vec3::new(br.dir_xz[0], 0.0, br.dir_xz[1]).normalize_or_zero();
+            let half = br.span_m.max(24.0) * 0.5;
+            let y = br.deck_y.max(2.0);
+            let a = Vec3::new(br.pos.x - dir.x * half, y, br.pos.z - dir.z * half);
+            let b = Vec3::new(br.pos.x + dir.x * half, y, br.pos.z + dir.z * half);
+            segs.push(RoadSeg { a, b, half_w: br.width_m.max(6.0) * 0.5 });
+        }
+        let mut grid: BTreeMap<(i32, i32), Vec<u32>> = BTreeMap::new();
+        for (i, s) in segs.iter().enumerate() {
+            let pad = s.half_w + 12.8;
+            let min_x = (s.a.x.min(s.b.x) - pad).div_euclid(cell) as i32;
+            let max_x = (s.a.x.max(s.b.x) + pad).div_euclid(cell) as i32;
+            let min_z = (s.a.z.min(s.b.z) - pad).div_euclid(cell) as i32;
+            let max_z = (s.a.z.max(s.b.z) + pad).div_euclid(cell) as i32;
+            for cz in min_z..=max_z {
+                for cx in min_x..=max_x {
+                    grid.entry((cx, cz)).or_default().push(i as u32);
+                }
+            }
+        }
+        Self { segs, grid, cell }
+    }
+
+    fn query(&self, x: f32, z: f32, ref_y: f32, max_dy: f32) -> Option<RoadQuery> {
+        if !x.is_finite() || !z.is_finite() || !ref_y.is_finite() {
+            return None;
+        }
+        let key = ((x / self.cell).floor() as i32, (z / self.cell).floor() as i32);
+        let candidates = self.grid.get(&key)?;
+        let mut best: Option<(f32, RoadQuery)> = None;
+        for &idx in candidates {
+            let Some(s) = self.segs.get(idx as usize) else { continue };
+            let abx = s.b.x - s.a.x;
+            let abz = s.b.z - s.a.z;
+            let len2 = abx * abx + abz * abz;
+            if len2 < 1e-6 {
+                continue;
+            }
+            let t = (((x - s.a.x) * abx + (z - s.a.z) * abz) / len2).clamp(0.0, 1.0);
+            let qx = s.a.x + abx * t;
+            let qz = s.a.z + abz * t;
+            let dx = x - qx;
+            let dz = z - qz;
+            let lat_abs = (dx * dx + dz * dz).sqrt();
+            if lat_abs > s.half_w + 1.4 {
+                continue;
+            }
+            let y = s.a.y + (s.b.y - s.a.y) * t;
+            let dy = (y - ref_y).abs();
+            if dy > max_dy {
+                continue;
+            }
+            let len = len2.sqrt();
+            let dir = Vec2::new(abx / len, abz / len);
+            let right = Vec2::new(-dir.y, dir.x);
+            let lateral = dx * right.x + dz * right.y;
+            let cost = dy * 4.0 + (lat_abs - s.half_w).max(0.0) * 0.6;
+            let hit = RoadQuery { y, lateral, half_w: s.half_w, right, elevated: y > 1.2 };
+            if best.map_or(true, |(bc, _)| cost < bc) {
+                best = Some((cost, hit));
+            }
+        }
+        best.map(|(_, q)| q)
+    }
+
+    fn height_at(&self, x: f32, z: f32, ref_y: f32, max_dy: f32) -> f32 {
+        self.query(x, z, ref_y, max_dy).map_or(ref_y, |q| q.y)
+    }
+
+    fn add_local_colliders(&self, world: &mut PhysicsWorld, center: Vec3, radius: f32) -> Vec<StaticHandle> {
+        let mut handles = Vec::new();
+        let r2 = radius * radius;
+        for s in &self.segs {
+            if s.a.y.max(s.b.y) < 0.55 {
+                continue;
+            }
+            let mid = (s.a + s.b) * 0.5;
+            let dx = mid.x - center.x;
+            let dz = mid.z - center.z;
+            if dx * dx + dz * dz > r2 {
+                continue;
+            }
+            let d = s.b - s.a;
+            let len = d.length();
+            if len < 0.05 || !len.is_finite() {
+                continue;
+            }
+            let dir = d / len;
+            let rot = Quat::from_rotation_arc(Vec3::Z, dir);
+            let up = rot * Vec3::Y;
+            let slab_center = mid - up * 0.22;
+            let half = Vec3::new(s.half_w.max(4.5), 0.22, len * 0.5 + 0.08);
+            handles.push(world.add_static(Obb::new(slab_center, half, rot), SurfaceKind::Concrete, 0));
+        }
+        handles
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BuildingBox {
+    cx: f32,
+    cz: f32,
+    hx: f32,
+    hz: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TrafficAudioState {
+    active: bool,
+    kind: u8,
+    frame: VehicleAudioFrame,
+    gain: f32,
+    pan: f32,
+}
+
+impl Default for TrafficAudioState {
+    fn default() -> Self {
+        Self { active: false, kind: 1, frame: VehicleAudioFrame::default(), gain: 0.0, pan: 0.0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LiveAudioState {
+    hero: VehicleAudioFrame,
+    traffic: TrafficAudioState,
+    door_open_seq: u32,
+    door_close_seq: u32,
+    air_brake_seq: u32,
+}
+
+impl Default for LiveAudioState {
+    fn default() -> Self {
+        Self {
+            hero: VehicleAudioFrame::default(),
+            traffic: TrafficAudioState::default(),
+            door_open_seq: 0,
+            door_close_seq: 0,
+            air_brake_seq: 0,
+        }
+    }
+}
+
+fn mix_block_into(dst: &mut [f32], src: &[f32], gain: f32, pan: f32) {
+    let frames = dst.len().min(src.len()) / 2;
+    let pan = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
+    let gain = if gain.is_finite() { gain.max(0.0) } else { 0.0 };
+    let gl = gain * (1.0 - 0.62 * pan).max(0.0);
+    let gr = gain * (1.0 + 0.62 * pan).max(0.0);
+    for i in 0..frames {
+        let l = src[i * 2] * gl;
+        let r = src[i * 2 + 1] * gr;
+        dst[i * 2] += if l.is_finite() { l } else { 0.0 };
+        dst[i * 2 + 1] += if r.is_finite() { r } else { 0.0 };
+    }
+}
+
+struct LiveAudioRenderer {
+    hero: VehicleAudioPlayer,
+    supercar: VehicleAudioPlayer,
+    coupe: VehicleAudioPlayer,
+    truck: VehicleAudioPlayer,
+    last_door_open: u32,
+    last_door_close: u32,
+    last_air_brake: u32,
+    scratch: Vec<f32>,
+}
+
+impl LiveAudioRenderer {
+    fn new(stems: &AudioStemSet, sample_rate: u32) -> Self {
+        Self {
+            hero: VehicleAudioPlayer::new(stems.hero.clone(), sample_rate, 0x11),
+            supercar: VehicleAudioPlayer::new(stems.supercar.clone(), sample_rate, 0x22),
+            coupe: VehicleAudioPlayer::new(stems.coupe.clone(), sample_rate, 0x33),
+            truck: VehicleAudioPlayer::new(stems.truck.clone(), sample_rate, 0x44),
+            last_door_open: 0,
+            last_door_close: 0,
+            last_air_brake: 0,
+            scratch: vec![0.0f32; 8192 * 2],
+        }
+    }
+
+    fn render_locked(&mut self, state: &LiveAudioState, out: &mut [f32]) {
+        let frames_total = out.len() / 2;
+        if frames_total == 0 {
+            return;
+        }
+        let max_frames = self.scratch.len() / 2;
+        let frames = frames_total.min(max_frames);
+        let want = frames * 2;
+        let dst = &mut out[..want];
+        dst.fill(0.0);
+
+        let mut hero_frame = state.hero;
+        hero_frame.trigger_door_open = state.door_open_seq != self.last_door_open;
+        hero_frame.trigger_door_close = state.door_close_seq != self.last_door_close;
+        hero_frame.trigger_air_brake = false;
+        self.last_door_open = state.door_open_seq;
+        self.last_door_close = state.door_close_seq;
+        let trigger_air = state.air_brake_seq != self.last_air_brake;
+        self.last_air_brake = state.air_brake_seq;
+        self.hero.render_block(&hero_frame, &mut self.scratch[..want]);
+        mix_block_into(dst, &self.scratch[..want], 0.95, 0.0);
+
+        let t = state.traffic;
+        if t.active {
+            let mut frame = t.frame;
+            frame.trigger_air_brake = trigger_air && t.kind == 2;
+            let scratch = &mut self.scratch[..want];
+            match t.kind {
+                0 => self.supercar.render_block(&frame, scratch),
+                1 => self.coupe.render_block(&frame, scratch),
+                _ => self.truck.render_block(&frame, scratch),
+            }
+            mix_block_into(dst, scratch, t.gain.clamp(0.0, 1.2), t.pan);
+        } else if trigger_air {
+            let frame = VehicleAudioFrame {
+                rpm_norm: 0.08,
+                throttle_load: 0.12,
+                gear: 1,
+                speed_mps: 0.0,
+                in_cabin: false,
+                doppler_pitch: 1.0,
+                trigger_air_brake: true,
+                ..VehicleAudioFrame::default()
+            };
+            let scratch = &mut self.scratch[..want];
+            self.truck.render_block(&frame, scratch);
+            mix_block_into(dst, scratch, 0.55, 0.25);
+        }
+        if out.len() > want {
+            for s in &mut out[want..] {
+                *s = 0.0;
+            }
+        }
+        for s in out.iter_mut() {
+            *s = if s.is_finite() { s.clamp(-0.95, 0.95) } else { 0.0 };
+        }
+    }
+}
+
+fn build_live_audio_stream<T>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    channels: usize,
+    shared: Arc<Mutex<LiveAudioState>>,
+    mut renderer: LiveAudioRenderer,
+) -> Result<cpal::Stream, cpal::Error>
+where
+    T: cpal::SizedSample + cpal::FromSample<f32>,
+{
+    let channels = channels.max(1);
+    let mut scratch = vec![0.0f32; 4096 * 2];
+    device.build_output_stream(
+        config,
+        move |data: &mut [T], _info: &cpal::OutputCallbackInfo| {
+            let total_frames = data.len() / channels;
+            let mut done = 0usize;
+            while done < total_frames {
+                let n = (total_frames - done).min(4096);
+                let buf = &mut scratch[..n * 2];
+                match shared.try_lock() {
+                    Ok(state) => renderer.render_locked(&state, buf),
+                    Err(_) => buf.fill(0.0),
+                }
+                for i in 0..n {
+                    let l = buf[i * 2];
+                    let r = buf[i * 2 + 1];
+                    let o = (done + i) * channels;
+                    if channels == 1 {
+                        data[o] = T::from_sample(0.5 * (l + r));
+                    } else {
+                        data[o] = T::from_sample(l);
+                        data[o + 1] = T::from_sample(r);
+                        for c in 2..channels {
+                            data[o + c] = T::from_sample(0.0f32);
+                        }
+                    }
+                }
+                done += n;
+            }
+        },
+        move |e| eprintln!("[play:audio] output stream error: {e}"),
+        None,
+    )
+}
+
+fn start_live_audio(stems: &AudioStemSet, shared: Arc<Mutex<LiveAudioState>>) -> Option<cpal::Stream> {
+    let host = cpal::default_host();
+    let Some(device) = host.default_output_device() else {
+        eprintln!("[play:audio] no default output device; running silent");
+        return None;
+    };
+    let Ok(supported) = device.default_output_config() else {
+        eprintln!("[play:audio] no default output config; running silent");
+        return None;
+    };
+    let sample_format = supported.sample_format();
+    let config: cpal::StreamConfig = supported.into();
+    let sample_rate = config.sample_rate;
+    let channels = config.channels as usize;
+    let renderer = LiveAudioRenderer::new(stems, sample_rate);
+    let built: Result<cpal::Stream, cpal::Error> = match sample_format {
+        cpal::SampleFormat::F32 => build_live_audio_stream::<f32>(&device, config, channels, shared, renderer),
+        cpal::SampleFormat::I16 => build_live_audio_stream::<i16>(&device, config, channels, shared, renderer),
+        cpal::SampleFormat::U16 => build_live_audio_stream::<u16>(&device, config, channels, shared, renderer),
+        cpal::SampleFormat::I32 => build_live_audio_stream::<i32>(&device, config, channels, shared, renderer),
+        cpal::SampleFormat::F64 => build_live_audio_stream::<f64>(&device, config, channels, shared, renderer),
+        other => {
+            eprintln!("[play:audio] unsupported output sample format {other}; running silent");
+            return None;
+        }
+    };
+    match built {
+        Ok(stream) => {
+            if let Err(e) = stream.play() {
+                eprintln!("[play:audio] could not start output stream ({e}); running silent");
+                return None;
+            }
+            eprintln!(
+                "[play:audio] live neural vehicle audio @ {} Hz, {} ch, {:?} ({} stems loaded)",
+                sample_rate, channels, sample_format, stems.loaded_files
+            );
+            Some(stream)
+        }
+        Err(e) => {
+            eprintln!("[play:audio] could not build output stream ({e}); running silent");
+            None
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Smooth 24-hour atmosphere profile + HUD
+// ------------------------------------------------------------------------------------------------
+
+fn lerp_vec3(a: Vec3, b: Vec3, t: f32) -> Vec3 {
+    a + (b - a) * t
+}
+
+fn lerp_env(a: &Environment, b: &Environment, t: f32) -> Environment {
+    let mut cube = a.ambient_cube;
+    for i in 0..6 {
+        cube[i] = lerp_vec3(a.ambient_cube[i], b.ambient_cube[i], t);
+    }
+    let sun_dir = lerp_vec3(a.sun_dir, b.sun_dir, t).normalize_or_zero();
+    let sun_dir = if sun_dir.length_squared() > 0.5 { sun_dir } else { a.sun_dir };
+    let cel = lerp_vec3(a.celestial_sun_dir, b.celestial_sun_dir, t).normalize_or_zero();
+    let cel = if cel.length_squared() > 0.5 { cel } else { a.celestial_sun_dir };
+    let moon = lerp_vec3(a.moon_dir, b.moon_dir, t).normalize_or_zero();
+    let moon = if moon.length_squared() > 0.5 { moon } else { a.moon_dir };
+    Environment {
+        sun_dir,
+        sun_illuminance: lerp_vec3(a.sun_illuminance, b.sun_illuminance, t),
+        sky_zenith: lerp_vec3(a.sky_zenith, b.sky_zenith, t),
+        sky_horizon: lerp_vec3(a.sky_horizon, b.sky_horizon, t),
+        ground_ambient: lerp_vec3(a.ground_ambient, b.ground_ambient, t),
+        cloud_coverage: a.cloud_coverage + (b.cloud_coverage - a.cloud_coverage) * t,
+        wind: a.wind.lerp(b.wind, t),
+        fog_density: a.fog_density + (b.fog_density - a.fog_density) * t,
+        exposure_bias: a.exposure_bias + (b.exposure_bias - a.exposure_bias) * t,
+        time_of_day_hours: a.time_of_day_hours + (b.time_of_day_hours - a.time_of_day_hours) * t,
+        celestial_sun_dir: cel,
+        sun_outer_illuminance: a.sun_outer_illuminance + (b.sun_outer_illuminance - a.sun_outer_illuminance) * t,
+        moon_dir: moon,
+        moon_illuminance: lerp_vec3(a.moon_illuminance, b.moon_illuminance, t),
+        ambient_fill: lerp_vec3(a.ambient_fill, b.ambient_fill, t),
+        ev100: a.ev100 + (b.ev100 - a.ev100) * t,
+        day: a.day + (b.day - a.day) * t,
+        ambient_cube: cube,
+        horizon_glow_color: lerp_vec3(a.horizon_glow_color, b.horizon_glow_color, t),
+        horizon_glow_intensity: a.horizon_glow_intensity + (b.horizon_glow_intensity - a.horizon_glow_intensity) * t,
+        horizon_glow_falloff: a.horizon_glow_falloff + (b.horizon_glow_falloff - a.horizon_glow_falloff) * t,
+        volumetric_ambient_scale: a.volumetric_ambient_scale + (b.volumetric_ambient_scale - a.volumetric_ambient_scale) * t,
+    }
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+fn lerp_post(a: &PostSettings, b: &PostSettings, t: f32) -> PostSettings {
+    let l = |x: f32, y: f32| x + (y - x) * t;
+    let ca = a.color_grade;
+    let cb = b.color_grade;
+    PostSettings {
+        tonemapper: if t < 0.5 { a.tonemapper } else { b.tonemapper },
+        bloom_strength: l(a.bloom_strength, b.bloom_strength),
+        vignette: l(a.vignette, b.vignette),
+        grain: l(a.grain, b.grain),
+        contrast: l(a.contrast, b.contrast),
+        saturation: l(a.saturation, b.saturation),
+        color_grade: ColorGrade {
+            lut_strength: l(ca.lut_strength, cb.lut_strength),
+            split_tone_shadow: lerp3(ca.split_tone_shadow, cb.split_tone_shadow, t),
+            split_tone_highlight: lerp3(ca.split_tone_highlight, cb.split_tone_highlight, t),
+            halation: l(ca.halation, cb.halation),
+        },
+    }
+}
+
+fn play_profile_for_hour(hour: f32) -> TimeProfile {
+    let h = if hour.is_finite() { hour.rem_euclid(24.0) } else { 12.0 };
+    const KEYS: [f32; 7] = [0.0, 6.0, 12.0, 17.5, 19.0, 22.0, 24.0];
+    let profiles: Vec<TimeProfile> = KEYS.iter().map(|&k| profile_for_hour(k.rem_euclid(24.0))).collect();
+    let mut seg = profiles.len() - 2;
+    for i in 0..profiles.len() - 1 {
+        if h >= KEYS[i] && h <= KEYS[i + 1] {
+            seg = i;
+            break;
+        }
+    }
+    let span = (KEYS[seg + 1] - KEYS[seg]).max(1e-4);
+    let t = ((h - KEYS[seg]) / span).clamp(0.0, 1.0);
+    let a = &profiles[seg];
+    let b = &profiles[seg + 1];
+    let env = lerp_env(&a.env, &b.env, t);
+    let post = lerp_post(&a.post, &b.post, t);
+    let lut = if t < 0.5 { a.lut } else { b.lut };
+    let mut prof = finalize_profile(TimeProfile {
+        hour: h,
+        env,
+        weather: a.weather,
+        lut,
+        post,
+        emissive_gain: 1.0,
+        light_gain: 1.0,
+    });
+    prof.hour = h;
+    prof
+}
+
+fn play_settings(profile: &TimeProfile, vsync: bool) -> RenderSettings {
+    let mut s = make_settings(profile);
+    s.render_scale = 0.80;
+    s.vsync = vsync;
+    s.auto_exposure = false;
+    s
+}
+
+// Minimal 5x7 bitmap font so the HUD stays crisp without external font assets.
+fn hud_glyph(c: char) -> [u8; 7] {
+    match c.to_ascii_uppercase() {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00110],
+        ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00100, 0b01000],
+        ':' => [0b00000, 0b00110, 0b00110, 0b00000, 0b00110, 0b00110, 0b00000],
+        '/' => [0b00001, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b10000],
+        '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
+        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+        '?' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100],
+        '>' => [0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000],
+        '<' => [0b00001, 0b00010, 0b00100, 0b01000, 0b00100, 0b00010, 0b00001],
+        '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
+        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
+        _ => [0b00000; 7],
+    }
+}
+
+fn ui_poly(ui: &mut UiDrawList, pts: &[[f32; 2]], color: [u8; 4]) {
+    if pts.len() < 3 {
+        return;
+    }
+    let base = ui.vertices.len() as u32;
+    for p in pts {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            return;
+        }
+        ui.vertices.push(UiVertex { pos: *p, uv: [0.0, 0.0], color });
+    }
+    for i in 1..pts.len() - 1 {
+        ui.indices.push(base);
+        ui.indices.push(base + i as u32);
+        ui.indices.push(base + i as u32 + 1);
+    }
+}
+
+fn ui_rect(ui: &mut UiDrawList, x: f32, y: f32, w: f32, h: f32, color: [u8; 4]) {
+    if !(w > 0.0 && h > 0.0 && x.is_finite() && y.is_finite()) {
+        return;
+    }
+    ui_poly(ui, &[[x, y], [x + w, y], [x + w, y + h], [x, y + h]], color);
+}
+
+fn ui_rounded_rect(ui: &mut UiDrawList, x: f32, y: f32, w: f32, h: f32, radius: f32, color: [u8; 4]) {
+    if !(w > 0.0 && h > 0.0 && x.is_finite() && y.is_finite()) {
+        return;
+    }
+    let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+    if r < 0.5 {
+        ui_rect(ui, x, y, w, h, color);
+        return;
+    }
+    let corners = [
+        (x + w - r, y + r, -std::f32::consts::FRAC_PI_2, 0.0f32),
+        (x + w - r, y + h - r, 0.0, std::f32::consts::FRAC_PI_2),
+        (x + r, y + h - r, std::f32::consts::FRAC_PI_2, std::f32::consts::PI),
+        (x + r, y + r, std::f32::consts::PI, std::f32::consts::PI * 1.5),
+    ];
+    let mut pts = Vec::with_capacity(4 * 6);
+    for (cx, cy, a0, a1) in corners {
+        for i in 0..=5 {
+            let a = a0 + (a1 - a0) * i as f32 / 5.0;
+            pts.push([cx + r * a.cos(), cy + r * a.sin()]);
+        }
+    }
+    ui_poly(ui, &pts, color);
+}
+
+fn ui_text_width(text: &str, px: f32) -> f32 {
+    let n = text.chars().count() as f32;
+    if n <= 0.0 {
+        0.0
+    } else {
+        n * 6.0 * px - px
+    }
+}
+
+fn ui_text(ui: &mut UiDrawList, text: &str, x: f32, y: f32, px: f32, color: [u8; 4]) -> f32 {
+    let mut cx = x;
+    for ch in text.chars() {
+        if ch == ' ' {
+            cx += 6.0 * px;
+            continue;
+        }
+        let rows = hud_glyph(ch);
+        for (ry, row) in rows.iter().enumerate() {
+            for rx in 0..5u8 {
+                if row & (1 << (4 - rx)) != 0 {
+                    ui_rect(ui, cx + rx as f32 * px, y + ry as f32 * px, px, px, color);
+                }
+            }
+        }
+        cx += 6.0 * px;
+    }
+    cx - x
+}
+
+fn build_play_hud(session: &PlaySession, width: f32, height: f32, fps: f32, ui: &mut UiDrawList) {
+    ui.clear();
+    if !session.hud_visible || !(width > 1.0 && height > 1.0) {
+        return;
+    }
+    let cyan = [70, 228, 255, 255];
+    let text_main = [224, 246, 255, 255];
+    let text_dim = [152, 196, 214, 245];
+    let amber = [255, 188, 72, 255];
+    let bg = [4, 8, 16, 186];
+    let border = [36, 196, 226, 150];
+    let px = 2.0f32;
+
+    // Top-left controls legend.
+    let hints = [
+        "WASD DRIVE  SPACE DRIFT  V CAM  F DOORS  G FOOT",
+        "T/Y TIME  1-5 PRESETS  R WEATHER  H LIGHTS  BKS RESET",
+        "F11 FULLSCREEN  ESC MOUSE  F1 HUD  WHEEL ZOOM",
+    ];
+    let mut legend_w = 260.0f32;
+    for line in &hints {
+        legend_w = legend_w.max(ui_text_width(line, px) + 28.0);
+    }
+    let legend_h = hints.len() as f32 * 20.0 + 18.0;
+    let lx = 14.0f32;
+    let ly = 14.0f32;
+    ui_rounded_rect(ui, lx, ly, legend_w, legend_h, 8.0, bg);
+    ui_rect(ui, lx + 8.0, ly + 1.0, legend_w - 16.0, 2.0, cyan);
+    for (i, line) in hints.iter().enumerate() {
+        ui_text(ui, line, lx + 14.0, ly + 12.0 + i as f32 * 20.0, px, if i == 0 { text_main } else { text_dim });
+    }
+
+    // Bottom-right instrument pill.
+    let speed_kmh = session.vehicle.speed_kmh().abs().round().max(0.0) as i32;
+    let gear = session.gear_label();
+    let cam = session.camera_label();
+    let district = session.district_name();
+    let clock = session.clock_string();
+    let weather = session.weather_kind.label();
+    let light = session.headlight_label();
+    let row1 = format!("{:03} KM/H   {}   {}", speed_kmh, gear, light);
+    let row2 = format!("{}  |  {}", cam, district);
+    let row3 = format!("{}  |  {}  |  {:.0} FPS", clock, weather, if fps.is_finite() { fps.max(0.0) } else { 0.0 });
+    let px_big = 3.0f32;
+    let pill_w = ui_text_width(&row1, px_big)
+        .max(ui_text_width(&row2, px))
+        .max(ui_text_width(&row3, px))
+        + 32.0;
+    let pill_w = pill_w.min(width - 28.0).max(240.0);
+    let pill_h = 78.0f32;
+    let pxx = (width - pill_w - 16.0).max(14.0);
+    let pyy = (height - pill_h - 16.0).max(14.0);
+    ui_rounded_rect(ui, pxx, pyy, pill_w, pill_h, 12.0, bg);
+    ui_rect(ui, pxx + 10.0, pyy + pill_h - 2.0, pill_w - 20.0, 2.0, cyan);
+    ui_text(ui, &row1, pxx + 16.0, pyy + 12.0, px_big, amber);
+    ui_text(ui, &row2, pxx + 16.0, pyy + 38.0, px, text_main);
+    ui_text(ui, &row3, pxx + 16.0, pyy + 54.0, px, text_dim);
+
+    // Small border accents.
+    ui_rect(ui, pxx + 12.0, pyy, 2.0, 14.0, border);
+    ui_rect(ui, pxx + pill_w - 14.0, pyy + pill_h - 14.0, 2.0, 14.0, border);
+
+    if !session.on_foot && session.camera_mode == VehicleCameraMode::FpsCockpit {
+        let os = "NOCTURNE OS";
+        let ow = ui_text_width(os, px);
+        let ox = (width - ow) * 0.5;
+        ui_rounded_rect(ui, ox - 12.0, 12.0, ow + 24.0, 26.0, 8.0, bg);
+        ui_text(ui, os, ox, 18.0, px, cyan);
+        ui_rect(ui, ox - 4.0, 35.0, ow + 8.0, 1.0, border);
+    }
+
+    // Subtle toast when the on-foot entry hint is active.
+    if let Some(msg) = session.toast.as_deref() {
+        let tw = ui_text_width(msg, px) + 26.0;
+        let tx = (width - tw) * 0.5;
+        let ty = height * 0.16;
+        ui_rounded_rect(ui, tx, ty, tw, 26.0, 8.0, bg);
+        ui_text(ui, msg, tx + 13.0, ty + 6.0, px, amber);
+    }
+
+    if !ui.indices.is_empty() {
+        ui.commands.push(UiCmd {
+            index_start: 0,
+            index_count: ui.indices.len() as u32,
+            clip: [0, 0, width.max(1.0) as u32, height.max(1.0) as u32],
+            texture: UiTexture::Solid,
+        });
+    }
+}
+
+fn play_traffic_specs() -> Vec<TrafficVehicleSpec> {
+    vec![
+        TrafficVehicleSpec {
+            class_id: 0, length_m: 4.533, width_m: 2.257, max_speed_mps: 250.0 / 3.6,
+            max_accel_mps2: 5.4, comfortable_decel_mps2: 5.0, min_gap_m: 2.0, time_headway_s: 1.05, wheel_radius_m: 0.36,
+        },
+        TrafficVehicleSpec {
+            class_id: 1, length_m: 4.357, width_m: 2.339, max_speed_mps: 220.0 / 3.6,
+            max_accel_mps2: 4.8, comfortable_decel_mps2: 4.7, min_gap_m: 2.0, time_headway_s: 1.10, wheel_radius_m: 0.36,
+        },
+        TrafficVehicleSpec {
+            class_id: 2, length_m: 4.362, width_m: 1.744, max_speed_mps: 190.0 / 3.6,
+            max_accel_mps2: 3.8, comfortable_decel_mps2: 4.2, min_gap_m: 2.0, time_headway_s: 1.25, wheel_radius_m: 0.33,
+        },
+        TrafficVehicleSpec {
+            class_id: 3, length_m: 4.028, width_m: 1.649, max_speed_mps: 160.0 / 3.6,
+            max_accel_mps2: 3.2, comfortable_decel_mps2: 4.0, min_gap_m: 2.0, time_headway_s: 1.30, wheel_radius_m: 0.32,
+        },
+        TrafficVehicleSpec {
+            class_id: 4, length_m: 5.004, width_m: 2.354, max_speed_mps: 170.0 / 3.6,
+            max_accel_mps2: 2.8, comfortable_decel_mps2: 3.8, min_gap_m: 2.2, time_headway_s: 1.40, wheel_radius_m: 0.40,
+        },
+        TrafficVehicleSpec {
+            class_id: 5, length_m: 6.679, width_m: 2.558, max_speed_mps: 110.0 / 3.6,
+            max_accel_mps2: 1.8, comfortable_decel_mps2: 3.2, min_gap_m: 3.0, time_headway_s: 1.70, wheel_radius_m: 0.36,
+        },
+    ]
+}
+
+fn pick_play_route(
+    bp: &CityBlueprint,
+    network: &TrafficNetwork,
+    graph: &RoadGraph,
+) -> Option<(RoutePath, f32)> {
+    let node_pos: BTreeMap<u32, Vec3> = graph.nodes.iter().map(|n| (n.id, n.pos)).collect();
+    let mut edges: Vec<(f32, usize)> = Vec::new();
+    for (idx, e) in graph.edges.iter().enumerate() {
+        if !matches!(e.tier, RoadTier::ArterialBoulevard | RoadTier::LocalStreet) || e.length_m < 55.0 {
+            continue;
+        }
+        let (Some(pf), Some(pt)) = (node_pos.get(&e.from), node_pos.get(&e.to)) else { continue };
+        if pf.y > 3.0 || pt.y > 3.0 {
+            continue;
+        }
+        let mid = (*pf + *pt) * 0.5;
+        let bonus = bp
+            .district_id_at(mid.x, mid.z)
+            .and_then(|id| bp.district_by_id(id))
+            .map_or(0.0f32, |d| match d.kind {
+                DistrictKind::CorpCore | DistrictKind::NeonMarket => 2.6,
+                DistrictKind::TransitPlaza => 1.3,
+                _ => 0.0,
+            });
+        let tier_bonus = if e.tier == RoadTier::ArterialBoulevard { 3.0 } else { 0.0 };
+        let score = e.length_m * 0.01 + bonus + tier_bonus + e.width_m * 0.05;
+        edges.push((score, idx));
+    }
+    edges.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, idx) in edges.iter().take(90) {
+        let e = &graph.edges[*idx];
+        let (Some(pf), Some(pt)) = (node_pos.get(&e.from), node_pos.get(&e.to)) else { continue };
+        let mid = (*pf + *pt) * 0.5;
+        let target = Vec3::new(mid.x, mid.y + 0.035, mid.z);
+        for dir in [
+            Vec3::new(pt.x - pf.x, 0.0, pt.z - pf.z),
+            Vec3::new(pf.x - pt.x, 0.0, pf.z - pt.z),
+        ] {
+            let d = dir.normalize_or_zero();
+            if d.length_squared() < 0.5 {
+                continue;
+            }
+            if let Some((route, s0, _)) = find_lane_route(network, target, d, 460.0, e.width_m.max(10.5)) {
+                if route.total - s0 >= 320.0 && route.total >= 380.0 {
+                    let start_s = s0.clamp(6.0, (route.total - 80.0).max(6.0));
+                    return Some((route, start_s));
+                }
+            }
+        }
+    }
+    if let Some(lane) = network.lanes.iter().max_by(|a, b| a.waypoints.len().cmp(&b.waypoints.len())) {
+        if let Some(route) = RoutePath::from_polyline(&lane.waypoints, 3.0, 10.5) {
+            let start_s = (route.total * 0.1).clamp(4.0, (route.total - 5.0).max(4.0));
+            return Some((route, start_s));
+        }
+    }
+    None
+}
+
+struct PlaySession {
+    bp: CityBlueprint,
+    network: TrafficNetwork,
+    traffic_specs: Vec<TrafficVehicleSpec>,
+    road_index: RoadIndex,
+    world: PhysicsWorld,
+    vehicle: Vehicle,
+    art: VehicleArticulation,
+    rig: VehicleCameraRig,
+    traffic: TrafficSim,
+    streamer: WorldStreamer,
+    pending_stream_events: Vec<StreamingEvent>,
+    stream_events_total: u64,
+    building_cache: BTreeMap<CellCoord, Vec<BuildingBox>>,
+    road_statics: Vec<StaticHandle>,
+    last_collider_center: Vec3,
+    ride_height: f32,
+    hour: f32,
+    weather_kind: PlayWeather,
+    weather_state: WeatherState,
+    weather_seed: u32,
+    weather_cycles: usize,
+    weather_seen_mask: u8,
+    headlights_mode: u8,
+    on_foot: bool,
+    foot_pos: Vec3,
+    foot_vel: Vec3,
+    foot_yaw: f32,
+    foot_pitch: f32,
+    look_orbit: Vec2,
+    free_look: Vec2,
+    camera_mode: VehicleCameraMode,
+    camera_modes_mask: u8,
+    camera_transitions: usize,
+    prev_camera: Camera,
+    camera: Camera,
+    doors_open: bool,
+    door_open_seq: u32,
+    door_close_seq: u32,
+    air_brake_seq: u32,
+    suppress_next_close_event: bool,
+    prev_truck_brake: bool,
+    hud_visible: bool,
+    cabin_muffle: f32,
+    last_throttle: f32,
+    skid_smooth: f32,
+    toast: Option<&'static str>,
+    toast_timer: f32,
+    audio: AudioStemSet,
+    audio_shared: Arc<Mutex<LiveAudioState>>,
+    top_speed_kmh: f32,
+    ticks: u64,
+    nan_count: u64,
+    foot_distance_travelled: f32,
+}
+
+impl PlaySession {
+    fn new(
+        bp: CityBlueprint,
+        graph: RoadGraph,
+        archetype: VehicleArchetype,
+        specs: Vec<TrafficVehicleSpec>,
+        audio: AudioStemSet,
+        cfg: &PlayConfig,
+        seed: u64,
+    ) -> Result<Self, String> {
+        let network = build_traffic_network(&graph);
+        let (route, start_s) = pick_play_route(&bp, &network, &graph)
+            .ok_or_else(|| "play: no suitable boulevard lane route for hero spawn".to_string())?;
+        let road_index = RoadIndex::build(&bp);
+        let desc = archetype.desc;
+        let ride_height = desc.ride_height();
+        let mut world = PhysicsWorld::new(Vec3::new(0.0, -9.81, 0.0));
+        world.add_static(
+            Obb::axis_aligned(Vec3::new(0.0, 0.035 - 0.5, 0.0), Vec3::new(1600.0, 0.5, 1600.0)),
+            SurfaceKind::Concrete,
+            0,
+        );
+        let (p, t) = route.sample(start_s);
+        let fwd_raw = Vec3::new(t.x, 0.0, t.z).normalize_or_zero();
+        let fwd = if fwd_raw.length_squared() > 0.5 { fwd_raw } else { Vec3::NEG_Z };
+        let yaw_obj = (-fwd.x).atan2(-fwd.z);
+        let spawn = Vec3::new(p.x, p.y + ride_height, p.z);
+        let mut vehicle = Vehicle::spawn(&mut world, desc, spawn, Quat::from_rotation_y(yaw_obj));
+        vehicle.set_assists(AssistConfig::arcade_sim());
+        let mut art = VehicleArticulation::new(&archetype);
+        art.occupancy = OccupancyState::DriverSeated;
+        let hero_rig = HeroRig::from_meta();
+        let driver_eye_local = hero_rig.driver_eye - Vec3::new(0.0, ride_height, 0.0);
+        let mut rig = VehicleCameraRig::new(seed ^ 0x504C_4159);
+        rig.min_distance = 4.2;
+        rig.max_distance = 9.5;
+        rig.set_distance(6.4);
+        rig.pitch = -0.12;
+        rig.height_offset = 0.36;
+        rig.base_fov_deg = 58.0;
+        rig.max_fov_deg = 72.0;
+        rig.fov_deg = 58.0;
+        rig.set_cockpit_config(CockpitCameraConfig {
+            eye_local: driver_eye_local,
+            fov_deg: 66.0,
+            apex_look_max_rad: 0.08,
+            accel_pitch_rad: 0.015,
+            road_bob_scale: 0.7,
+            ..CockpitCameraConfig::default()
+        });
+        rig.set_mode(VehicleCameraMode::TpsChase);
+        rig.yaw = fwd.x.atan2(-fwd.z);
+        rig.arm.yaw = rig.yaw;
+        rig.arm.pitch = rig.pitch;
+        for _ in 0..45 {
+            rig.update(&vehicle, None, SIM_DT);
+        }
+        let cam0 = rig.camera();
+        let traffic_config = TrafficConfig {
+            target_active_count: PLAY_TRAFFIC_TARGET,
+            spawn_inner_radius_m: 60.0,
+            spawn_outer_radius_m: 380.0,
+            despawn_radius_m: 450.0,
+            green_duration_s: 14.0,
+            yellow_duration_s: 3.0,
+            all_red_clearance_s: 1.0,
+        };
+        let mut traffic = TrafficSim::new(network.clone(), specs.clone(), traffic_config, seed ^ 0x5452_4146);
+        traffic.populate_initial(Vec3::new(spawn.x, 0.02, spawn.z));
+        let stream_config = StreamingConfig {
+            cell_size_m: 125.0,
+            near_radius_m: 220.0,
+            mid_radius_m: 650.0,
+            far_radius_m: FAR_RADIUS,
+            hysteresis_m: 24.0,
+            lookahead_seconds: 1.6,
+            max_lookahead_m: 120.0,
+            max_loads_per_tick: 8,
+            max_unloads_per_tick: 10,
+            world_bounds_cells: Some((
+                CellCoord::new(-CELL_OFFSET, -CELL_OFFSET),
+                CellCoord::new(23 - CELL_OFFSET, 23 - CELL_OFFSET),
+            )),
+        };
+        let weather_kind = PlayWeather::from_rain(cfg.rain);
+        let mut weather_state = weather_kind.target_state();
+        if cfg.rain.is_finite() {
+            weather_state.rain_intensity = cfg.rain.clamp(0.0, 1.0);
+        }
+        let hour = if cfg.hour.is_finite() { cfg.hour.rem_euclid(24.0) } else { 20.5 };
+        let mut session = Self {
+            bp,
+            network,
+            traffic_specs: specs,
+            road_index,
+            world,
+            vehicle,
+            art,
+            rig,
+            traffic,
+            streamer: WorldStreamer::new(stream_config),
+            pending_stream_events: Vec::new(),
+            stream_events_total: 0,
+            building_cache: BTreeMap::new(),
+            road_statics: Vec::new(),
+            last_collider_center: Vec3::new(1.0e9, 0.0, 1.0e9),
+            ride_height,
+            hour,
+            weather_kind,
+            weather_state,
+            weather_seed: (seed as u32).wrapping_mul(0x9E37_79B9) ^ 0x5745_4154,
+            weather_cycles: 0,
+            weather_seen_mask: 1u8 << weather_kind.index(),
+            headlights_mode: 0,
+            on_foot: false,
+            foot_pos: Vec3::new(spawn.x, p.y, spawn.z),
+            foot_vel: Vec3::ZERO,
+            foot_yaw: fwd.x.atan2(-fwd.z),
+            foot_pitch: 0.0,
+            look_orbit: Vec2::ZERO,
+            free_look: Vec2::ZERO,
+            camera_mode: VehicleCameraMode::TpsChase,
+            camera_modes_mask: 0,
+            camera_transitions: 0,
+            prev_camera: cam0,
+            camera: cam0,
+            doors_open: false,
+            door_open_seq: 0,
+            door_close_seq: 0,
+            air_brake_seq: 0,
+            suppress_next_close_event: false,
+            prev_truck_brake: false,
+            hud_visible: true,
+            cabin_muffle: 0.0,
+            last_throttle: 0.0,
+            skid_smooth: 0.0,
+            toast: None,
+            toast_timer: 0.0,
+            audio,
+            audio_shared: Arc::new(Mutex::new(LiveAudioState::default())),
+            top_speed_kmh: 0.0,
+            ticks: 0,
+            nan_count: 0,
+            foot_distance_travelled: 0.0,
+        };
+        session.mark_camera_mode();
+        session.rebuild_local_road_colliders();
+        session.update_audio_state();
+        eprintln!(
+            "[play] hero spawned at ({:.1}, {:.1}, {:.1}) | district {} | route {:.0} m | traffic {} cars",
+            spawn.x,
+            spawn.y,
+            spawn.z,
+            session.district_name(),
+            route.total,
+            session.traffic.agents().len()
+        );
+        Ok(session)
+    }
+
+    fn mark_camera_mode(&mut self) {
+        let bit = match self.camera_mode {
+            VehicleCameraMode::TpsChase => 1u8,
+            VehicleCameraMode::FpsCockpit => 2u8,
+            VehicleCameraMode::Hood => 4u8,
+        };
+        self.camera_modes_mask |= bit;
+    }
+
+    fn cycle_camera(&mut self) {
+        if self.on_foot {
+            return;
+        }
+        self.camera_mode = self.camera_mode.next();
+        self.rig.set_mode(self.camera_mode);
+        self.camera_transitions = self.camera_transitions.saturating_add(1);
+        self.mark_camera_mode();
+        self.look_orbit = Vec2::ZERO;
+        self.free_look = Vec2::ZERO;
+    }
+
+    fn toggle_doors(&mut self) {
+        self.doors_open = !self.doors_open;
+        for slot in DoorSlot::all() {
+            self.art.set_door_target(slot, self.doors_open);
+        }
+        if self.doors_open {
+            self.door_open_seq = self.door_open_seq.wrapping_add(1);
+            self.suppress_next_close_event = false;
+        } else {
+            self.door_close_seq = self.door_close_seq.wrapping_add(1);
+            self.suppress_next_close_event = true;
+        }
+        if self.doors_open && self.vehicle.velocity.length() > 12.0 / 3.6 {
+            self.toast = Some("DOORS AUTO-CLOSE ABOVE 12 KM/H");
+            self.toast_timer = 1.8;
+        }
+    }
+
+    fn zero_vehicle_velocity(&mut self) {
+        if let Some(b) = self.world.body_mut(self.vehicle.body) {
+            b.linvel = Vec3::ZERO;
+            b.angvel = Vec3::ZERO;
+        }
+        self.vehicle.velocity = Vec3::ZERO;
+        self.vehicle.angular_velocity = Vec3::ZERO;
+    }
+
+    fn toggle_foot(&mut self) {
+        if !self.on_foot {
+            if self.vehicle.velocity.length() > 4.0 {
+                self.toast = Some("STOP TO EXIT");
+                self.toast_timer = 1.5;
+                return;
+            }
+            self.zero_vehicle_velocity();
+            self.on_foot = true;
+            self.toast = None;
+            let pos = self.vehicle.pose_pos;
+            let rot = self.vehicle.pose_rot;
+            let fwd = (rot * Vec3::NEG_Z).normalize_or_zero();
+            let fwd = if fwd.length_squared() > 0.5 { fwd } else { Vec3::NEG_Z };
+            let left = (rot * Vec3::NEG_X).normalize_or_zero();
+            let ground_y = self.road_index.height_at(pos.x, pos.z, pos.y - self.ride_height, 1.8);
+            self.foot_pos = Vec3::new(pos.x, ground_y, pos.z) + left * 1.65 + Vec3::new(fwd.x, 0.0, fwd.z) * 0.25;
+            self.foot_vel = Vec3::ZERO;
+            self.foot_yaw = fwd.x.atan2(-fwd.z);
+            self.foot_pitch = -0.04;
+            self.rig.set_free_look(0.0, 0.0);
+        } else {
+            let car = self.vehicle.pose_pos;
+            let dist = Vec2::new(self.foot_pos.x - car.x, self.foot_pos.z - car.z).length();
+            if dist <= 5.0 {
+                self.on_foot = false;
+                self.foot_vel = Vec3::ZERO;
+                self.doors_open = false;
+                for slot in DoorSlot::all() {
+                    self.art.set_door_target(slot, false);
+                }
+                self.door_close_seq = self.door_close_seq.wrapping_add(1);
+                self.suppress_next_close_event = true;
+                self.rig.set_mode(self.camera_mode);
+                self.toast = None;
+            } else {
+                self.toast = Some("MOVE WITHIN 5M TO ENTER");
+                self.toast_timer = 1.5;
+            }
+        }
+    }
+
+    fn cycle_weather(&mut self) {
+        self.weather_kind = self.weather_kind.next();
+        self.weather_cycles = self.weather_cycles.saturating_add(1);
+        self.weather_seen_mask |= 1u8 << self.weather_kind.index();
+    }
+
+    fn cycle_headlights(&mut self) {
+        self.headlights_mode = (self.headlights_mode + 1) % 3;
+    }
+
+    fn toggle_hud(&mut self) {
+        self.hud_visible = !self.hud_visible;
+    }
+
+    fn set_hour(&mut self, hour: f32) {
+        if hour.is_finite() {
+            self.hour = hour.rem_euclid(24.0);
+        }
+    }
+
+    fn headlight_on(&self) -> bool {
+        self.headlights_mode != 2
+    }
+
+    fn headlight_label(&self) -> &'static str {
+        match self.headlights_mode {
+            0 => "HIGH",
+            1 => "LOW",
+            _ => "OFF",
+        }
+    }
+
+    fn headlight_gain_multiplier(&self) -> f32 {
+        match self.headlights_mode {
+            1 => 0.55,
+            _ => 1.0,
+        }
+    }
+
+    fn gear_label(&self) -> &'static str {
+        if self.on_foot {
+            "P"
+        } else {
+            match self.vehicle.gear() {
+                g if g < 0 => "R",
+                0 => "P",
+                _ => "D",
+            }
+        }
+    }
+
+    fn camera_label(&self) -> &'static str {
+        if self.on_foot {
+            "ON FOOT"
+        } else {
+            match self.camera_mode {
+                VehicleCameraMode::TpsChase => "TPS",
+                VehicleCameraMode::FpsCockpit => "FPS COCKPIT",
+                VehicleCameraMode::Hood => "HOOD",
+            }
+        }
+    }
+
+    fn clock_string(&self) -> String {
+        let h = if self.hour.is_finite() { self.hour.rem_euclid(24.0) } else { 0.0 };
+        let total = ((h * 60.0).round() as i64).rem_euclid(24 * 60);
+        format!("{:02}:{:02}", total / 60, total % 60)
+    }
+
+    fn district_name(&self) -> String {
+        let p = if self.on_foot { self.foot_pos } else { self.vehicle.pose_pos };
+        self.bp
+            .district_id_at(p.x, p.z)
+            .and_then(|id| self.bp.district_by_id(id))
+            .map(|d| d.name.to_ascii_uppercase())
+            .unwrap_or_else(|| "CYBERPUNK CITY".to_string())
+    }
+
+    fn apply_look(&mut self, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let dx = dx.clamp(-0.6, 0.6);
+        let dy = dy.clamp(-0.6, 0.6);
+        if self.on_foot {
+            self.foot_yaw = (self.foot_yaw + dx).rem_euclid(std::f32::consts::TAU);
+            self.foot_pitch = (self.foot_pitch - dy).clamp(-1.30, 1.30);
+        } else {
+            match self.camera_mode {
+                VehicleCameraMode::TpsChase => {
+                    self.look_orbit.x = drive_wrap_pi(self.look_orbit.x + dx);
+                    self.look_orbit.y = (self.look_orbit.y - dy).clamp(-0.35, 0.45);
+                }
+                VehicleCameraMode::FpsCockpit | VehicleCameraMode::Hood => {
+                    self.free_look.x = (self.free_look.x + dx).clamp(-1.35, 1.35);
+                    self.free_look.y = (self.free_look.y - dy).clamp(-0.60, 0.60);
+                }
+            }
+        }
+    }
+
+    fn zoom_camera(&mut self, wheel_delta: f32) {
+        if self.on_foot || !wheel_delta.is_finite() {
+            return;
+        }
+        if self.camera_mode == VehicleCameraMode::TpsChase {
+            self.rig.set_distance(self.rig.distance - wheel_delta * 0.65);
+        }
+    }
+
+    fn snap_to_road(&mut self) {
+        let pos = self.vehicle.pose_pos;
+        let mut best: Option<(f32, Vec3, Vec3)> = None;
+        for lane in &self.network.lanes {
+            for w in lane.waypoints.windows(2) {
+                let a = w[0];
+                let b = w[1];
+                let abx = b.x - a.x;
+                let abz = b.z - a.z;
+                let len2 = abx * abx + abz * abz;
+                if len2 < 1e-6 {
+                    continue;
+                }
+                let t = (((pos.x - a.x) * abx + (pos.z - a.z) * abz) / len2).clamp(0.0, 1.0);
+                let qx = a.x + abx * t;
+                let qz = a.z + abz * t;
+                let qy = a.y + (b.y - a.y) * t;
+                let dx = pos.x - qx;
+                let dz = pos.z - qz;
+                let dy = (pos.y - self.ride_height) - qy;
+                let score = dx * dx + dz * dz + 4.0 * dy * dy;
+                if best.map_or(true, |(bs, _, _)| score < bs) {
+                    let len = len2.sqrt();
+                    best = Some((score, Vec3::new(qx, qy, qz), Vec3::new(abx / len, 0.0, abz / len)));
+                }
+            }
+        }
+        let Some((_, point, dir)) = best else { return };
+        let obj_yaw = (-dir.x).atan2(-dir.z);
+        let rot = Quat::from_rotation_y(obj_yaw);
+        let new_pos = point + Vec3::Y * self.ride_height;
+        if let Some(b) = self.world.body_mut(self.vehicle.body) {
+            b.pos = new_pos;
+            b.rot = rot;
+            b.linvel = Vec3::ZERO;
+            b.angvel = Vec3::ZERO;
+            b.prev_pos = new_pos;
+            b.prev_rot = rot;
+        }
+        self.world.wake(self.vehicle.body);
+        self.vehicle.pose_pos = new_pos;
+        self.vehicle.pose_rot = rot;
+        self.vehicle.velocity = Vec3::ZERO;
+        self.vehicle.angular_velocity = Vec3::ZERO;
+        self.vehicle.wheels = [nocturne_vehicle::tire::WheelState::default(); 4];
+        self.vehicle.wheel_omega = [0.0; 4];
+        self.vehicle.landing_impact = 0.0;
+        let desc = self.vehicle.desc;
+        self.vehicle.drivetrain.reset(&desc);
+        self.rig.yaw = dir.x.atan2(-dir.z);
+        self.rig.arm.yaw = self.rig.yaw;
+        self.look_orbit = Vec2::ZERO;
+        self.free_look = Vec2::ZERO;
+        self.foot_pos = Vec3::new(new_pos.x, point.y, new_pos.z);
+        self.foot_vel = Vec3::ZERO;
+        self.rebuild_local_road_colliders();
+        self.rig.update(&self.vehicle, None, SIM_DT);
+        let cam = self.rig.camera();
+        self.prev_camera = cam;
+        self.camera = cam;
+        self.toast = Some("RESET TO ROAD");
+        self.toast_timer = 1.5;
+    }
+
+    fn profile(&self) -> TimeProfile {
+        let mut prof = play_profile_for_hour(self.hour);
+        let w = self.weather_state;
+        prof.weather = w;
+        if let Some(c) = w.cloud_coverage_override {
+            prof.env.cloud_coverage = c;
+        }
+        prof.env.fog_density = (prof.env.fog_density + w.fog_boost).clamp(0.0, 0.05);
+        prof.env.wind += w.wind_boost;
+        prof
+    }
+
+    fn door_display_angles(&self) -> [f32; 4] {
+        let mut out = [0.0f32; 4];
+        for (i, slot) in DoorSlot::all().iter().enumerate() {
+            let raw = self.art.door_angle(*slot).clamp(0.0, MAX_DOOR_ANGLE_RAD);
+            let frac = raw / MAX_DOOR_ANGLE_RAD;
+            out[i] = frac * PLAY_DOOR_TARGET_DEG[i].to_radians();
+        }
+        out
+    }
+
+    fn hero_visual_state(&self) -> HeroVisualState {
+        let hide_glass = !self.on_foot && self.camera_mode == VehicleCameraMode::FpsCockpit;
+        let mut hs = HeroVisualState::from_vehicle(&self.vehicle, &self.art, self.ride_height, hide_glass);
+        hs.door_angles = self.door_display_angles();
+        hs.headlights = self.headlight_on();
+        hs
+    }
+
+    fn camera_at(&self, alpha: f32) -> Camera {
+        let a = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 1.0 };
+        let mut c = self.camera;
+        c.pos = self.prev_camera.pos.lerp(self.camera.pos, a);
+        let rot = self.prev_camera.rot.slerp(self.camera.rot, a);
+        c.rot = if rot.is_finite() && rot.length_squared() > 1e-6 { rot.normalize() } else { self.camera.rot };
+        c.fov_y = self.prev_camera.fov_y + (self.camera.fov_y - self.prev_camera.fov_y) * a;
+        c
+    }
+
+    fn consume_door_events(&mut self, events: &[DoorLatchEvent]) {
+        for ev in events {
+            match *ev {
+                DoorLatchEvent::Closed(DoorSlot::FrontLeft) => {
+                    if self.suppress_next_close_event {
+                        self.suppress_next_close_event = false;
+                    } else {
+                        self.door_close_seq = self.door_close_seq.wrapping_add(1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn ensure_buildings_near(&mut self, pos: Vec3) {
+        let Some(center) = self.bp.cell_for_world_xz(pos.x, pos.z) else { return };
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let cell = CellCoord::new(center.x + dx, center.z + dz);
+                if self.building_cache.contains_key(&cell) {
+                    continue;
+                }
+                let (min, max) = self.bp.cell_rect(cell);
+                let gap_x = if pos.x < min[0] { min[0] - pos.x } else if pos.x > max[0] { pos.x - max[0] } else { 0.0 };
+                let gap_z = if pos.z < min[1] { min[1] - pos.z } else if pos.z > max[1] { pos.z - max[1] } else { 0.0 };
+                if (gap_x * gap_x + gap_z * gap_z).sqrt() > 42.0 {
+                    continue;
+                }
+                let plan = self.bp.generate_cell(cell, CellLod::Mid);
+                let mut boxes = Vec::with_capacity(plan.buildings.len());
+                for b in &plan.buildings {
+                    let (hx, hz) = building_aabb_half(b);
+                    boxes.push(BuildingBox { cx: b.center_xz[0], cz: b.center_xz[1], hx, hz });
+                }
+                self.building_cache.insert(cell, boxes);
+            }
+        }
+    }
+
+    fn resolve_circle_vs_cell_boxes(
+        cell: Option<CellCoord>,
+        cache: &BTreeMap<CellCoord, Vec<BuildingBox>>,
+        center: &mut Vec2,
+        vel: &mut Vec2,
+        offset: Vec2,
+        radius: f32,
+    ) -> bool {
+        let Some(cell) = cell else { return false };
+        let mut hit = false;
+        let mut px = center.x + offset.x;
+        let mut pz = center.y + offset.y;
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let key = CellCoord::new(cell.x + dx, cell.z + dz);
+                let Some(boxes) = cache.get(&key) else { continue };
+                for b in boxes {
+                    let qx = px.clamp(b.cx - b.hx, b.cx + b.hx);
+                    let qz = pz.clamp(b.cz - b.hz, b.cz + b.hz);
+                    let mut nx = px - qx;
+                    let mut nz = pz - qz;
+                    let d2 = nx * nx + nz * nz;
+                    if d2 >= radius * radius {
+                        continue;
+                    }
+                    let pen;
+                    if d2 > 1e-8 {
+                        let d = d2.sqrt();
+                        nx /= d;
+                        nz /= d;
+                        pen = radius - d;
+                    } else {
+                        let ox = b.hx - (px - b.cx).abs();
+                        let oz = b.hz - (pz - b.cz).abs();
+                        if ox < oz {
+                            nx = if px >= b.cx { 1.0 } else { -1.0 };
+                            nz = 0.0;
+                            pen = ox + radius;
+                        } else {
+                            nx = 0.0;
+                            nz = if pz >= b.cz { 1.0 } else { -1.0 };
+                            pen = oz + radius;
+                        }
+                    }
+                    center.x += nx * pen;
+                    center.y += nz * pen;
+                    px += nx * pen;
+                    pz += nz * pen;
+                    let vn = vel.x * nx + vel.y * nz;
+                    if vn < 0.0 {
+                        vel.x -= nx * vn * 1.12;
+                        vel.y -= nz * vn * 1.12;
+                    }
+                    hit = true;
+                }
+            }
+        }
+        hit
+    }
+
+    fn resolve_vehicle_collisions(&mut self) {
+        let pos = self.vehicle.pose_pos;
+        let rot = self.vehicle.pose_rot;
+        let fwd = (rot * Vec3::NEG_Z).normalize_or_zero();
+        let fwd2 = Vec2::new(fwd.x, fwd.z);
+        let mut center = Vec2::new(pos.x, pos.z);
+        let mut vel = Vec2::new(self.vehicle.velocity.x, self.vehicle.velocity.z);
+        self.ensure_buildings_near(pos);
+        let cell = self.bp.cell_for_world_xz(pos.x, pos.z);
+        let mut collided = false;
+        for _ in 0..2 {
+            for off in [1.35f32, -1.35] {
+                let moved = Self::resolve_circle_vs_cell_boxes(
+                    cell,
+                    &self.building_cache,
+                    &mut center,
+                    &mut vel,
+                    fwd2 * off,
+                    1.05,
+                );
+                collided |= moved;
+            }
+        }
+        let ground_ref = pos.y - self.ride_height + 0.15;
+        if let Some(q) = self.road_index.query(center.x, center.y, ground_ref, 2.0) {
+            if q.elevated {
+                let limit = (q.half_w - 1.05).max(2.0);
+                if q.lateral.abs() > limit {
+                    let sign = q.lateral.signum();
+                    let inward = q.right * -sign;
+                    let excess = q.lateral.abs() - limit;
+                    center += inward * excess;
+                    let vn = vel.dot(inward);
+                    if vn < 0.0 {
+                        vel -= inward * vn * 1.1;
+                    }
+                    collided = true;
+                }
+            }
+        }
+        let bound = 1475.0f32;
+        if center.x.abs() > bound {
+            center.x = center.x.clamp(-bound, bound);
+            if (center.x >= bound && vel.x > 0.0) || (center.x <= -bound && vel.x < 0.0) {
+                vel.x = -vel.x * 0.08;
+            }
+            collided = true;
+        }
+        if center.y.abs() > bound {
+            center.y = center.y.clamp(-bound, bound);
+            if (center.y >= bound && vel.y > 0.0) || (center.y <= -bound && vel.y < 0.0) {
+                vel.y = -vel.y * 0.08;
+            }
+            collided = true;
+        }
+        if collided {
+            if let Some(b) = self.world.body_mut(self.vehicle.body) {
+                b.pos.x = center.x;
+                b.pos.z = center.y;
+                let vy = b.linvel.y;
+                b.linvel = Vec3::new(vel.x, vy, vel.y);
+            }
+            self.vehicle.pose_pos.x = center.x;
+            self.vehicle.pose_pos.z = center.y;
+            self.vehicle.velocity.x = vel.x;
+            self.vehicle.velocity.z = vel.y;
+            self.vehicle.angular_velocity.y *= 0.88;
+        }
+    }
+
+    fn resolve_foot_collisions(&mut self) {
+        let pos = self.foot_pos;
+        self.ensure_buildings_near(pos);
+        let cell = self.bp.cell_for_world_xz(pos.x, pos.z);
+        let mut center = Vec2::new(pos.x, pos.z);
+        let mut vel = Vec2::new(self.foot_vel.x, self.foot_vel.z);
+        for _ in 0..2 {
+            Self::resolve_circle_vs_cell_boxes(cell, &self.building_cache, &mut center, &mut vel, Vec2::ZERO, 0.42);
+        }
+        center.x = center.x.clamp(-1470.0, 1470.0);
+        center.y = center.y.clamp(-1470.0, 1470.0);
+        self.foot_pos.x = center.x;
+        self.foot_pos.z = center.y;
+        self.foot_vel.x = vel.x;
+        self.foot_vel.z = vel.y;
+    }
+
+    fn rebuild_local_road_colliders(&mut self) {
+        for h in self.road_statics.drain(..) {
+            self.world.remove_static(h);
+        }
+        let center = self.vehicle.pose_pos;
+        self.road_statics = self.road_index.add_local_colliders(&mut self.world, center, 240.0);
+        self.last_collider_center = center;
+    }
+
+    fn stream_focus_velocity(&self) -> (Vec3, Vec3) {
+        if self.on_foot {
+            (Vec3::new(self.foot_pos.x, 0.02, self.foot_pos.z), self.foot_vel)
+        } else {
+            let p = self.vehicle.pose_pos;
+            (Vec3::new(p.x, 0.02, p.z), self.vehicle.velocity)
+        }
+    }
+
+    fn pump_streaming_at(&mut self, focus: Vec3, velocity: Vec3) -> Vec<StreamingEvent> {
+        let events = self.streamer.update(focus, velocity);
+        if !events.is_empty() {
+            self.stream_events_total = self.stream_events_total.saturating_add(events.len() as u64);
+            self.pending_stream_events.extend_from_slice(&events);
+        }
+        events
+    }
+
+    fn take_stream_events(&mut self) -> Vec<StreamingEvent> {
+        std::mem::take(&mut self.pending_stream_events)
+    }
+
+    fn update_audio_state(&mut self) {
+        let listener_pos = if self.on_foot {
+            self.foot_pos + Vec3::Y * 1.68
+        } else {
+            self.vehicle.pose_pos
+        };
+        let listener_vel = if self.on_foot { self.foot_vel } else { self.vehicle.velocity };
+        let right = if self.on_foot {
+            Vec3::new(self.foot_yaw.cos(), 0.0, self.foot_yaw.sin())
+        } else {
+            self.vehicle.pose_rot * Vec3::X
+        };
+        let mut truck_braking = false;
+        if self.traffic.agents().iter().any(|a| a.class_id == 5 && a.brake_lights && (a.pos - listener_pos).length() < 90.0) {
+            truck_braking = true;
+        }
+        if truck_braking && !self.prev_truck_brake {
+            self.air_brake_seq = self.air_brake_seq.wrapping_add(1);
+        }
+        self.prev_truck_brake = truck_braking;
+
+        let hero_speed = self.vehicle.velocity.length();
+        let telemetry = self.vehicle.telemetry();
+        let hero_frame = VehicleAudioFrame {
+            rpm_norm: telemetry.rpm_norm,
+            throttle_load: if self.on_foot { 0.0 } else { self.last_throttle.max(telemetry.throttle_load) },
+            gear: self.vehicle.gear(),
+            speed_mps: hero_speed,
+            skid_intensity: telemetry.max_skid_intensity.max(self.skid_smooth).clamp(0.0, 1.0),
+            wetness: self.weather_state.wetness.clamp(0.0, 1.0),
+            suspension_impact: self.vehicle.landing_impact.max(telemetry.suspension_impact_speed),
+            in_cabin: self.cabin_muffle > 0.5,
+            doppler_pitch: 1.0,
+            trigger_door_open: false,
+            trigger_door_close: false,
+            trigger_air_brake: false,
+        };
+
+        let mut traffic_audio = TrafficAudioState::default();
+        let mut best: Option<(f32, usize)> = None;
+        for (i, a) in self.traffic.agents().iter().enumerate() {
+            let d2 = (a.pos - listener_pos).length_squared();
+            if best.map_or(true, |(bd, _)| d2 < bd) {
+                best = Some((d2, i));
+            }
+        }
+        if let Some((d2, idx)) = best {
+            let dist = d2.sqrt();
+            if dist < 150.0 {
+                if let Some(&agent) = self.traffic.agents().get(idx) {
+                    let src_vel = agent.forward * agent.speed_mps;
+                    let doppler = compute_doppler_pitch(listener_pos, listener_vel, agent.pos, src_vel, 343.0);
+                    let to_src = agent.pos - listener_pos;
+                    let pan = if dist > 0.2 { (to_src.dot(right) / dist).clamp(-1.0, 1.0) } else { 0.0 };
+                    let gain = 0.95 / (1.0 + (dist / 18.0).powi(2));
+                    let max_speed = self
+                        .traffic_specs
+                        .iter()
+                        .find(|s| s.class_id == agent.class_id)
+                        .map_or(25.0, |s| s.max_speed_mps.max(1.0));
+                    let rpm_norm = (0.32 + 0.56 * (agent.speed_mps / max_speed).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                    let kind = match agent.class_id {
+                        5 => 2u8,
+                        0 | 1 => 0u8,
+                        _ => 1u8,
+                    };
+                    let frame = VehicleAudioFrame {
+                        rpm_norm,
+                        throttle_load: 0.76,
+                        gear: 4,
+                        speed_mps: agent.speed_mps,
+                        skid_intensity: 0.0,
+                        wetness: 0.0,
+                        suspension_impact: 0.0,
+                        in_cabin: false,
+                        doppler_pitch: doppler,
+                        trigger_door_open: false,
+                        trigger_door_close: false,
+                        trigger_air_brake: false,
+                    };
+                    traffic_audio = TrafficAudioState { active: true, kind, frame, gain, pan };
+                }
+            }
+        }
+        if let Ok(mut st) = self.audio_shared.lock() {
+            st.hero = hero_frame;
+            st.traffic = traffic_audio;
+            st.door_open_seq = self.door_open_seq;
+            st.door_close_seq = self.door_close_seq;
+            st.air_brake_seq = self.air_brake_seq;
+        }
+    }
+
+    fn tick(&mut self, dt: f32, input: &PlayTickInput) {
+        let dt = if dt.is_finite() && dt > 0.0 { dt.clamp(0.001, 0.05) } else { SIM_DT };
+        if input.time_scrub.is_finite() && input.time_scrub != 0.0 {
+            self.hour = (self.hour + input.time_scrub.clamp(-1.0, 1.0) * 3.0 * dt).rem_euclid(24.0);
+        }
+        let target = self.weather_kind.target_state();
+        self.weather_state.advance(&target, dt, self.weather_seed);
+        self.cabin_muffle = if !self.on_foot && self.camera_mode == VehicleCameraMode::FpsCockpit { 1.0 } else { 0.0 };
+        if self.toast.is_some() {
+            self.toast_timer -= dt;
+            if self.toast_timer <= 0.0 {
+                self.toast = None;
+                self.toast_timer = 0.0;
+            }
+        }
+        let grip = (1.0 - 0.22 * self.weather_state.wetness).clamp(0.76, 1.0);
+        let door_events: Vec<DoorLatchEvent>;
+
+        if self.on_foot {
+            self.last_throttle = 0.0;
+            self.vehicle.set_weather_grip_scale(grip);
+            self.vehicle.step(&mut self.world, VehicleInput::new(0.0, 0.0, 0.0, true), dt);
+            door_events = self.art.step(
+                dt,
+                self.vehicle.velocity.length(),
+                1.0,
+                self.vehicle.gear() as i8,
+                self.vehicle.wheel_state(0).steer_angle,
+                self.headlight_on(),
+                false,
+            );
+            let fwd_dir = Vec3::new(self.foot_yaw.sin(), 0.0, -self.foot_yaw.cos());
+            let right_dir = Vec3::new(self.foot_yaw.cos(), 0.0, self.foot_yaw.sin());
+            let forward_axis = input.throttle.clamp(0.0, 1.0) - input.brake.clamp(0.0, 1.0);
+            let mut desired = fwd_dir * forward_axis + right_dir * input.steer.clamp(-1.0, 1.0);
+            if desired.length() > 1.0 {
+                desired = desired.normalize();
+            }
+            let max_speed = if input.sprint { 8.0 } else { 4.5 };
+            desired *= max_speed;
+            let k = 1.0 - (-dt * 13.0).exp();
+            self.foot_vel.x += (desired.x - self.foot_vel.x) * k;
+            self.foot_vel.z += (desired.z - self.foot_vel.z) * k;
+            self.foot_vel.y = 0.0;
+            let step_delta = Vec3::new(self.foot_vel.x * dt, 0.0, self.foot_vel.z * dt);
+            self.foot_pos.x += step_delta.x;
+            self.foot_pos.z += step_delta.z;
+            self.foot_distance_travelled += Vec2::new(step_delta.x, step_delta.z).length();
+            self.resolve_foot_collisions();
+            self.foot_pos.y = self.road_index.height_at(self.foot_pos.x, self.foot_pos.z, self.foot_pos.y, 1.5);
+            let eye = self.foot_pos + Vec3::Y * 1.68;
+            let cp = self.foot_pitch.cos();
+            let dir = Vec3::new(self.foot_yaw.sin() * cp, self.foot_pitch.sin(), -self.foot_yaw.cos() * cp);
+            let cam = Camera::look_at(eye, eye + dir, 72.0f32.to_radians());
+            self.prev_camera = self.camera;
+            self.camera = cam;
+        } else {
+            let throttle = input.throttle.clamp(0.0, 1.0);
+            let brake = input.brake.clamp(0.0, 1.0);
+            let speed = self.vehicle.velocity.length();
+            let steer_sens = 0.42 + 0.58 / (1.0 + (speed / 52.0).powi(2) * 0.75);
+            let steer = (input.steer.clamp(-1.0, 1.0) * steer_sens).clamp(-1.0, 1.0);
+            self.last_throttle = throttle;
+            self.vehicle.set_weather_grip_scale(grip);
+            if (self.vehicle.pose_pos - self.last_collider_center).length() > 16.0 {
+                self.rebuild_local_road_colliders();
+            }
+            self.vehicle.step(&mut self.world, VehicleInput::new(throttle, brake, steer, input.handbrake), dt);
+            self.resolve_vehicle_collisions();
+            door_events = self.art.step(
+                dt,
+                self.vehicle.velocity.length(),
+                brake,
+                self.vehicle.gear() as i8,
+                self.vehicle.wheel_state(0).steer_angle,
+                self.headlight_on(),
+                false,
+            );
+            if self.vehicle.velocity.length() > 12.0 / 3.6 && self.doors_open {
+                self.doors_open = false;
+            }
+            let target_skid = self
+                .vehicle
+                .telemetry()
+                .max_skid_intensity
+                .max(if input.handbrake && speed > 2.0 { 0.55 } else { 0.0 })
+                .clamp(0.0, 1.0);
+            let sk = 1.0 - (-dt * 10.0).exp();
+            self.skid_smooth += (target_skid - self.skid_smooth) * sk;
+            self.rig.set_mode(self.camera_mode);
+            if matches!(self.camera_mode, VehicleCameraMode::FpsCockpit | VehicleCameraMode::Hood) {
+                self.rig.set_free_look(self.free_look.x, self.free_look.y);
+            }
+            self.rig.update(&self.vehicle, None, dt);
+            if self.camera_mode == VehicleCameraMode::TpsChase {
+                self.rig.arm.yaw = drive_wrap_pi(self.rig.yaw + self.look_orbit.x);
+                self.rig.arm.pitch = (self.rig.pitch + self.look_orbit.y)
+                    .clamp(self.rig.arm.pitch_limits.0, self.rig.arm.pitch_limits.1);
+            }
+            let cam = self.rig.camera();
+            self.prev_camera = self.camera;
+            self.camera = cam;
+        }
+        self.consume_door_events(&door_events);
+        if self.suppress_next_close_event && self.art.door_angle(DoorSlot::FrontLeft) <= 0.01 {
+            self.suppress_next_close_event = false;
+        }
+
+        let hero_pos = self.vehicle.pose_pos;
+        let focus = Vec3::new(hero_pos.x, 0.02, hero_pos.z);
+        let obstacles = [TrafficObstacle { pos: focus, vel: self.vehicle.velocity, radius_m: 2.4 }];
+        self.traffic.step(dt, focus, &obstacles, self.headlight_on());
+        let (stream_focus, stream_vel) = self.stream_focus_velocity();
+        let _ = self.pump_streaming_at(stream_focus, stream_vel);
+        self.update_audio_state();
+
+        let speed_kmh = self.vehicle.speed_kmh().abs();
+        if speed_kmh.is_finite() {
+            self.top_speed_kmh = self.top_speed_kmh.max(speed_kmh);
+        }
+        let finite = self.vehicle.pose_pos.is_finite()
+            && self.vehicle.pose_rot.is_finite()
+            && self.vehicle.velocity.is_finite()
+            && self.foot_pos.is_finite()
+            && self.foot_vel.is_finite()
+            && self.camera.pos.is_finite()
+            && self.camera.rot.is_finite()
+            && self.prev_camera.pos.is_finite();
+        if !finite {
+            self.nan_count = self.nan_count.saturating_add(1);
+        }
+        self.ticks = self.ticks.saturating_add(1);
+    }
+}
+
+fn run_play_smoke(cfg: &PlayConfig, ticks: usize) -> Result<(), String> {
+    let ticks = ticks.clamp(1, 100_000);
+    let bp = CityBlueprint::cyberpunk_metropolis_3km(42);
+    let graph = bp.road_graph();
+    let archetype = VehicleArchetype::for_class(VehicleClass::LuxurySedan);
+    let specs = play_traffic_specs();
+    let audio = load_audio_stems();
+    let mut session = PlaySession::new(bp, graph, archetype, specs, audio, cfg, 0xD4F1_9001)?;
+    let mut smoke_audio = LiveAudioRenderer::new(&session.audio, 48_000);
+    let mut block = vec![0.0f32; 48_000 / 60 * 2];
+    let mut audio_peak = 0.0f32;
+    let mut audio_sq = 0.0f64;
+    let mut audio_n = 0usize;
+    let mut audio_nan = 0usize;
+
+    let hour_start = session.hour;
+    let mut hour_before_sweep = 0.0f32;
+    let mut hour_after_sweep = 0.0f32;
+    let mut max_speed_kmh = 0.0f32;
+    let mut max_traffic = 0usize;
+    let mut stream_events_seen = 0usize;
+    let mut cam_labels: BTreeSet<String> = BTreeSet::new();
+    cam_labels.insert(session.camera_label().to_string());
+    let mut door_open_deg_at_peak = 0.0f32;
+    let mut door_closed_deg = 90.0f32;
+    let mut on_foot_seen = false;
+    let mut reentered = false;
+    let mut foot_walked = 0.0f32;
+    let mut steer_heading_before = 0.0f32;
+    let mut steer_response = false;
+    let mut max_skid = 0.0f32;
+    let mut speed_before_brake = 0.0f32;
+    let mut speed_after_brake = 0.0f32;
+    let mut snap_ok = false;
+    let mut cabin_muffle_max = 0.0f32;
+    let mut max_steer_angle = 0.0f32;
+    let mut foley_open_seen = 0u32;
+    let mut foley_close_seen = 0u32;
+    let foh_deg = |session: &PlaySession| -> f32 {
+        session.door_display_angles()[0].to_degrees()
+    };
+
+    for tick in 0..ticks {
+        match tick {
+            2 => session.cycle_camera(),
+            4 => session.cycle_camera(),
+            6 => session.cycle_camera(),
+            8 => session.toggle_foot(),
+            21 => {
+                session.cycle_headlights();
+                session.toggle_foot();
+                if !session.on_foot {
+                    reentered = true;
+                }
+            }
+            22 => {
+                session.cycle_headlights();
+                session.toggle_doors();
+            }
+            38 => session.toggle_doors(),
+            40 => session.set_hour(6.0),
+            41 => session.set_hour(12.0),
+            42 => session.set_hour(17.5),
+            43 => session.set_hour(19.0),
+            44 => session.set_hour(23.0),
+            46 => session.cycle_weather(),
+            48 => session.cycle_weather(),
+            50 => session.cycle_weather(),
+            52 => session.cycle_weather(),
+            54 => {
+                hour_before_sweep = session.hour;
+            }
+            66 => session.cycle_camera(),
+            70 => session.cycle_camera(),
+            71 => {
+                let fwd = session.vehicle.pose_rot * Vec3::NEG_Z;
+                steer_heading_before = fwd.x.atan2(-fwd.z);
+            }
+            74 => session.cycle_camera(),
+            106 => session.snap_to_road(),
+            _ => {}
+        }
+        let mut inp = PlayTickInput::default();
+        if tick >= 9 && tick <= 20 && session.on_foot {
+            inp.throttle = 1.0;
+            inp.sprint = tick >= 14;
+        }
+        if tick == 19 {
+            foley_open_seen = session.door_open_seq;
+        }
+        if tick >= 54 && tick <= 61 {
+            inp.time_scrub = 1.0;
+        }
+        if tick == 61 {
+            hour_after_sweep = session.hour + 0.0;
+        }
+        if tick >= 58 && tick <= 91 {
+            inp.throttle = 1.0;
+            if tick >= 72 && tick <= 79 {
+                inp.steer = 0.8;
+            } else if tick >= 84 && tick <= 89 {
+                inp.throttle = 0.55;
+                inp.steer = 0.65;
+                inp.handbrake = true;
+            }
+        }
+        if tick == 92 {
+            speed_before_brake = session.vehicle.speed_kmh();
+        }
+        if tick >= 92 && tick <= 103 {
+            inp.throttle = 0.0;
+            inp.brake = 1.0;
+        }
+        if tick == 104 {
+            speed_after_brake = session.vehicle.speed_kmh();
+        }
+        if tick >= 108 {
+            inp.throttle = 0.78;
+            inp.steer = 0.10 * ((tick as f32) * 0.16).sin();
+        }
+        if tick >= 56 && tick <= 59 {
+            session.apply_look(0.002, -0.001);
+        }
+
+        session.tick(SIM_DT, &inp);
+        if session.on_foot {
+            on_foot_seen = true;
+        }
+        let events = session.take_stream_events();
+        stream_events_seen += events.len();
+        max_traffic = max_traffic.max(session.traffic.agents().len());
+        if let Ok(st) = session.audio_shared.lock() {
+            for s in block.iter_mut() {
+                *s = 0.0;
+            }
+            smoke_audio.render_locked(&st, &mut block);
+            for &s in &block {
+                if !s.is_finite() {
+                    audio_nan += 1;
+                    continue;
+                }
+                let a = s.abs();
+                audio_peak = audio_peak.max(a);
+                audio_sq += (s as f64) * (s as f64);
+                audio_n += 1;
+            }
+        }
+        let speed_kmh = session.vehicle.speed_kmh().abs();
+        if speed_kmh.is_finite() {
+            max_speed_kmh = max_speed_kmh.max(speed_kmh);
+        }
+        cabin_muffle_max = cabin_muffle_max.max(session.cabin_muffle);
+        max_steer_angle = max_steer_angle.max(session.vehicle.wheel_state(0).steer_angle.abs());
+        max_skid = max_skid.max(session.vehicle.telemetry().max_skid_intensity);
+        cam_labels.insert(session.camera_label().to_string());
+        if tick >= 22 && tick < 38 {
+            door_open_deg_at_peak = door_open_deg_at_peak.max(foh_deg(&session));
+        }
+        if tick == 37 {
+            door_open_deg_at_peak = foh_deg(&session);
+        }
+        if tick == 57 {
+            door_closed_deg = foh_deg(&session);
+        }
+        if tick == 20 {
+            foot_walked = session.foot_distance_travelled;
+        }
+        if tick > 74 && tick <= 79 {
+            let fwd = session.vehicle.pose_rot * Vec3::NEG_Z;
+            let hdg = fwd.x.atan2(-fwd.z);
+            if drive_wrap_pi(hdg - steer_heading_before).abs() > 0.008 {
+                steer_response = true;
+            }
+        }
+        if tick == 106 && session.vehicle.velocity.length() < 0.05 {
+            let up = session.vehicle.pose_rot * Vec3::Y;
+            snap_ok = up.y > 0.99;
+        }
+        foley_open_seen = foley_open_seen.max(session.door_open_seq);
+        foley_close_seen = foley_close_seen.max(session.door_close_seq);
+    }
+    foley_open_seen = foley_open_seen.max(session.door_open_seq);
+    foley_close_seen = foley_close_seen.max(session.door_close_seq);
+
+    // Headless HUD build check.
+    let mut hud = UiDrawList::default();
+    build_play_hud(&session, cfg.width as f32, cfg.height as f32, 60.0, &mut hud);
+    let hud_vertices = hud.vertices.len();
+    let hud_commands = hud.commands.len();
+    let hud_finite = hud.vertices.iter().all(|v| v.pos[0].is_finite() && v.pos[1].is_finite());
+
+    let hour_sweep_delta = drive_wrap_pi((hour_after_sweep - hour_before_sweep) * std::f32::consts::TAU / 24.0) * 24.0 / std::f32::consts::TAU;
+    let weather_names: Vec<String> = PlayWeather::ALL
+        .iter()
+        .filter(|w| session.weather_seen_mask & (1u8 << w.index()) != 0)
+        .map(|w| w.label().to_string())
+        .collect();
+    let cam_names: Vec<String> = [("TPS", 1u8), ("FPS COCKPIT", 2u8), ("HOOD", 4u8)]
+        .iter()
+        .filter(|(_, bit)| session.camera_modes_mask & *bit != 0)
+        .map(|(name, _)| name.to_string())
+        .collect();
+    let audio_rms = if audio_n > 0 { (audio_sq / audio_n as f64).sqrt() as f32 } else { 0.0 };
+
+    let mut failures: Vec<String> = Vec::new();
+    if session.nan_count != 0 || audio_nan != 0 {
+        failures.push(format!("non-finite samples: session {} audio {}", session.nan_count, audio_nan));
+    }
+    if max_speed_kmh <= 5.0 || session.top_speed_kmh <= 5.0 {
+        failures.push(format!("no positive driving speed achieved ({:.2} km/h)", max_speed_kmh));
+    }
+    if door_open_deg_at_peak < 15.0 {
+        failures.push(format!("door open angle too small ({:.1} deg)", door_open_deg_at_peak));
+    }
+    if door_closed_deg > 12.0 {
+        failures.push(format!("door did not close ({:.1} deg)", door_closed_deg));
+    }
+    if session.camera_modes_mask & 0b111 != 0b111 || session.camera_transitions < 3 {
+        failures.push("camera mode cycling incomplete".to_string());
+    }
+    if !on_foot_seen || !reentered || foot_walked < 0.12 {
+        failures.push(format!("on-foot walkaround/re-enter incomplete (seen {} reentered {} walked {:.2})", on_foot_seen, reentered, foot_walked));
+    }
+    if session.weather_seen_mask & 0b1111 != 0b1111 {
+        failures.push("weather cycle incomplete".to_string());
+    }
+    if hour_sweep_delta < 0.15 {
+        failures.push(format!("time scrub did not advance ({:.3} h)", hour_sweep_delta));
+    }
+    if max_traffic < PLAY_TRAFFIC_TARGET {
+        failures.push(format!("traffic population low ({} of {})", max_traffic, PLAY_TRAFFIC_TARGET));
+    }
+    if stream_events_seen == 0 || session.stream_events_total == 0 {
+        failures.push("WorldStreamer produced no events".to_string());
+    }
+    if session.audio.loaded_files > 0 && audio_peak <= 1e-5 {
+        failures.push("audio render stayed silent".to_string());
+    }
+    if cabin_muffle_max < 0.99 {
+        failures.push(format!("FPS cockpit cabin muffle not engaged ({:.2})", cabin_muffle_max));
+    }
+    if !steer_response {
+        failures.push("steering did not change heading".to_string());
+    }
+    if speed_after_brake >= speed_before_brake - 0.5 {
+        failures.push(format!("brakes did not slow car ({:.1} -> {:.1} km/h)", speed_before_brake, speed_after_brake));
+    }
+    if !snap_ok {
+        failures.push(format!("Backspace snap did not settle upright at zero velocity (v {:.3})", session.vehicle.velocity.length()));
+    }
+    if hud_vertices == 0 || hud_commands == 0 || !hud_finite {
+        failures.push("HUD draw list invalid".to_string());
+    }
+    if !failures.is_empty() {
+        return Err(format!("play smoke failed: {}", failures.join("; ")));
+    }
+
+    let stats = session.streamer.stats();
+    let weather_json = weather_names
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    let cam_json = cam_names
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+    println!(
+        "{{\"ok\":true,\"ticks\":{},\"max_speed_kmh\":{:.2},\"top_speed_kmh\":{:.2},\"door_open_deg\":{:.1},\"door_closed_deg\":{:.1},\"camera_modes_seen\":[{}],\"camera_transitions\":{},\"on_foot\":{},\"walked_m\":{:.2},\"reentered\":{},\"camera_labels\":{},\"hour_start\":{:.2},\"hour_end\":{:.2},\"hour_sweep_delta\":{:.3},\"weather_seen\":[{}],\"weather_cycles\":{},\"traffic_cars\":{},\"traffic_cars_max\":{},\"stream_events\":{},\"stream_events_total\":{},\"cells_near\":{},\"cells_mid\":{},\"cells_far\":{},\"audio_peak\":{:.4},\"audio_rms\":{:.4},\"audio_nan\":{},\"audio_stems_loaded\":{},\"foley_open\":{},\"foley_close\":{},\"cabin_muffle_max\":{:.2},\"max_steer_rad\":{:.3},\"max_skid\":{:.3},\"speed_before_brake_kmh\":{:.2},\"speed_after_brake_kmh\":{:.2},\"snap_ok\":{},\"hud_vertices\":{},\"nan_count\":{}}}",
+        ticks,
+        max_speed_kmh,
+        session.top_speed_kmh,
+        door_open_deg_at_peak,
+        door_closed_deg,
+        cam_json,
+        session.camera_transitions,
+        on_foot_seen,
+        foot_walked,
+        reentered,
+        cam_labels.len(),
+        hour_start,
+        session.hour,
+        hour_sweep_delta,
+        weather_json,
+        session.weather_cycles,
+        session.traffic.agents().len(),
+        max_traffic,
+        stream_events_seen,
+        session.stream_events_total,
+        stats.near,
+        stats.mid,
+        stats.far,
+        audio_peak,
+        audio_rms,
+        audio_nan,
+        session.audio.loaded_files,
+        foley_open_seen,
+        foley_close_seen,
+        cabin_muffle_max,
+        max_steer_angle,
+        max_skid,
+        speed_before_brake,
+        speed_after_brake,
+        snap_ok,
+        hud_vertices,
+        session.nan_count
+    );
+    Ok(())
+}
+
+struct PlayState {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    gpu: Gpu,
+    renderer: Renderer,
+    app: App,
+    assets: DrivingAssets,
+    session: PlaySession,
+    play_cfg: PlayConfig,
+    _audio_stream: Option<cpal::Stream>,
+    keys: HashSet<KeyCode>,
+    mouse_grabbed: bool,
+    right_drag: bool,
+    look_delta: Vec2,
+    accum: f32,
+    sim_time: f32,
+    last: Instant,
+    fps_ema: f32,
+    title_t: Instant,
+    title_frames: u32,
+    instances: Vec<MeshInstance>,
+    tags: Vec<Tag>,
+    lights: Vec<Light>,
+    quit: bool,
+}
+
+impl PlayState {
+    fn new(event_loop: &ActiveEventLoop, cfg: &PlayConfig) -> Result<Self, String> {
+        let (w, h) = (cfg.width.max(1), cfg.height.max(1));
+        let window = event_loop
+            .create_window(
+                Window::default_attributes()
+                    .with_title("Nocturne | Cyberpunk Metropolis 3K | Play")
+                    .with_inner_size(PhysicalSize::new(w, h))
+                    .with_resizable(true),
+            )
+            .map_err(|e| format!("cannot create window: {e}"))?;
+        let window = Arc::new(window);
+        let instance = create_instance();
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|e| format!("cannot create surface: {e}"))?;
+        let gpu = create_device_with(instance, Some(&surface))?;
+        let size = window.inner_size();
+        let config = configure_surface(
+            &gpu.device,
+            &gpu.adapter,
+            &surface,
+            size.width.max(1),
+            size.height.max(1),
+            cfg.vsync,
+            2,
+        )?;
+        let hour0 = if cfg.hour.is_finite() { cfg.hour.rem_euclid(24.0) } else { 20.5 };
+        let prof0 = play_profile_for_hour(hour0);
+        let settings = play_settings(&prof0, cfg.vsync);
+        let mut renderer = Renderer::new(&gpu, config.format, config.width, config.height, settings);
+        renderer.set_color_lut_preset(prof0.lut);
+        renderer.reserve_materials(128);
+        renderer.reserve_hero_materials(8);
+
+        let bp = CityBlueprint::cyberpunk_metropolis_3km(42);
+        let graph = bp.road_graph();
+        let signage = load_signage_materials(&mut renderer);
+        let decals = load_decal_atlas(&mut renderer);
+        let palette = build_palette(&mut renderer, &signage, &decals);
+        let props = PropsSet::load(&mut renderer);
+        let mut global_arena = MeshArena::new();
+        let (static_payload, rails_info) = build_global_world(&mut renderer, &mut global_arena, &bp, &palette, &signage, &decals);
+        let train_parts = build_train_parts(&mut renderer);
+        let trains = build_trains(&bp);
+        let water = make_water(&bp);
+        let streaming = StreamingCity::new();
+        let mut app = App {
+            bp: bp.clone(),
+            graph: graph.clone(),
+            palette,
+            signage,
+            decals,
+            props,
+            static_payload,
+            water,
+            train_parts,
+            trains,
+            streaming,
+            rails_info,
+        };
+        let assets = load_driving_assets(&mut renderer)?;
+        let specs: Vec<TrafficVehicleSpec> = assets.traffic.iter().map(|c| c.spec).collect();
+        let mut session = PlaySession::new(bp, graph, assets.archetype, specs, assets.audio.clone(), cfg, 0xD4F1_9001)?;
+
+        // Settle the progressive ring around the spawn using the session's own streamer events.
+        let (focus, _) = session.stream_focus_velocity();
+        let mut quiet = 0usize;
+        for _ in 0..500 {
+            let events = session.pump_streaming_at(focus, Vec3::ZERO);
+            if events.is_empty() {
+                quiet += 1;
+                if quiet >= 2 && session.streamer.stats().pending_upgrades == 0 {
+                    break;
+                }
+                continue;
+            }
+            quiet = 0;
+            app.streaming.apply_events(
+                events,
+                &mut renderer,
+                &app.bp,
+                &app.palette,
+                &app.signage,
+                &app.decals,
+                &app.props,
+                false,
+            );
+        }
+        let _ = session.take_stream_events();
+        app.streaming.rebuild_dirty(&mut renderer, &app.bp, &app.palette);
+
+        let audio_stream = if cfg.audio {
+            start_live_audio(&assets.audio, session.audio_shared.clone())
+        } else {
+            eprintln!("[play:audio] disabled by --no-audio; running silent");
+            None
+        };
+        eprintln!(
+            "[play] window {}x{} | {:?} {:?} | render_scale 0.80 | vsync {} | hour {:.2} | rain {:.2}",
+            config.width,
+            config.height,
+            config.format,
+            config.present_mode,
+            cfg.vsync,
+            hour0,
+            cfg.rain
+        );
+        Ok(Self {
+            window,
+            surface,
+            config,
+            gpu,
+            renderer,
+            app,
+            assets,
+            session,
+            play_cfg: cfg.clone(),
+            _audio_stream: audio_stream,
+            keys: HashSet::new(),
+            mouse_grabbed: false,
+            right_drag: false,
+            look_delta: Vec2::ZERO,
+            accum: 0.0,
+            sim_time: 0.0,
+            last: Instant::now(),
+            fps_ema: 60.0,
+            title_t: Instant::now(),
+            title_frames: 0,
+            instances: Vec::new(),
+            tags: Vec::new(),
+            lights: Vec::new(),
+            quit: false,
+        })
+    }
+
+    fn resize(&mut self, w: u32, h: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        match configure_surface(&self.gpu.device, &self.gpu.adapter, &self.surface, w, h, self.play_cfg.vsync, 2) {
+            Ok(c) => {
+                self.config = c;
+                self.renderer.resize(w, h);
+            }
+            Err(e) => eprintln!("[play] surface reconfigure failed: {e}"),
+        }
+    }
+
+    fn reconfigure_current(&mut self) {
+        let w = self.window.inner_size().width.max(1);
+        let h = self.window.inner_size().height.max(1);
+        match configure_surface(&self.gpu.device, &self.gpu.adapter, &self.surface, w, h, self.play_cfg.vsync, 2) {
+            Ok(c) => {
+                self.config = c;
+                self.renderer.resize(w, h);
+            }
+            Err(e) => eprintln!("[play] surface reconfigure failed: {e}"),
+        }
+    }
+
+    fn key_event(&mut self, code: KeyCode, pressed: bool, repeat: bool) {
+        if !pressed {
+            self.keys.remove(&code);
+            return;
+        }
+        self.keys.insert(code);
+        if repeat {
+            return;
+        }
+        match code {
+            KeyCode::Escape => {
+                if self.mouse_grabbed {
+                    self.mouse_grabbed = set_cursor_grab(&self.window, false);
+                } else {
+                    self.quit = true;
+                }
+            }
+            KeyCode::KeyV => self.session.cycle_camera(),
+            KeyCode::KeyF => self.session.toggle_doors(),
+            KeyCode::KeyG => self.session.toggle_foot(),
+            KeyCode::KeyR => self.session.cycle_weather(),
+            KeyCode::KeyH => self.session.cycle_headlights(),
+            KeyCode::F1 => self.session.toggle_hud(),
+            KeyCode::F11 => toggle_fullscreen(&self.window),
+            KeyCode::Backspace => self.session.snap_to_road(),
+            KeyCode::Digit1 => self.session.set_hour(6.0),
+            KeyCode::Digit2 => self.session.set_hour(12.0),
+            KeyCode::Digit3 => self.session.set_hour(17.5),
+            KeyCode::Digit4 => self.session.set_hour(19.0),
+            KeyCode::Digit5 => self.session.set_hour(23.0),
+            _ => {}
+        }
+    }
+
+    fn mouse_button(&mut self, button: MouseButton, pressed: bool) {
+        match button {
+            MouseButton::Left if pressed => {
+                if !self.mouse_grabbed {
+                    self.mouse_grabbed = set_cursor_grab(&self.window, true);
+                    self.look_delta = Vec2::ZERO;
+                }
+            }
+            MouseButton::Right => {
+                self.right_drag = pressed;
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_motion(&mut self, dx: f32, dy: f32) {
+        if self.mouse_grabbed || self.right_drag {
+            self.look_delta.x += dx * PLAY_MOUSE_SENS;
+            self.look_delta.y += dy * PLAY_MOUSE_SENS;
+        }
+    }
+
+    fn mouse_wheel(&mut self, delta: MouseScrollDelta) {
+        match delta {
+            MouseScrollDelta::LineDelta(_, y) => self.session.zoom_camera(y),
+            MouseScrollDelta::PixelDelta(p) => self.session.zoom_camera(p.y as f32 * 0.04),
+        }
+    }
+
+    fn focus_lost(&mut self) {
+        self.keys.clear();
+        self.right_drag = false;
+    }
+
+    fn frame(&mut self) {
+        let now = Instant::now();
+        let real_dt = (now - self.last).as_secs_f32().clamp(0.0, 0.05);
+        self.last = now;
+        if real_dt > 1e-4 {
+            let inst = 1.0 / real_dt;
+            self.fps_ema += (inst - self.fps_ema) * 0.06;
+        }
+        let look = self.look_delta;
+        self.look_delta = Vec2::ZERO;
+        self.session.apply_look(look.x.clamp(-0.45, 0.45), look.y.clamp(-0.7, 0.7));
+
+        let forward = self.keys.contains(&KeyCode::KeyW) || self.keys.contains(&KeyCode::ArrowUp);
+        let backward = self.keys.contains(&KeyCode::KeyS) || self.keys.contains(&KeyCode::ArrowDown);
+        let left = self.keys.contains(&KeyCode::KeyA) || self.keys.contains(&KeyCode::ArrowLeft);
+        let right = self.keys.contains(&KeyCode::KeyD) || self.keys.contains(&KeyCode::ArrowRight);
+        let handbrake = self.keys.contains(&KeyCode::Space);
+        let sprint = self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
+        let time_pos = self.keys.contains(&KeyCode::KeyY) || self.keys.contains(&KeyCode::BracketRight);
+        let time_neg = self.keys.contains(&KeyCode::KeyT) || self.keys.contains(&KeyCode::BracketLeft);
+        let tick_input = PlayTickInput {
+            throttle: if forward { 1.0 } else { 0.0 },
+            brake: if backward { 1.0 } else { 0.0 },
+            steer: (if right { 1.0 } else { 0.0 }) - (if left { 1.0 } else { 0.0 }),
+            handbrake,
+            sprint,
+            time_scrub: (if time_pos { 1.0 } else { 0.0 }) - (if time_neg { 1.0 } else { 0.0 }),
+        };
+        self.accum += real_dt;
+        let mut steps = 0usize;
+        while self.accum >= SIM_DT && steps < 4 {
+            self.session.tick(SIM_DT, &tick_input);
+            self.accum -= SIM_DT;
+            self.sim_time += SIM_DT;
+            steps += 1;
+        }
+        if self.accum > SIM_DT {
+            self.accum = self.accum.min(SIM_DT);
+        }
+        let alpha = (self.accum / SIM_DT).clamp(0.0, 1.0);
+        let stream_events = self.session.take_stream_events();
+        if !stream_events.is_empty() {
+            let Self { app, renderer, .. } = self;
+            app.streaming.apply_events(
+                stream_events,
+                renderer,
+                &app.bp,
+                &app.palette,
+                &app.signage,
+                &app.decals,
+                &app.props,
+                true,
+            );
+        }
+
+        let tex = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.reconfigure_current();
+                return;
+            }
+            _ => return,
+        };
+        let view = tex.texture.create_view(&Default::default());
+        let profile = self.session.profile();
+        let settings = play_settings(&profile, self.play_cfg.vsync);
+        self.renderer.set_settings(settings);
+        self.renderer.set_color_lut_preset(profile.lut);
+        self.renderer.set_weather(&profile.weather);
+        self.renderer.set_shelter_boxes(&[]);
+        let cam = self.session.camera_at(alpha);
+        let time = self.sim_time + alpha * SIM_DT;
+        let hour = self.session.hour;
+        let tod = evaluate_city_time_of_day(hour);
+        let gain = profile.emissive_gain;
+        let lin = CarLighting {
+            gain,
+            lamp_scale: tod.streetlamp_intensity,
+            night: night_light_factor(hour),
+        };
+        let hero_state = self.session.hero_visual_state();
+        let hero_lin = CarLighting { gain: gain * self.session.headlight_gain_multiplier(), ..lin };
+        {
+            let Self { app, assets, session, instances, tags, lights, .. } = self;
+            app.build_frame_data(cam.pos, time, real_dt, &tod, hour, gain, instances, tags, lights);
+            push_hero_instances(assets, &hero_state, hero_lin, instances, tags);
+            push_traffic_instances(assets, session.traffic.agents(), cam.pos, lin, instances, tags);
+            if lights.len() > 52 {
+                lights.truncate(52);
+            }
+            let budget = 64usize.saturating_sub(lights.len());
+            append_vehicle_lights(assets, &hero_state, session.traffic.agents(), cam.pos, lin, lights, budget);
+            for l in lights.iter_mut() {
+                l.casts_shadow = false;
+            }
+        }
+        let mut ui = UiDrawList::default();
+        build_play_hud(&self.session, self.config.width as f32, self.config.height as f32, self.fps_ema, &mut ui);
+        let mut frame = RenderFrame::new(cam, profile.env);
+        frame.time = time;
+        frame.dt = real_dt.max(1e-4);
+        frame.instances = &self.instances;
+        frame.lights = &self.lights;
+        frame.ui = &ui;
+        frame.water = &self.app.water;
+        let stats = self.renderer.render(&frame, &view);
+        self.window.pre_present_notify();
+        self.gpu.queue.present(tex);
+        self.title_frames += 1;
+        if self.title_t.elapsed().as_secs_f32() >= 0.5 {
+            let fps = self.title_frames as f32 / self.title_t.elapsed().as_secs_f32().max(1e-3);
+            self.window.set_title(&format!(
+                "Nocturne | Cyberpunk Metropolis 3K | {:.0} km/h | {} | {:.0} fps ({:.1} ms, {} draws)",
+                self.session.vehicle.speed_kmh().abs(),
+                self.session.camera_label(),
+                fps,
+                stats.cpu_ms,
+                stats.draw_calls
+            ));
+            self.title_t = Instant::now();
+            self.title_frames = 0;
+        }
+    }
+}
+
+struct PlayApp {
+    cfg: PlayConfig,
+    state: Option<PlayState>,
+    error: Option<String>,
+}
+
+impl ApplicationHandler for PlayApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+        match PlayState::new(event_loop, &self.cfg) {
+            Ok(s) => self.state = Some(s),
+            Err(e) => {
+                self.error = Some(e);
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(st) = self.state.as_mut() else { return };
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => st.resize(size.width, size.height),
+            WindowEvent::Focused(false) => st.focus_lost(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    st.key_event(code, event.state == ElementState::Pressed, event.repeat);
+                    if st.quit {
+                        event_loop.exit();
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                st.mouse_button(button, state == ElementState::Pressed);
+            }
+            WindowEvent::MouseWheel { delta, .. } => st.mouse_wheel(delta),
+            WindowEvent::RedrawRequested => {
+                st.frame();
+                if st.quit {
+                    event_loop.exit();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        if let (Some(st), DeviceEvent::MouseMotion { delta }) = (self.state.as_mut(), event) {
+            st.mouse_motion(delta.0 as f32, delta.1 as f32);
+        }
+    }
+
+    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+        if let Some(st) = &self.state {
+            st.window.request_redraw();
+        }
+    }
+}
+
+fn run_play(cfg: &PlayConfig) -> Result<(), String> {
+    let event_loop = EventLoop::new().map_err(|e| format!("cannot create event loop: {e}"))?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = PlayApp { cfg: cfg.clone(), state: None, error: None };
+    event_loop.run_app(&mut app).map_err(|e| format!("event loop: {e}"))?;
+    match app.error.take() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn parse_size_arg(s: &str) -> Option<(u32, u32)> {
+    let lowered = s.to_ascii_lowercase();
+    let mut parts = lowered.split('x');
+    let w = parts.next()?.trim().parse::<u32>().ok()?;
+    let h = parts.next()?.trim().parse::<u32>().ok()?;
+    if parts.next().is_some() || w == 0 || h == 0 || w > 7680 || h > 4320 {
+        return None;
+    }
+    Some((w, h))
+}
+
+fn print_play_help() {
+    println!("cyberpunk_city_3km — Nocturne 3 km 7-district cyberpunk city showcase & playable --play mode");
+    println!();
+    println!("USAGE:");
+    println!("  cyberpunk_city_3km [--preview] [--only-shot N] [--skip-shots] [--skip-bench]");
+    println!("                     [--driving-showcase|--mode driving] [--only-drive-shot N]");
+    println!("  cyberpunk_city_3km --play [--hour H] [--rain R] [--size WxH] [--no-vsync] [--no-audio]");
+    println!("  cyberpunk_city_3km --play-smoke-ticks N [--hour H] [--rain R] [--size WxH]");
+    println!("  cyberpunk_city_3km --help | -h");
+    println!();
+    println!("PLAY OPTIONS:");
+    println!("  --play                  Open the interactive desktop window (winit + wgpu surface)");
+    println!("  --hour <0.0..24.0>      Starting time of day (default 20.5 — wet cyberpunk night)");
+    println!("  --rain <0.0..1.0>       Starting rain amount (default 0.45 — light rain)");
+    println!("  --size <WxH>            Initial window size (default 1280x800, resizable)");
+    println!("  --no-vsync              Disable vertical sync (default: vsync on)");
+    println!("  --no-audio              Disable the live cpal neural vehicle audio stream");
+    println!("  --play-smoke-ticks <N>  Headless 60 Hz PlaySession dry-run (no window, GPU or audio device)");
+    println!();
+    println!("DRIVING CONTROLS:");
+    println!("  W / Up                  Throttle");
+    println!("  S / Down                Brake; hold from standstill to engage reverse");
+    println!("  A / D or Left / Right   Steer left / right (speed-sensitive)");
+    println!("  Space                   Handbrake (drift)");
+    println!("  V                       Cycle camera: TPS Chase -> FPS Cockpit -> Hood Cam");
+    println!("  F                       Toggle Hero Sedan doors open / closed (spring-damped + foley)");
+    println!("  G                       Toggle On-Foot Walkaround <-> In-Car (re-enter within 5 m)");
+    println!("  Backspace               Snap Hero Sedan upright onto the nearest road lane center");
+    println!("  H                       Toggle headlights High / Low / Off");
+    println!();
+    println!("ON FOOT:");
+    println!("  WASD / Arrows           Walk at 4.5 m/s (Shift sprints at 8 m/s)");
+    println!("  Mouse                   Free look (left-click grabs cursor, Esc releases)");
+    println!("  G                       Re-enter the Hero Sedan when within 5 m (closes driver door)");
+    println!();
+    println!("TIME, WEATHER & WINDOW:");
+    println!("  T / Y or [ / ]          Scrub time of day backward / forward at 3.0 hours/sec");
+    println!("  1 2 3 4 5               Presets: Dawn 06:00, Noon 12:00, Dusk 17:30, Blue Hour 19:00, Midnight 23:00");
+    println!("  R                       Cycle weather: Clear -> Damp Street -> Light Rain -> Heavy Storm");
+    println!("  Mouse Left-click        Grab cursor for mouse-look / TPS orbit (Esc releases)");
+    println!("  Mouse Right-drag        Orbit / look while cursor is ungrabbed");
+    println!("  Mouse Wheel             Adjust TPS chase distance (4.2..9.5 m)");
+    println!("  F1                      Toggle compact HUD / controls legend");
+    println!("  F11                     Toggle borderless fullscreen");
+    println!("  Esc                     Release grabbed cursor (or close the window)");
+    println!("  Close button            Quit");
+    println!();
+    println!("HERO SEDAN FEATURES:");
+    println!("  Hero Luxury Sedan with raycast suspension/Pacejka tires, 6-speed auto, TCS/ABS/ESC aids,");
+    println!("  hinged doors, rotating 3D steering wheel, digital cluster/NOCTURNE OS cockpit, full road");
+    println!("  deck elevation following (bridges, ramps, elevated Inner Skyway), building push-out");
+    println!("  collisions, 75 live AI traffic vehicles, 24-hour atmosphere, 4 weather states, and 13");
+    println!("  neural WAV audio stems mixed live through cpal (hero + nearest Doppler traffic car).");
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("[cyberpunk_city_3km] error: {e}");
@@ -13434,7 +16136,6 @@ fn main() {
 }
 
 fn run() -> Result<(), String> {
-    fs::create_dir_all(OUT_DIR).map_err(|e| format!("create out dir '{OUT_DIR}': {e}"))?;
     let args: Vec<String> = std::env::args().collect();
     let mut preview = false;
     let mut only_shot: Option<usize> = None;
@@ -13442,6 +16143,9 @@ fn run() -> Result<(), String> {
     let mut skip_bench = false;
     let mut skip_shots = false;
     let mut driving_mode = false;
+    let mut play_mode = false;
+    let mut play_smoke_ticks: Option<usize> = None;
+    let mut play_cfg = PlayConfig::default();
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -13469,14 +16173,59 @@ fn run() -> Result<(), String> {
             }
             "--skip-bench" => skip_bench = true,
             "--skip-shots" => skip_shots = true,
+            "--play" => play_mode = true,
+            "--hour" => {
+                if i + 1 < args.len() {
+                    if let Ok(h) = args[i + 1].parse::<f32>() {
+                        if h.is_finite() {
+                            play_cfg.hour = h.rem_euclid(24.0);
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            "--rain" => {
+                if i + 1 < args.len() {
+                    if let Ok(r) = args[i + 1].parse::<f32>() {
+                        if r.is_finite() {
+                            play_cfg.rain = r.clamp(0.0, 1.0);
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            "--size" => {
+                if i + 1 < args.len() {
+                    if let Some((w, h)) = parse_size_arg(&args[i + 1]) {
+                        play_cfg.width = w;
+                        play_cfg.height = h;
+                    }
+                    i += 1;
+                }
+            }
+            "--no-vsync" => play_cfg.vsync = false,
+            "--no-audio" => play_cfg.audio = false,
+            "--play-smoke-ticks" => {
+                if i + 1 < args.len() {
+                    play_smoke_ticks = args[i + 1].parse::<usize>().ok();
+                    i += 1;
+                }
+            }
             "--help" | "-h" => {
-                eprintln!("usage: cyberpunk_city_3km [--preview] [--only-shot N] [--skip-shots] [--skip-bench] [--driving-showcase|--mode driving] [--only-drive-shot N]");
+                print_play_help();
                 return Ok(());
             }
             _ => {}
         }
         i += 1;
     }
+    if let Some(ticks) = play_smoke_ticks {
+        return run_play_smoke(&play_cfg, ticks);
+    }
+    if play_mode {
+        return run_play(&play_cfg);
+    }
+    fs::create_dir_all(OUT_DIR).map_err(|e| format!("create out dir '{OUT_DIR}': {e}"))?;
     let (out_w, out_h) = if preview { (960u32, 600u32) } else { (PNG_W, PNG_H) };
     let t_all = Instant::now();
 

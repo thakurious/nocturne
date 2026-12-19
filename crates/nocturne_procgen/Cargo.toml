@@ -17,3 +17,6 @@ nocturne_asset = { workspace = true }
 nocturne_ai = { workspace = true }
 nocturne_audio = { workspace = true }
 nocturne_vehicle = { workspace = true }
+nocturne_platform = { workspace = true }
+winit = { workspace = true }
+cpal = { workspace = true }

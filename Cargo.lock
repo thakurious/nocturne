@@ -1358,16 +1358,19 @@ dependencies = [
 name = "nocturne_procgen"
 version = "0.1.0"
 dependencies = [
+ "cpal",
  "glam 0.34.3",
  "nocturne_ai",
  "nocturne_asset",
  "nocturne_audio",
  "nocturne_core",
  "nocturne_physics",
+ "nocturne_platform",
  "nocturne_render",
  "nocturne_vehicle",
  "nocturne_world",
  "png",
+ "winit",
 ]
 
 [[package]]
