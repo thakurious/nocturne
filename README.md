@@ -5,11 +5,11 @@ fixed-step simulation, physically based rendering, AAA character/creature animat
 worlds, vehicles, audio and world streaming behind clean reusable APIs.
 
 The workspace contains **24 engine, facade and tooling crates** under `crates/` and `tools/`, plus a runnable
-`nocturne_samples` package (25 Cargo workspace members). Engine crates keep a strict engine/game boundary:
-Kestrel Range is a showcase game built on the engine in a separate repository, never fused into it. The
-rendering, physics, world, animation, rigging, asset, procedural, cloth, fracture and vehicle engine crates
-contain zero `unsafe`; the only `unsafe` is the small lock-free SPSC ring and audio device callback boundary
-in `nocturne_audio`. Simulation is deterministic and fixed-step at 60 Hz.
+`nocturne_samples` package (25 Cargo workspace members). Every engine crate is generic and data-driven,
+designed to be reused across genres without hardcoding game-specific layouts or content. The rendering,
+physics, world, animation, rigging, asset, procedural, cloth, fracture and vehicle engine crates contain
+zero `unsafe`; the only `unsafe` is the small lock-free SPSC ring and audio device callback boundary in
+`nocturne_audio`. Simulation is deterministic and fixed-step at 60 Hz.
 
 ## Capabilities
 
@@ -31,12 +31,11 @@ in `nocturne_audio`. Simulation is deterministic and fixed-step at 60 Hz.
   fracture with support graphs, topple and convex-hull rubble; hybrid sub-stepped XPBD + GPU NeDO cloth; and
   raycast-suspension Pacejka vehicles with 9 calibrated archetypes, doors/occupancy articulation, lights and
   TPS/FPS/Hood camera modes.
-- **World, cities & streaming (`nocturne_world`, `nocturne_procgen`, `nocturne_ai`, `nocturne_terrain`, `nocturne_foliage`)**:
+- **World, procedural generation & streaming (`nocturne_world`, `nocturne_procgen`, `nocturne_ai`, `nocturne_terrain`, `nocturne_foliage`)**:
   deterministic ECS `World` with validated JSON command bus, unified environment/weather controller,
-  progressive three-ring `WorldStreamer`; universal `ArchitectureGrammar`, `CityBlueprint` and material graph;
-  a 3 km × 3 km seven-district cyberpunk city with an internal drivable `RoadGraph` and playable `--play`
-  driving showcase; multi-lane IDM `TrafficSim` with signals and obstacle yielding; multi-biome tiled terrain
-  and GPU grass/impostor foliage.
+  progressive three-ring `WorldStreamer`; universal `ArchitectureGrammar`, `CityBlueprint`, drivable
+  `RoadGraph` synthesis and composable PBR material graph; multi-lane IDM `TrafficSim` with signals and
+  obstacle yielding; multi-biome tiled terrain and GPU grass/impostor foliage.
 - **Audio (`nocturne_audio`)**: real-time/offline mixer,
   procedural sound bank, FFT/analysis, FDN reverb, geometric occlusion/portal diffraction/room RT60 acoustics,
   adaptive music and an allocation-free WAV/neural `VehicleAudioBank` + `VehicleAudioPlayer` with Doppler
@@ -111,30 +110,11 @@ nice -n 10 cargo run --release -p nocturne_cli -- world-run --inline '[{"cmd":"s
 nice -n 10 cargo run --release -p nocturne_cli -- accept --skip-gpu
 ```
 
-Launch the playable 3 km × 3 km cyberpunk driving showcase (desktop window, ~75 AI traffic cars, 24-hour
-atmosphere, four weather states and live vehicle audio; use `--help` for controls):
-
-```sh
-flock target/gpu.lock nice -n 10 cargo run --release -p nocturne_procgen --example cyberpunk_city_3km -- --play
-```
-
-Optional photogrammetry and vehicle asset packs placed under `captures/city-3km/assets/` are loaded
-automatically when present; otherwise the showcase falls back to procedural materials, a procedural hero
-sedan, a procedural traffic fleet and synthetic audio, so the command works on a fresh clone. The default
-output directory is `captures/city-3km/` (gitignored).
-
-For a headless CI smoke test of the same session state machine without opening a window or GPU device:
-
-```sh
-nice -n 10 cargo run --release -p nocturne_procgen --example cyberpunk_city_3km -- --play-smoke-ticks 240
-```
-
 ## Documentation
 
 - [Engine Guide](docs/ENGINE_GUIDE.md) — how to build a game with each Nocturne subsystem and runnable examples.
 - [Architecture](docs/ARCHITECTURE.md) — workspace conventions, determinism, layering and the engine contract.
-- [Capability Matrix](docs/CAPABILITY_MATRIX.md) — honest status of every subsystem with executable proof paths.
-- [Wave 7](docs/WAVE7.md) — delivered rendering, animation/rigging and procedural city milestones and measurements.
+- [Capability Matrix](docs/CAPABILITY_MATRIX.md) — status of every engine subsystem with executable proof paths.
 - [Third-Party Notices](THIRD_PARTY_NOTICES.md) — adapted MIT-licensed references and notices.
 - [License](LICENSE) — MIT.
 
