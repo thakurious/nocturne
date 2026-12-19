@@ -9,7 +9,7 @@ use nocturne_render::{
     RenderSettings, Renderer, UiDrawList, wgpu,
 };
 
-pub const DEFAULT_OUT_DIR: &str = "/data/kestrel-scratch/w4-W4";
+pub const DEFAULT_OUT_DIR: &str = "captures/samples/mini_game";
 pub const TICKS: u32 = 180;
 pub const IMAGE_EVERY: u32 = 60;
 

@@ -1,7 +1,7 @@
 # W6 report: scanned props from Poly Haven, fetched, converted, levelled, rendered
 
 Date: 15 Dec 2026. Task: `docs/wave4/W6-props.md`. Workspace `R` =
-`/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
+`<workspace>`.
 
 I cannot view images. Everything below about the pictures is a number the program printed (pixel counts,
 means, bounding boxes), not an impression of how anything looks; the orchestrator reviews the pictures.

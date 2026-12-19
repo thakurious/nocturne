@@ -11,7 +11,12 @@ use nocturne_render::*;
 use std::path::Path;
 
 static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-const OUT_DIR: &str = "/data/nocturne-scratch/w9-city-b2";
+
+fn out_dir() -> std::path::PathBuf {
+    std::env::var_os("NOCTURNE_TEST_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("nocturne-tests/volumetric_shadows"))
+}
 
 fn base_settings(preset: QualityPreset) -> RenderSettings {
     let mut s = RenderSettings::preset(preset);
@@ -306,7 +311,7 @@ fn volumetric_cones_and_pillar_shadows_night_alley() {
     }
     let (on_img, st_on) = render(&mut r, cam, env, 0.4, &instances, &lights);
     assert_eq!(gpu.errors(), gpu_ok, "volumetric alley render must have zero wgpu validation errors");
-    let cone_path = Path::new(OUT_DIR).join("volumetric_cones_and_shadows.png");
+    let cone_path = out_dir().join("volumetric_cones_and_shadows.png");
     save_png(&cone_path, w, h, &on_img);
 
     // Volumetric fog OFF comparison frame (same camera/weather/history reset).
@@ -430,7 +435,7 @@ fn shadow_atlas_has_zero_light_leak_through_solid_wall() {
     }
     let (off_img, _) = render(&mut r, cam, env, 0.4, &instances, &[]);
     assert_eq!(gpu.errors(), 0, "shadow leak check frames must have zero wgpu validation errors");
-    let path = Path::new(OUT_DIR).join("shadow_leak_check.png");
+    let path = out_dir().join("shadow_leak_check.png");
     save_png(&path, w, h, &on_img);
 
     // The wall back face fills the centre; the only bright lights are on the other side. The post pass's

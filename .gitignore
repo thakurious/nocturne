@@ -6,7 +6,12 @@ scratch/
 tools/modelling-tests/venv/
 tools/modelling-tests/downloads/
 tools/modelling-tests/out/
+tools/character_forge/rust_roundtrip/target/
 __pycache__/
 *.pyc
 node_modules/
 *.tar
+.DS_Store
+*.mp4
+*.mkv
+*.tmp

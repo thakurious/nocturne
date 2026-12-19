@@ -5,7 +5,7 @@ Read `AGENTS.md`, `docs/WAVE5.md`, and inspect:
 - `tools/lab/src/terrainscene.rs` (lines 240–300: `terrain_pbr_texture` & `uv_scale`)
 - `engine/crates/nocturne_terrain/src/field.rs` & `blueprint.rs` (region weight evaluation)
 
-Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
+Workspace root `R` = `<workspace>`.
 
 ## Goal
 
@@ -38,12 +38,12 @@ Fix the last two visual artifacts spotted in the orchestrator's `review3` visual
 ## Acceptance criteria (all must pass)
 
 A1. `nice -n 10 cargo test --release -p nocturne_terrain` passes (all 35+ tests, 0 failures, 0 warnings).
-A2. `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render` passes (0 failures).
+A2. `flock <workspace>/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render` passes (0 failures).
 A3. Re-capture all 8 views under GPU flock:
-    `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --capture mountains,forest,river_lake,coast,desert_oasis,grassland,proving_ground,overview --out /data/kestrel-scratch/w5-terrain/review4 --size 1280x800 --time-of-day 10`
+    `flock <workspace>/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --capture mountains,forest,river_lake,coast,desert_oasis,grassland,proving_ground,overview --out /data/kestrel-scratch/w5-terrain/review4 --size 1280x800 --time-of-day 10`
     exits 0 with 0 wgpu errors.
 A4. Re-run 1920×1200 pipelined streaming bench under GPU flock:
-    `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --bench --seconds 4 --size 1920x1200 --drs off --pipelined`
+    `flock <workspace>/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --bench --seconds 4 --size 1920x1200 --drs off --pipelined`
     exits 0 with `avg_fps >= 60.0` and `p99 < 16.7 ms` (or report exact numbers).
 A5. `nice -n 10 python3 -I tools/check_docs.py` exits 0.
 

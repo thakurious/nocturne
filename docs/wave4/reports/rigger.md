@@ -16,7 +16,7 @@ Everything lives under `/data/kestrel-scratch/w4-W9/`; nothing from VoxaGame was
 Driver packages were installed only in `/data/kestrel-scratch/w4-W9/driver/` with `--ignore-scripts` (55 MB `node_modules`: `@gltf-transform/core`, `extensions`, `functions` 4.5.1, `draco3dgltf` 1.5.9, `tsx` 4.23.16, `zod` 3.25.76, `acorn` 8.19.2); `VoxaGame/node_modules` is a symlink to that folder. `driver/tsconfig.json` maps `@pressmake/protocol` to the clone's TypeScript sources, so no repository build or `pnpm install` was run.
 
 ```bash
-R=/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d
+R=<workspace>
 TSX=/data/kestrel-scratch/w4-W9/driver/node_modules/.bin/tsx
 TS=/data/kestrel-scratch/w4-W9/driver/tsconfig.json
 W=/data/kestrel-scratch/w4-W9
@@ -30,9 +30,9 @@ nice -n 10 $TSX --tsconfig $TS $R/tools/rigger_trial/rig.ts $W/set/synthetic.glb
 nice -n 10 $TSX --tsconfig $TS $R/tools/rigger_trial/rig.ts <input.glb> <output.glb> [--yaw DEG] [--pins file.json] [--height M]
 
 # 3. test-set export, measurement, pictures
-nice -n 10 /home/saurabh/.local/bin/blender -b --python $R/tools/rigger_trial/export_meshes.py
+nice -n 10 blender -b --python $R/tools/rigger_trial/export_meshes.py
 nice -n 10 python3 $R/tools/rigger_trial/measure.py <rigged.glb> --json <measure.json>
-nice -n 10 /home/saurabh/.local/bin/blender -b --python $R/tools/rigger_trial/render_glb.py -- <rigged.glb> $R/captures/w4-W9/<mesh> <mesh>
+nice -n 10 blender -b --python $R/tools/rigger_trial/render_glb.py -- <rigged.glb> $R/captures/w4-W9/<mesh> <mesh>
 ```
 
 `rig.ts` prints one JSON line (mode, status, route, reasonCodes, diagnosticZh, warnings, seconds, timingsMs, peakRssMb, landmarks, 22 joint world positions read back from the output GLB, counts, metrics). Raw driver and measurement JSONs for every run are in `captures/w4-W9/results/`. The test meshes were built with `export_meshes.py` (Blender 5.3 headless, base topology, multires removed for the realistic meshes) from the CC0 Human Base Meshes bundle v1.4.1 (`https://download.blender.org/demo/asset-bundles/human-base-meshes/human-base-meshes-bundle-v1.4.1.zip`, SHA-256 `811f43accbb31a88266d932f8f5563b2d13586fca0ba2693aad1f5fe582b3515`) and from Poly Haven `gothic_statue` fetched with `R/tools/fetch_polyhaven.py fetch gothic_statue`. All commands were prefixed with `nice -n 10`; render runs used Cycles CPU, 3 fixed threads, 24 samples, 1200×1200 (no GPU). Pictures are in `captures/w4-W9/<mesh>/` (6 per verified mesh, 36 PNGs; none for the three refused inputs because no rigged GLB was produced).

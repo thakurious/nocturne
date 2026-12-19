@@ -1,7 +1,7 @@
 # W5-3: `nocturne_terrain` — 5×5 km multi-biome tiled terrain, `f64` world precision, quadtree LOD meshing, and background streaming
 
 Read `AGENTS.md`, `docs/WAVE5.md`, and `docs/ROADMAP.md` sections 5, 10, and 11 first.
-Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (shared workspace; strictly disjoint file ownership with sibling agents W5-1 and W5-2).
+Workspace root `R` = `<workspace>` (shared workspace; strictly disjoint file ownership with sibling agents W5-1 and W5-2).
 
 ## Goal
 

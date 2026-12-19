@@ -148,15 +148,15 @@ Do NOT edit `nocturne_render`, `nocturne_foliage`, `nocturne_terrain`, `kestrel*
 
 - **A1 — Build & Unit Tests:**
   - `nice -n 10 cargo test --release -p nocturne_lab` passes (including updated view tests verifying all 12 views are unique, include the original 8 + 4 close-ups, and stay above ground).
-  - `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo test --release -p nocturne_samples` passes (including `foliage_world`).
+  - `flock <workspace>/target/gpu.lock nice -n 10 cargo test --release -p nocturne_samples` passes (including `foliage_world`).
   - `nice -n 10 python3 -I tools/check_docs.py` exits 0 with 0 errors.
 - **A2 — Live Multi-Biome Capture (All 12 Views):**
-  - `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- capture --scene terrain --views mountains,forest,river_lake,coast,desert_oasis,grassland,proving_ground,overview,forest_floor,grassland_low,desert_close,mountain_pines --out /data/kestrel-scratch/w5-foliage/views --size 1280x800 --time 10.5`
+  - `flock <workspace>/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- capture --scene terrain --views mountains,forest,river_lake,coast,desert_oasis,grassland,proving_ground,overview,forest_floor,grassland_low,desert_close,mountain_pines --out /data/kestrel-scratch/w5-foliage/views --size 1280x800 --time 10.5`
   - Exits 0 with **0 wgpu validation errors** and writes all 12 non-black PNGs.
   - Report active foliage tile count, 3D foliage instances, impostor instances, and draw calls per view.
 - **A3 — Motion Sequence Capture:**
-  - `NOCTURNE_TERRAIN_MOTION_FRAMES=6 flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- capture --scene terrain --views forest_floor,grassland_low --out /data/kestrel-scratch/w5-foliage/motion --size 1280x800 --time 10.5`
+  - `NOCTURNE_TERRAIN_MOTION_FRAMES=6 flock <workspace>/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- capture --scene terrain --views forest_floor,grassland_low --out /data/kestrel-scratch/w5-foliage/motion --size 1280x800 --time 10.5`
   - Exits 0 with 0 wgpu errors and writes `forest_floor_f00.png..f05.png` and `grassland_low_f00.png..f05.png`.
 - **A4 — 1920×1200 Live Streaming Benchmark (Performance Target):**
-  - `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- bench --scene terrain --size 1920x1200 --preset high --pipelined --drs off --seconds 4`
+  - `flock <workspace>/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- bench --scene terrain --size 1920x1200 --preset high --pipelined --drs off --seconds 4`
   - Exits 0 with **0 wgpu errors**, valid single-line JSON including `"terrain_streaming"` and `"foliage"` blocks, `avg_fps >= 55.0` (target `>= 60.0`), `peak_upload_ms < 8.0`, and bounded `mesh_pool_count`.

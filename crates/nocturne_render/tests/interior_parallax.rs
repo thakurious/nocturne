@@ -9,6 +9,12 @@ use std::path::Path;
 
 static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn out_dir() -> std::path::PathBuf {
+    std::env::var_os("NOCTURNE_TEST_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("nocturne-tests/interior_parallax"))
+}
+
 fn setup(w: u32, h: u32, view: DebugView, cinematic: bool) -> Option<(std::sync::MutexGuard<'static, ()>, Gpu, Renderer)> {
     let guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let gpu = match create_device(None) {
@@ -475,11 +481,11 @@ fn interior_glass_night_rain_tower_proof_capture() {
         }
     }
 
-    let out_path = Path::new("/data/nocturne-scratch/w8-glass-proof/glass_parallax_proof.png");
-    save_png(out_path, full_w, h, &combined);
+    let out_path = out_dir().join("glass_parallax_proof.png");
+    save_png(&out_path, full_w, h, &combined);
 
     assert!(out_path.exists(), "proof image must be written to {}", out_path.display());
-    let file_len = std::fs::metadata(out_path).expect("stat proof PNG").len();
+    let file_len = std::fs::metadata(&out_path).expect("stat proof PNG").len();
     assert!(file_len > 20_000, "proof PNG should be non-trivial ({file_len} bytes)");
     assert_eq!(gpu.errors(), 0, "zero wgpu validation errors expected");
     eprintln!("wrote proof capture: {} ({file_len} bytes)", out_path.display());

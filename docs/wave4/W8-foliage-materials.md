@@ -2,7 +2,7 @@
 
 Read `AGENTS.md` and `docs/WAVE4.md` first, then `docs/wave4/reports/treegen.md` (sections "What the exports
 contain" and "What the engine cannot use yet") and `docs/wave4/reports/props.md`.
-`R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
+`R` = `<workspace>`.
 
 ## Why
 

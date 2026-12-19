@@ -26,7 +26,7 @@ earshot requires >=3.10 and torch/numba wheels for 3.12 were available. Everythi
 ```bash
 cd /data/kestrel-scratch/w4-W5
 nice -n 10 git clone --depth 1 https://github.com/Leonxlnx/earshot earshot
-nice -n 10 /home/saurabh/.local/bin/python3.12 -m venv venv
+nice -n 10 python3 -m venv venv
 PIP_CACHE_DIR=/data/kestrel-scratch/w4-W5/pip-cache nice -n 10 venv/bin/python -m pip install --upgrade pip
 PIP_CACHE_DIR=/data/kestrel-scratch/w4-W5/pip-cache nice -n 10 venv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 PIP_CACHE_DIR=/data/kestrel-scratch/w4-W5/pip-cache nice -n 10 venv/bin/python -m pip install -e "/data/kestrel-scratch/w4-W5/earshot[listen]"

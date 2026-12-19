@@ -1297,12 +1297,11 @@ mod tests {
 
     #[test]
     fn contact_sheets_for_visual_audit() {
-        // Write 6x4 contact sheets of all 24 presets' albedo and normal maps when the scratch root exists.
-        let out_dir = std::path::Path::new("/data/nocturne-scratch/w6-0c");
-        if !std::path::Path::new("/data/nocturne-scratch").exists() {
-            return;
-        }
-        if let Err(e) = std::fs::create_dir_all(out_dir) {
+        // Write 6x4 contact sheets of all 24 presets' albedo and normal maps when scratch output is available.
+        let out_dir = std::env::var_os("NOCTURNE_TEST_OUT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("nocturne-tests").join("materials_contact_sheets"));
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
             eprintln!("contact sheet skipped: {e}");
             return;
         }

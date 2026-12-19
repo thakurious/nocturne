@@ -1,7 +1,7 @@
 # Handoff: state at the end of wave 4 (15 Dec 2026)
 
 Read this first when resuming. It says where everything is, what state it is in, and what happens next.
-`R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (the workspace root; NOT a git repository).
+`R` = `<workspace>` (the workspace root; NOT a git repository).
 
 ## 1. What this project is
 
@@ -39,7 +39,7 @@ section 0). It also records a finding: the bench serialises CPU and GPU (`wait_i
 | **Backups** (the only undo) | `/data/kestrel-scratch/backups/wave4-closed-2026-12-15.tar` (all sources, assets and documents at this handoff) and `pre-wave4-2026-12-15.tar` |
 | Guide library (read-only) | `/data/blueprintbin/library`; local additions in `/data/blueprintbin/local/` |
 | Launcher entry | `~/.local/share/applications/kestrel-range.desktop` |
-| Memory for the assistant | `~/.claude/projects/-home-saurabh--t3-scratch-2026-12-14-in-data-blueprint-we-have-a3c4e03d/memory/` |
+| Memory for the assistant | local assistant memory (not part of the repository) |
 | Off limits | `/data/stealth-game`, `/data/stealth-game-characters`, `/data/jungle-test`, `/data/gamedev` (only the gun models and tool binaries already used were allowed) |
 
 ## 4. State of the build

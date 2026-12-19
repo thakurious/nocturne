@@ -2,7 +2,7 @@
 
 Read `AGENTS.md`, `docs/WAVE4.md`, `docs/wave4/W3-weapon.md`, `docs/wave4/W3b-weapon-rework.md` and
 `docs/guide-notes/wave4-W3.md` (both passes) first, then `crates/kestrel/src/assets.rs`, `viewmodel.rs`,
-`vx9_anim.rs`. `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
+`vx9_anim.rs`. `R` = `<workspace>`.
 
 ## Why
 

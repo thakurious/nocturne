@@ -26,7 +26,7 @@ Backup bare repos: `/data/nocturne.git` (engine) and `/data/kestrel-range.git` (
 - **Hard two-part separation (owner rule, 15 Dec 2026):** every capability built from now on MUST have two separate parts: (1) a generic, data-driven **engine part** (`engine/crates/*`) reusable for any future game/world condition (never hardcoding a specific map, biome layout, or game rule), documented in `docs/ENGINE_GUIDE.md` + `engine/samples/`; and (2) a **game/demo part** (`games/kestrel/*` or `games/testbed/*`) constructed strictly *from* those engine capabilities.
 - Subagents run ONLY on `opencode` / `opencode-go/deepseek-v4.1-flash` ("DeepSeek V4.1 Flash 1214") in isolated git worktrees (`isolation: "worktree"`).
 - At most 3 agents running concurrently on this laptop. Every cargo command uses `nice -n 10`.
-- Every GPU command uses `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 ...`.
+- Every GPU command uses `flock <workspace>/target/gpu.lock nice -n 10 ...`.
 - Do NOT edit files outside your task spec. Commit your finished work to your worktree branch (never push or reset) and report the exact commit hash, files touched, and measured test/check outputs.
 - Lighting and visual review remain the orchestrator's own work.
 

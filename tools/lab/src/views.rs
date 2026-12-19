@@ -11,6 +11,8 @@ pub struct View {
     pub eye: Vec3,
     pub target: Vec3,
     pub fov_deg: f32,
+    // Read by the catalog tests and kept as the description shown by tooling.
+    #[allow(dead_code)]
     pub about: &'static str,
 }
 

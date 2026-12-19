@@ -4,7 +4,7 @@
 //!   - short-range GTAO + local-light screen-space contact shadows
 //!   - volumetric ambient scatter scale (deep blacks outside lamp cones) + CyberpunkNoir filmic toe
 //!
-//! Saves visual evidence under /data/nocturne-scratch/w9-photoreal/c1_calibration/:
+//! Saves visual evidence under `NOCTURNE_TEST_OUT` or `<temp>/nocturne-tests/photoreal_materials/`:
 //!   material_and_grounding_qa.png       full night calibration look
 //!   contact_shadow_comparison.png       contact shadows OFF (left) vs ON (right)
 //!
@@ -16,7 +16,12 @@ use nocturne_render::*;
 use std::path::Path;
 
 static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-const OUT_DIR: &str = "/data/nocturne-scratch/w9-photoreal/c1_calibration";
+
+fn out_dir() -> std::path::PathBuf {
+    std::env::var_os("NOCTURNE_TEST_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("nocturne-tests/photoreal_materials"))
+}
 
 // ------------------------------------------------------------------------------------------------ helpers
 
@@ -534,7 +539,7 @@ fn photoreal_material_and_grounding_calibration() {
     }
     assert_eq!(qa.len(), (w * h * 4) as usize);
     assert!(qa.chunks_exact(4).all(|p| p[3] == 255), "readback must be opaque RGBA8");
-    let qa_path = Path::new(OUT_DIR).join("material_and_grounding_qa.png");
+    let qa_path = out_dir().join("material_and_grounding_qa.png");
     save_png(&qa_path, w, h, &qa);
 
     // ---- Side-by-side contact shadows OFF vs ON under the same night local light ----
@@ -560,7 +565,7 @@ fn photoreal_material_and_grounding_calibration() {
     let (on_px, _) = render(&mut r, &sc, &sc.instances_coat, weather, 0.55);
     assert_eq!(gpu.errors(), 0, "contact shadow comparison frames must have zero wgpu validation errors");
     let comp = side_by_side(&off_px, &on_px, cw, ch);
-    let comp_path = Path::new(OUT_DIR).join("contact_shadow_comparison.png");
+    let comp_path = out_dir().join("contact_shadow_comparison.png");
     save_png(&comp_path, cw * 2, ch, &comp);
 
     // ---- Assertion 1: local-light contact shadows darken the 3 cm contact seam significantly ----

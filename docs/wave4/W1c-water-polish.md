@@ -2,7 +2,7 @@
 
 Read `AGENTS.md`, `docs/WAVE4.md`, `docs/wave4/W1-water.md`, `docs/wave4/W1b-water-rework.md` and
 `docs/guide-notes/wave4-W1.md` (both passes) first, then the water code.
-`R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
+`R` = `<workspace>`.
 
 ## What the review of the second pass found
 

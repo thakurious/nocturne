@@ -3,7 +3,7 @@
 Read `AGENTS.md`, `docs/WAVE4.md` and `docs/wave4/W3-weapon.md` first. Then read the first pass's own notes:
 `docs/guide-notes/wave4-W3.md`, and the code it produced: `crates/kestrel/src/vx9_anim.rs`,
 `crates/kestrel/src/viewmodel.rs`, `crates/kestrel/src/assets.rs`.
-`R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
+`R` = `<workspace>`.
 
 ## What the review of the first pass found
 

@@ -1,7 +1,7 @@
 # Wave 4: water, light, weapon handling, engine documentation. Coordination sheet
 
 Started 15 Dec 2026. Plan: `docs/ROADMAP.md` section 4. `R` below is the workspace root
-`/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
+`<workspace>`.
 
 Every agent reads this whole file, then its own specification in `docs/wave4/`, before touching anything.
 

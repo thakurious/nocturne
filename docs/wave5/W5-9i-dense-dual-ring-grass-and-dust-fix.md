@@ -130,7 +130,7 @@ Upgrade `GrassPass` (keeping `GrassField` and `GrassPatchData` public API 100% u
 
 ## Acceptance Criteria
 1. **A1 (Unit & GPU tests):**
-   - `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render -p nocturne_samples` — 100% pass (including `renderer.rs`'s `anchor_rebuilds == 1` and the updated 6-blade index test).
+   - `flock <workspace>/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render -p nocturne_samples` — 100% pass (including `renderer.rs`'s `anchor_rebuilds == 1` and the updated 6-blade index test).
    - `nice -n 10 cargo test --release -p nocturne_terrain -p nocturne_foliage -p nocturne_lab` — 100% pass.
    - `nice -n 10 python3 tools/check_docs.py` — exit 0.
 2. **A2 (Zero-error captures in `/data/kestrel-scratch/w5-foliage/review8` and `review8-motion`):**

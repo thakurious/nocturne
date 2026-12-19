@@ -1,6 +1,6 @@
 # W7: can TreeGen Studio (ProcThreeTree) be our plant source? A headless export test
 
-Read `AGENTS.md` and `docs/WAVE4.md` first. `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
+Read `AGENTS.md` and `docs/WAVE4.md` first. `R` = `<workspace>`.
 
 ## Question this task answers
 

@@ -10,3 +10,7 @@ nocturne_core = { workspace = true }
 
 [dev-dependencies]
 nocturne_procgen = { workspace = true }
+
+[[example]]
+name = "trace_bench"
+path = "examples/bench.rs"

@@ -9,9 +9,7 @@ Checks:
      `kestrel*` crate dependency or `use kestrel...` / `extern crate kestrel...`.
   2. Low-level foundation crates (nocturne_core, nocturne_trace, nocturne_physics, nocturne_ai,
      nocturne_world) never depend on nocturne_render or nocturne_app.
-  3. Every workspace crate under crates/ has a non-empty README.md. Two crates that predate this
-     gate (nocturne_fluid, nocturne_trace) are reported as legacy exemptions because their READMEs
-     are outside this task's owned files; every other crate is strictly required.
+  3. Every workspace crate under crates/ has a non-empty README.md.
 """
 
 import glob
@@ -29,7 +27,6 @@ FOUNDATION_CRATES = {
     "nocturne_world",
 }
 FORBIDDEN_FOUNDATION_DEPS = {"nocturne_render", "nocturne_app"}
-LEGACY_README_EXEMPT = {"nocturne_fluid", "nocturne_trace"}
 
 PKG_NAME_RE = re.compile(r'^\s*name\s*=\s*"([^"]+)"\s*(?:#.*)?$', re.M)
 
@@ -176,9 +173,6 @@ def check_readmes(failures, counts):
         readme = os.path.join(crate_dir, "README.md")
         counts["readmes"] += 1
         if not os.path.exists(readme):
-            if name in LEGACY_README_EXEMPT:
-                counts["legacy_readme_exempt"] += 1
-                continue
             failures.append(f"{rel(readme)}: missing README.md for workspace crate {name}")
             continue
         try:
@@ -198,7 +192,6 @@ def main():
         "rust_files": 0,
         "foundation_manifests": 0,
         "readmes": 0,
-        "legacy_readme_exempt": 0,
     }
     check_kestrel(failures, counts)
     check_layering(failures, counts)
@@ -211,11 +204,8 @@ def main():
     msg = (
         f"check_arch: ok ({counts['manifests']} manifests, {counts['rust_files']} rust files, "
         f"{counts['foundation_manifests']} foundation manifests layered, "
-        f"{counts['readmes']} crate READMEs checked"
+        f"{counts['readmes']} crate READMEs checked, 0 legacy exemptions)"
     )
-    if counts["legacy_readme_exempt"]:
-        msg += f", {counts['legacy_readme_exempt']} pre-existing README exemption(s)"
-    msg += ")"
     print(msg)
     return 0
 

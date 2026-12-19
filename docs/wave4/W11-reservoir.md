@@ -1,7 +1,7 @@
 # W11: a body of water in the game level
 
 Read `AGENTS.md`, `docs/WAVE4.md`, `docs/wave4/W1-water.md` (what the water pass does) first.
-`R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
+`R` = `<workspace>`.
 
 ## Goal
 

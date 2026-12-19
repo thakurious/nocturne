@@ -764,12 +764,17 @@ fn t3_roughness_uses_missing_slope_variance() {
     }
 }
 
-const SCRATCH_DIR: &str = "/data/kestrel-scratch/w4-W1b";
+fn test_out_dir(subdir: &str) -> std::path::PathBuf {
+    std::env::var_os("NOCTURNE_TEST_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("nocturne-tests").join(subdir))
+}
 
 fn unique_prefix(tag: &str) -> String {
-    let _ = std::fs::create_dir_all(SCRATCH_DIR);
+    let dir = test_out_dir("water_w1b");
+    let _ = std::fs::create_dir_all(&dir);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    format!("{SCRATCH_DIR}/{tag}_{}_{}", std::process::id(), nanos)
+    dir.join(format!("{tag}_{}_{}", std::process::id(), nanos)).to_string_lossy().into_owned()
 }
 
 fn read_f32_dump(path: &str) -> (u32, u32, Vec<f32>) {
@@ -918,7 +923,7 @@ fn render_hdr_frames(gpu: &Gpu, w: u32, h: u32, frames: &[(Camera, RenderFrameEn
     drop(r);
     std::env::remove_var("NOCTURNE_WATER_HDR_DUMP");
     let mut paths = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(SCRATCH_DIR) {
+    if let Ok(rd) = std::fs::read_dir(test_out_dir("water_w1b")) {
         for e in rd.flatten() {
             let p = e.path();
             let name = p.to_string_lossy().to_string();
@@ -1414,12 +1419,17 @@ fn t9_pond_night_does_not_add_light() {
 
 // ---------------------------------------------------------------- W1c third pass: sharp bed, soft foam
 
-const SCRATCH_DIR_W1C: &str = "/data/kestrel-scratch/w4-W1c";
+fn test_out_dir_w1c() -> std::path::PathBuf {
+    std::env::var_os("NOCTURNE_TEST_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("nocturne-tests").join("water_w1c"))
+}
 
 fn w1c_prefix(tag: &str) -> String {
-    let _ = std::fs::create_dir_all(SCRATCH_DIR_W1C);
+    let dir = test_out_dir_w1c();
+    let _ = std::fs::create_dir_all(&dir);
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    format!("{SCRATCH_DIR_W1C}/{tag}_{}_{}", std::process::id(), nanos)
+    dir.join(format!("{tag}_{}_{}", std::process::id(), nanos)).to_string_lossy().into_owned()
 }
 
 fn checker_texture() -> TextureData {

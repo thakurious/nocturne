@@ -1,7 +1,7 @@
 # W5-5: Extract `nocturne_app` crate (Fixed-Step Loop, Deterministic Capture, Bench Recorder, Common CLI Flags)
 
 Read `AGENTS.md` (NOTE rule #1: hard two-part engine vs. game separation!) and `docs/WAVE5.md` first.
-Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (shared workspace; sibling agents W5-4 and W5-6 are running concurrently on disjoint files — do NOT touch files outside your ownership!).
+Workspace root `R` = `<workspace>` (shared workspace; sibling agents W5-4 and W5-6 are running concurrently on disjoint files — do NOT touch files outside your ownership!).
 
 ## Goal
 
@@ -62,7 +62,7 @@ A1. `nice -n 10 cargo test --release -p nocturne_app` passes with at least 15 un
     - `FixedLoop` steady 60 Hz (`1 tick/frame`), 120 Hz (`0..1 tick/frame`, `alpha in [0, 1)`), giant stall `dt = 5.0` clamped cleanly (`max_ticks_per_frame` respected, no spiral of death), negative/NaN `dt` handled safely.
     - `cli` parsers (`parse_size`, `parse_preset`, `parse_kv`, `apply_setting`).
 A2. `nice -n 10 cargo build --release -p nocturne_lab` succeeds with 0 errors and 0 new warnings (if sibling W5-6 is mid-editing `nocturne_procgen`/`tools/lab/src/levelscene.rs`, wait a few seconds and retry without touching those files!).
-A3. `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --bench --seconds 2 --size 640x400 --drs off --pipelined` exits 0 and prints valid JSON with 0 wgpu errors.
+A3. `flock <workspace>/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --bench --seconds 2 --size 640x400 --drs off --pipelined` exits 0 and prints valid JSON with 0 wgpu errors.
 A4. `nice -n 10 python3 -I tools/check_docs.py` exits 0 (or verify `nocturne_app/README.md` passes cleanly).
 A5. Verify `engine/crates/nocturne_app/Cargo.toml` has ZERO `kestrel*` dependencies.
 

@@ -8,7 +8,7 @@ Read these files FIRST (do NOT skip the Blueprint Bin guide!):
 4. `engine/crates/nocturne_render/src/resources.rs` (`build_mips`, `downsample`, `create_imported`)
 5. `engine/crates/nocturne_render/src/types.rs` (`RenderFrame`), `engine/crates/nocturne_render/src/renderer.rs`, `engine/crates/nocturne_render/src/passes/{mod,forward,prepass}.rs`, `engine/crates/nocturne_render/src/shaders/{common,forward}.wgsl`
 
-Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (shared workspace; sibling agent W5-7 is concurrently creating `engine/crates/nocturne_foliage/` and exporting GLBs to `assets/plants/` — strictly disjoint file ownership!).
+Workspace root `R` = `<workspace>` (shared workspace; sibling agent W5-7 is concurrently creating `engine/crates/nocturne_foliage/` and exporting GLBs to `assets/plants/` — strictly disjoint file ownership!).
 
 ## Goal
 
@@ -79,7 +79,7 @@ Follow Blueprint Bin `grass-rendering--brunosimon-folio-2025.md` + *Ghost of Tsu
 
 ## Acceptance criteria (all must pass)
 
-A1. `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render -- --nocapture` passes with 0 failures, including new tests:
+A1. `flock <workspace>/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render -- --nocapture` passes with 0 failures, including new tests:
     - **Mip alpha-coverage unit test:** generate a synthetic 64×64 leaf-alpha texture (~42% coverage at cutoff `0.43`), run `build_mips_cutout`, verify mips 1, 2, 3, and 4 all preserve passing coverage within `±0.05` of mip 0 (whereas naive `build_mips` drifts down!).
     - **Toroidal wrap math unit test (exact Blueprint Bin `brunosimon/folio-2025` fixture!):** `S = 40`, center `(-2, 3)`, anchor `(19, -19)` -> wrapped `(-21, 21)`; `+20` and `-20` both map to `-20`; `-21` maps to `+19` (proving floor-based modulo works across negative coordinates!).
     - **GPU headless grass render test:** create a headless `Renderer`, populate a flat ground plane + `GrassField` (`grid_n = 128`, `radius_m = 40`, green grass patch with a zero-density road stripe down the middle), render 2 frames, verify `gpu_errors == 0`, non-black image, green pixels visibly present, and moving `center_xz` by 10 m does NOT trigger buffer reallocation or errors!

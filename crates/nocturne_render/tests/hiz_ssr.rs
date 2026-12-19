@@ -9,7 +9,11 @@ use std::path::Path;
 
 static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-const OUT_DIR: &str = "/data/nocturne-scratch/w9-city-b1";
+fn out_dir() -> std::path::PathBuf {
+    std::env::var_os("NOCTURNE_TEST_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("nocturne-tests/hiz_ssr"))
+}
 
 fn base_settings(preset: QualityPreset) -> RenderSettings {
     let mut s = RenderSettings::preset(preset);
@@ -427,7 +431,7 @@ fn ssr_calibration_night_and_puddle_damp_split() {
     }
     let (night, st_night) = render(&mut r, cam, env, 0.36, &instances);
     assert_eq!(gpu.errors(), 0, "Hi-Z SSR night calibration must have zero wgpu validation errors");
-    let night_path = Path::new(OUT_DIR).join("ssr_calibration_night.png");
+    let night_path = out_dir().join("ssr_calibration_night.png");
     save_png(&night_path, w, h, &night);
     let ns = floor_stats(&night, w as usize, h as usize);
     eprintln!(
@@ -476,7 +480,7 @@ fn ssr_calibration_night_and_puddle_damp_split() {
             split[dst_r..dst_r + 4].copy_from_slice(&right[src..src + 4]);
         }
     }
-    let split_path = Path::new(OUT_DIR).join("ssr_calibration_split.png");
+    let split_path = out_dir().join("ssr_calibration_split.png");
     save_png(&split_path, sw * 2, sh, &split);
 
     let ls = floor_stats(&left, sw as usize, sh as usize);

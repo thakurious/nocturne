@@ -32,7 +32,7 @@ Date: 15 Dec 2026. Clone: `https://github.com/SamG-Coder/ProcThreeTree` at
 
 ## How to run it
 
-From the workspace root `R = /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`:
+From the workspace root `R = <workspace>`:
 
 ```sh
 # Clone and driver dependency already set up under /data/kestrel-scratch/w4-W7/:
@@ -63,7 +63,7 @@ nice -n 10 python3 /data/kestrel-scratch/w4-W7/export_inspect.py
 # Engine loading tests and review pictures
 nice -n 10 cargo test --release -p kiln_asset --test plants
 nice -n 10 cargo test --release -p kiln_asset --test plants -- --ignored
-flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo run --release -p kiln_samples --example plants_review
+flock <workspace>/target/gpu.lock nice -n 10 cargo run --release -p kiln_samples --example plants_review
 ```
 
 Driver details: it uses `puppeteer-core` from `/data/kestrel-scratch/w4-W7/driver`, Chromium

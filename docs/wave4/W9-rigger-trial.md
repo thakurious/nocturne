@@ -1,7 +1,7 @@
 # W9: trial of VoxaGame's local auto-rigger on real humanoid meshes
 
 Read `AGENTS.md` and `docs/WAVE4.md` first, then `docs/ROADMAP.md` section 12 (what is already known about this
-project). `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
+project). `R` = `<workspace>`.
 
 ## Question this task answers
 
@@ -34,7 +34,7 @@ Nothing in the engine is changed by this task.
 ## Tools on this machine
 
 Node 22, `pnpm`, `npm`; Python 3 with Pillow and numpy (run your own scripts without `-I` if they need numpy);
-Blender 5.3 at `/home/saurabh/.local/bin/blender` (run headless: `blender -b --python script.py`; render with
+Blender 5.3 at `blender` (run headless: `blender -b --python script.py`; render with
 Cycles on the CPU, 3 threads, 24 samples, so the GPU is not used; if you ever use a GPU renderer wrap it in the
 GPU lock). Prefix everything with `nice -n 10`. One heavy process at a time.
 

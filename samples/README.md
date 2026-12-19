@@ -35,8 +35,8 @@ samples without spawning processes.
 
 - `nice -n 10 cargo test --release -p nocturne_samples` — measured 5 passed, 0 failed, about 6.9 s wall time.
 - `nice -n 10 cargo run --release -p nocturne_samples --example physics_drop` (and `audio_offline`, `nav_path`, `gen_level`, `load_model`).
-- `flock /data/nocturne/target/gpu.lock nice -n 10 cargo run --release -p nocturne_samples --example render_scene`
-- `flock /data/nocturne/target/gpu.lock nice -n 10 cargo run --release -p nocturne_samples --example mini_game`
+- `flock target/gpu.lock nice -n 10 cargo run --release -p nocturne_samples --example render_scene`
+- `flock target/gpu.lock nice -n 10 cargo run --release -p nocturne_samples --example mini_game`
 - Measured outputs: `render_scene` writes `render_scene.png` (291,666 bytes, mean luma 167.58, 9 draw calls,
   6000 triangles, 4 instances, cpu 0.555 ms, gpu 3.706 ms); `mini_game` writes 3 PNGs and reports grounded true,
   1 crate moved; `gen_level` reports 601 meshes, 31 materials, 334 statics, 3631 scatter instances, 113 dynamics,
@@ -45,6 +45,6 @@ samples without spawning processes.
 ## Feature limits
 
 - All samples use only public engine APIs; the two GPU samples need a Vulkan adapter and the GPU lock.
-- Outputs default to `/data/kestrel-scratch/w4-W4/`; pass a path argument to override the file or directory.
+- Outputs default to `captures/samples/` (relative to the workspace root, gitignored); pass a path argument to override the file or directory. Set `NOCTURNE_TEST_OUT` to redirect the GPU test captures written by the crate test suites.
 - No window, no audio playback and no user input: samples are deterministic CLI checks.
 - `gen_level` uses `LevelGenParams::fast()` and runs twice (about 7.9 s), so it is the slowest sample.

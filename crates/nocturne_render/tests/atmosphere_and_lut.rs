@@ -8,7 +8,12 @@ use nocturne_render::*;
 use std::path::Path;
 
 static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-const OUT_DIR: &str = "/data/nocturne-scratch/w9-city-b3";
+
+fn out_dir() -> std::path::PathBuf {
+    std::env::var_os("NOCTURNE_TEST_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("nocturne-tests/atmosphere_and_lut"))
+}
 
 fn base_settings() -> RenderSettings {
     let mut s = RenderSettings::preset(QualityPreset::High);
@@ -468,7 +473,7 @@ fn night_skyglow_horizon_lifts_smoothly_and_lut_presets_grade() {
         }
         let (night, st) = render(&mut r, cam, env, 0.42, &instances, &lights);
         assert_eq!(gpu.errors(), 0, "night skyglow/clouds capture must have zero wgpu validation errors");
-        let night_path = Path::new(OUT_DIR).join("night_skyglow_and_clouds.png");
+        let night_path = out_dir().join("night_skyglow_and_clouds.png");
         save_png(&night_path, w, h, &night);
         let ww = w as usize;
         let hh = h as usize;
@@ -556,7 +561,7 @@ fn night_skyglow_horizon_lifts_smoothly_and_lut_presets_grade() {
                 strip[dst_row..dst_row + sw as usize * 4].copy_from_slice(&panels[idx][src_row..src_row + sw as usize * 4]);
             }
         }
-        let strip_path = Path::new(OUT_DIR).join("lut_presets_strip.png");
+        let strip_path = out_dir().join("lut_presets_strip.png");
         save_png(&strip_path, sw * 4, sh, &strip);
 
         // Every preset must visibly grade relative to Neutral and carry its intended signature.

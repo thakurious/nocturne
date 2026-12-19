@@ -1,6 +1,6 @@
 # W4: engine documentation for AI agents, with a sample crate that proves it
 
-Read `docs/WAVE4.md` first. `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
+Read `docs/WAVE4.md` first. `R` = `<workspace>`.
 
 ## Goal
 

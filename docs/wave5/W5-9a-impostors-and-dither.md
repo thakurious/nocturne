@@ -225,7 +225,7 @@ Follow the Blueprint Bin guide `tree-impostor-capture--samg-coder-procthreetree`
       - Zero wgpu validation errors; renderer state (main render output before vs after baking) is unaffected.
       - Batching check: drawing 50 `ImpostorInstance`s of the same `ImpostorId` adds only **1** draw call!
 - **A4 — Full Render & Workspace Regression:**
-  - `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render` passes with 0 failures and 0 new warnings.
+  - `flock <workspace>/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render` passes with 0 failures and 0 new warnings.
   - `nice -n 10 cargo check --release --workspace --all-targets` passes with 0 errors.
   - `nice -n 10 python3 -I tools/check_docs.py` exits 0.
   - `engine/crates/nocturne_render/Cargo.toml` remains untouched and 100% Kestrel-free.

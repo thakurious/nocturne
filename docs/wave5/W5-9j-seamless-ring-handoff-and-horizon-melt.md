@@ -68,7 +68,7 @@ Do NOT touch any `Cargo.toml`, Kestrel crate, `nocturne_terrain`, `tools/lab`, o
 
 ## Acceptance Criteria
 1. **A1 (Unit & GPU tests + docs):**
-   - `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render -p nocturne_samples` — 100% pass.
+   - `flock <workspace>/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render -p nocturne_samples` — 100% pass.
    - `nice -n 10 cargo test --release -p nocturne_terrain -p nocturne_foliage -p nocturne_lab` — 100% pass.
    - `nice -n 10 python3 tools/check_docs.py` — exit 0.
 2. **A2 (Zero-error captures in `/data/kestrel-scratch/w5-foliage/review9` and `review9-motion`):**

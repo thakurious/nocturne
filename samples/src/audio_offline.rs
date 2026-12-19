@@ -4,7 +4,7 @@ use nocturne_audio::analysis::report;
 use nocturne_audio::synth::osc::{Osc, Wave};
 use nocturne_audio::{write_wav, AudioEngine, Bus, PlayParams, SoundBuffer};
 
-pub const DEFAULT_WAV: &str = "/data/kestrel-scratch/w4-W4/audio_offline.wav";
+pub const DEFAULT_WAV: &str = "captures/samples/audio_offline.wav";
 
 pub struct AudioOfflineResult {
     pub path: String,

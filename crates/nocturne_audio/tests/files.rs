@@ -10,6 +10,10 @@ use nocturne_core::SurfaceKind;
 use std::f32::consts::TAU;
 use std::path::Path;
 
+fn test_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("nocturne_audio_tests")
+}
+
 fn build_header(tag: u16, channels: u16, sr: u32, bits: u16, data_len: u32) -> Vec<u8> {
     let bytes_per = if tag == 3 { 4u16 } else { (bits / 8).max(1) };
     let block_align = channels * bytes_per;
@@ -150,9 +154,9 @@ fn wav_skips_unknown_chunks_and_uses_write_wav() {
         assert!((a - b).abs() <= 1.0 / 32768.0 + 1e-7);
     }
     // write_wav still works through the reader.
-    let dir = "/data/kestrel-scratch/w4-W5/tests";
-    std::fs::create_dir_all(dir).unwrap();
-    let path = format!("{dir}/wav_roundtrip_{}.wav", std::process::id());
+    let dir = test_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("wav_roundtrip_{}.wav", std::process::id()));
     write_wav(&path, 48000, 1, &s).unwrap();
     let w = read_wav(&path).unwrap();
     assert_eq!(w.samples.len(), s.len());
@@ -316,7 +320,7 @@ fn loop_seam_detects_discontinuity() {
 
 #[test]
 fn override_from_dir_replaces_only_the_valid_variant() {
-    let dir = format!("/data/kestrel-scratch/w4-W5/tests/override_{}", std::process::id());
+    let dir = test_dir().join(format!("override_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // 1. valid file: stereo 44.1 kHz, non-loop kind, variants include 0.
     let n = 13230usize; // 0.3 s at 44100
@@ -373,8 +377,8 @@ fn override_from_dir_replaces_only_the_valid_variant() {
     }
     assert_eq!(compared, 224);
 
-    let missing = Path::new("/data/kestrel-scratch/w4-W5/no_such_dir_for_override");
-    let rep2 = bank_ov.override_from_dir(&mut e_ov, missing);
+    let missing = test_dir().join("no_such_dir_for_override");
+    let rep2 = bank_ov.override_from_dir(&mut e_ov, &missing);
     assert!(rep2.replaced.is_empty(), "{rep2:?}");
     assert!(rep2.rejected.is_empty(), "{rep2:?}");
     assert!(rep2.ignored.is_empty(), "{rep2:?}");

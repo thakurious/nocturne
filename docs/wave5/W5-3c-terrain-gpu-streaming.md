@@ -8,7 +8,7 @@ Read these files FIRST:
 5. `engine/crates/nocturne_terrain/src/{lib,coords,field,mesh,stream}.rs` (read-only! Sibling agent W5-3b is concurrently hardening `nocturne_terrain` — do NOT edit `nocturne_terrain`!)
 6. `tools/lab/src/{main,cli,waterscene,app}.rs` and `tools/lab/src/modes/{capture,bench}.rs`
 
-Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (shared workspace; sibling agent W5-3b is concurrently editing `nocturne_terrain` — strictly disjoint file ownership!).
+Workspace root `R` = `<workspace>` (shared workspace; sibling agent W5-3b is concurrently editing `nocturne_terrain` — strictly disjoint file ownership!).
 
 ## Goal
 
@@ -87,14 +87,14 @@ Make Nocturne's 5 × 5 km `nocturne_terrain` **render live, dynamically, and lag
 
 ## Acceptance criteria (all must pass)
 
-A1. `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render` passes with 0 failures, including a new unit/GPU test verifying `Renderer::update_mesh` updates vertices/bounds in place without increasing `mesh_count()` and rejects oversized meshes cleanly.
+A1. `flock <workspace>/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render` passes with 0 failures, including a new unit/GPU test verifying `Renderer::update_mesh` updates vertices/bounds in place without increasing `mesh_count()` and rejects oversized meshes cleanly.
 A2. `nice -n 10 cargo build --release -p nocturne_lab` succeeds with 0 errors and 0 new warnings.
 A3. `nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --list-views` prints all 8 views and exits 0.
 A4. Headless capture check (under GPU flock):
-    `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --capture mountains,river_lake,coast,desert_oasis,proving_ground,overview --out /data/kestrel-scratch/w5-terrain/views --size 1280x800 --time-of-day 10`
+    `flock <workspace>/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --capture mountains,river_lake,coast,desert_oasis,proving_ground,overview --out /data/kestrel-scratch/w5-terrain/views --size 1280x800 --time-of-day 10`
     exits 0 with 0 wgpu errors and writes all 6 non-black PNGs.
 A5. Live dynamic streaming fly-through benchmark (under GPU flock):
-    `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --bench --seconds 4 --size 1280x800 --drs off`
+    `flock <workspace>/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --bench --seconds 4 --size 1280x800 --drs off`
     exits 0 with valid JSON showing live `tiles_uploaded > 0`, bounded `mesh_pool_count`, and zero wgpu errors.
 A6. `nice -n 10 python3 -I tools/check_docs.py` exits 0 (`check_docs: ok`).
 

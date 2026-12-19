@@ -9,7 +9,7 @@ Read these files FIRST (do NOT skip the Blueprint Bin guides!):
 3. Existing code in `engine/crates/nocturne_terrain/src/{coords,biomes,roads,field,mesh,stream,lib}.rs`
 4. `engine/crates/nocturne_render/src/shaders/material_textures.wgsl` lines 245–320 (to see how `vcol.rgb` and `vcol.a` are actually shaded!)
 
-Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (shared workspace; sibling agent W5-3c is concurrently editing `nocturne_render` and `tools/lab` — do NOT touch anything outside your ownership!).
+Workspace root `R` = `<workspace>` (shared workspace; sibling agent W5-3c is concurrently editing `nocturne_render` and `tools/lab` — do NOT touch anything outside your ownership!).
 
 ## Files you own
 

@@ -1,7 +1,7 @@
 # W5-6: Separate `kestrel_content` Out of `nocturne_procgen` (Enforcing Hard Two-Part Separation)
 
 Read `AGENTS.md` (NOTE rule #1: hard two-part engine vs. game separation!) and `docs/WAVE5.md` first.
-Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (shared workspace; sibling agents W5-4 and W5-5 are running concurrently on disjoint files — do NOT touch files outside your ownership!).
+Workspace root `R` = `<workspace>` (shared workspace; sibling agents W5-4 and W5-5 are running concurrently on disjoint files — do NOT touch files outside your ownership!).
 
 ## Goal
 

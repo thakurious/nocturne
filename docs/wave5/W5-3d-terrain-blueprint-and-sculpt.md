@@ -5,7 +5,7 @@ Read these files FIRST:
 2. `docs/WAVE5.md`
 3. `engine/crates/nocturne_terrain/src/{lib,coords,biomes,roads,field,mesh,stream}.rs`
 
-Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (shared workspace; sibling agent W5-3e is concurrently editing `nocturne_render`, `tools/lab`, `engine/samples`, and `docs/ENGINE_GUIDE.md` — strictly disjoint file ownership!).
+Workspace root `R` = `<workspace>` (shared workspace; sibling agent W5-3e is concurrently editing `nocturne_render`, `tools/lab`, `engine/samples`, and `docs/ENGINE_GUIDE.md` — strictly disjoint file ownership!).
 
 ## Goal
 

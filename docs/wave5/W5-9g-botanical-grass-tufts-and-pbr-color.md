@@ -93,12 +93,12 @@ Do NOT edit `Cargo.toml`, `kestrel*`, or run `git commit` / `git reset` / `git c
 
 - **A1 — Unit & GPU Tests:**
   - `passes/grass.rs` tuft test verifies dome shape (upper-outer corners `< 5%` opaque), clean side margins (`< 1%`), airy natural coverage (`18%..55%`), 9 mip levels, and mip-4 coverage preservation within `±0.12`.
-  - `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render -p nocturne_samples` — 0 failures.
+  - `flock <workspace>/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render -p nocturne_samples` — 0 failures.
   - `nice -n 10 cargo test --release -p nocturne_terrain -p nocturne_foliage -p nocturne_lab` — 0 failures.
   - `nice -n 10 python3 -I tools/check_docs.py` — exits 0.
 - **A2 — Fresh Review 6 Captures + Tuft Atlas Sheet:**
-  - `NOCTURNE_DUMP_GRASS_TUFTS=/data/kestrel-scratch/w5-foliage/review6/tufts_atlas.png flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --capture grassland_low,forest_floor,mountain_pines,desert_close,forest,grassland --out /data/kestrel-scratch/w5-foliage/review6 --size 1280x800 --time-of-day 10.5`
+  - `NOCTURNE_DUMP_GRASS_TUFTS=/data/kestrel-scratch/w5-foliage/review6/tufts_atlas.png flock <workspace>/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --capture grassland_low,forest_floor,mountain_pines,desert_close,forest,grassland --out /data/kestrel-scratch/w5-foliage/review6 --size 1280x800 --time-of-day 10.5`
   - 0 wgpu errors, all 6 PNGs + `tufts_atlas.png` written to `/data/kestrel-scratch/w5-foliage/review6/`.
 - **A3 — 1920×1200 Live Streaming Benchmark (High, DRS off, Pipelined):**
-  - `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --bench --size 1920x1200 --preset high --pipelined --drs off --seconds 4`
+  - `flock <workspace>/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --bench --size 1920x1200 --preset high --pipelined --drs off --seconds 4`
   - 0 wgpu errors, `avg_fps >= 75.0` (hard floor `>= 65.0`), report full JSON including `pass_gpu_ms.grass`.

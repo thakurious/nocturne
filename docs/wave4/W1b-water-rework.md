@@ -3,7 +3,7 @@
 Read `AGENTS.md`, `docs/WAVE4.md`, `docs/wave4/W1-water.md` and `docs/guide-notes/wave4-W1.md` first, then the
 first pass's code: `crates/kiln_render/src/water/*.rs`, `crates/kiln_render/src/passes/water.rs`,
 `crates/kiln_render/src/shaders/water.wgsl`, `water_bands.wgsl`, `crates/kiln_lab/src/waterscene.rs`,
-`crates/kiln_render/tests/water.rs`. `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
+`crates/kiln_render/tests/water.rs`. `R` = `<workspace>`.
 
 ## What the review of the first pass found
 

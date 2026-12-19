@@ -1,7 +1,7 @@
 # W10: scanned props in the game level
 
 Read `AGENTS.md`, `docs/WAVE4.md` and `docs/wave4/reports/props.md` first.
-`R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d`.
+`R` = `<workspace>`.
 
 ## Goal
 

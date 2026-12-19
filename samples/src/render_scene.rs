@@ -7,7 +7,7 @@ use nocturne_render::{
     RenderSettings, Renderer, UiDrawList, wgpu,
 };
 
-pub const DEFAULT_PNG: &str = "/data/kestrel-scratch/w4-W4/render_scene.png";
+pub const DEFAULT_PNG: &str = "captures/samples/render_scene.png";
 
 pub struct RenderSceneResult {
     pub path: String,

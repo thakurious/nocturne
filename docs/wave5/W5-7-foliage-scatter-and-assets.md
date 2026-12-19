@@ -9,7 +9,7 @@ Read these files FIRST (do NOT skip the Blueprint Bin guides!):
 4. `docs/wave4/reports/treegen.md` (how `tools/treegen_export.mjs` exports offline plants)
 5. `engine/crates/nocturne_terrain/src/{lib,coords,biomes,field}.rs`
 
-Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (shared workspace; sibling agent W5-8 is concurrently editing `engine/crates/nocturne_render/` — strictly disjoint file ownership!).
+Workspace root `R` = `<workspace>` (shared workspace; sibling agent W5-8 is concurrently editing `engine/crates/nocturne_render/` — strictly disjoint file ownership!).
 
 ## Goal
 

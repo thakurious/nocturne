@@ -1,7 +1,7 @@
 # W5-1: Extract `nocturne_ui` crate + generic immediate-mode UI widgets
 
 Read `AGENTS.md` and `docs/WAVE5.md` first.
-Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (shared workspace; strictly disjoint file ownership with sibling agents W5-2 and W5-3).
+Workspace root `R` = `<workspace>` (shared workspace; strictly disjoint file ownership with sibling agents W5-2 and W5-3).
 
 ## Goal
 

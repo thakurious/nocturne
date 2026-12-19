@@ -8,7 +8,7 @@
 //!   * `bench_3km_streaming.json` — 4 s live progressive streaming drive benchmark at 1920x1200 High
 //!
 //! Run under the shared GPU lock:
-//!   flock /data/nocturne/target/gpu.lock nice -n 10 cargo run --release -p nocturne_procgen --example cyberpunk_city_3km
+//!   flock target/gpu.lock nice -n 10 cargo run --release -p nocturne_procgen --example cyberpunk_city_3km
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use glam::{Mat4, Quat, Vec2, Vec3};
@@ -51,13 +51,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-const OUT_DIR: &str = "/data/nocturne-scratch/w9-city-3km";
-const PBR_ROOT: &str = "/data/nocturne-scratch/w9-photoreal/pbr";
-const PROPS_ROOT: &str = "/data/nocturne-scratch/w9-photoreal/props";
-const ENGINE_PROPS: &str = "/data/nocturne/assets/props";
-const PLANT_ASSETS: &str = "/data/nocturne/assets/plants";
-const SIGNAGE_DIR: &str = "/data/nocturne-scratch/w9-city-b4/signage";
-const DECALS_DIR: &str = "/data/nocturne-scratch/w9-photoreal/decals";
+const OUT_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../captures/city-3km");
+const PBR_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../captures/city-3km/assets/pbr");
+const PROPS_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../captures/city-3km/assets/props");
+const ENGINE_PROPS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/props");
+const PLANT_ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/plants");
+const SIGNAGE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../captures/city-3km/assets/signage");
+const DECALS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../captures/city-3km/assets/decals");
 
 const PNG_W: u32 = 1920;
 const PNG_H: u32 = 1200;
@@ -10034,13 +10034,17 @@ fn run_streaming_benchmark(
 // Track D4-Final: Hero Luxury Sedan, real artist traffic, neural audio & driving showcase
 // ------------------------------------------------------------------------------------------------
 
-const DRIVE_OUT_DIR: &str = "/data/nocturne-scratch/w9-city-3km/driving_showcase";
-const HERO_GLB: &str = "/data/nocturne-scratch/w9-vehicles/hero_luxury_sedan/nocturne_hero_luxury_sedan.glb";
-const HERO_META: &str = "/data/nocturne-scratch/w9-vehicles/hero_luxury_sedan/hero_meta.json";
-const HERO_CLUSTER_PNG: &str = "/data/nocturne-scratch/w9-vehicles/textures/hero_cluster_1024x256.png";
-const HERO_SCREEN_PNG: &str = "/data/nocturne-scratch/w9-vehicles/textures/hero_infotainment_1024x512.png";
-const TRAFFIC_DIR: &str = "/data/nocturne-scratch/w9-vehicles/cad_fleet";
-const AUDIO_STEM_DIR: &str = "/data/nocturne-scratch/w9-vehicles/audio_stems";
+const DRIVE_OUT_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../captures/city-3km/driving_showcase");
+const HERO_GLB: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../captures/city-3km/assets/vehicles/hero_luxury_sedan/nocturne_hero_luxury_sedan.glb");
+const HERO_META: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../captures/city-3km/assets/vehicles/hero_luxury_sedan/hero_meta.json");
+const HERO_CLUSTER_PNG: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../captures/city-3km/assets/vehicles/textures/hero_cluster_1024x256.png");
+const HERO_SCREEN_PNG: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../captures/city-3km/assets/vehicles/textures/hero_infotainment_1024x512.png");
+const TRAFFIC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../captures/city-3km/assets/vehicles/cad_fleet");
+const AUDIO_STEM_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../captures/city-3km/assets/vehicles/audio_stems");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CarMatRole {
@@ -10804,7 +10808,155 @@ fn make_traffic_material(renderer: &mut Renderer, m: &ImportedMaterial, key: &st
     (renderer.create_imported_material(&desc), role)
 }
 
+fn fallback_hero_material(renderer: &mut Renderer, role: CarMatRole) -> MaterialId {
+    let mut desc = ImportedMaterialDesc::factors([1.0; 4], 1.0, 0.0);
+    match role {
+        CarMatRole::Paint => {
+            desc.base_color = [0.012, 0.038, 0.135, 1.0];
+            desc.metallic = 0.78;
+            desc.roughness = 0.14;
+            desc.clearcoat = 1.0;
+            desc.clearcoat_roughness = 0.022;
+        }
+        CarMatRole::Glass => {
+            desc.base_color = [0.004, 0.006, 0.010, 1.0];
+            desc.metallic = 0.0;
+            desc.roughness = 0.025;
+            desc.clearcoat = 1.0;
+            desc.clearcoat_roughness = 0.02;
+            desc.double_sided = true;
+        }
+        CarMatRole::Tire => {
+            desc.base_color = [0.020, 0.021, 0.023, 1.0];
+            desc.metallic = 0.0;
+            desc.roughness = 0.80;
+        }
+        CarMatRole::Headlight => {
+            desc.base_color = [1.0, 1.0, 1.0, 1.0];
+            desc.emissive = [EMIT_GAIN * 1.55, EMIT_GAIN * 1.48, EMIT_GAIN * 1.35];
+        }
+        CarMatRole::Taillight => {
+            desc.base_color = [0.06, 0.004, 0.004, 1.0];
+            desc.metallic = 0.05;
+            desc.roughness = 0.04;
+            desc.clearcoat = 1.0;
+            desc.clearcoat_roughness = 0.02;
+            desc.emissive = [2.6 * EMIT_GAIN * 0.085, 0.022 * EMIT_GAIN * 0.085, 0.012 * EMIT_GAIN * 0.085];
+        }
+        _ => {
+            desc.base_color = [0.025, 0.026, 0.028, 1.0];
+            desc.metallic = 0.12;
+            desc.roughness = 0.42;
+            desc.clearcoat = 0.08;
+            desc.clearcoat_roughness = 0.14;
+        }
+    }
+    renderer.create_imported_material(&desc)
+}
+
+fn fallback_hero_assets(renderer: &mut Renderer, rig: &HeroRig) -> HeroAssets {
+    let paint = fallback_hero_material(renderer, CarMatRole::Paint);
+    let glass = fallback_hero_material(renderer, CarMatRole::Glass);
+    let tire = fallback_hero_material(renderer, CarMatRole::Tire);
+    let headlight = fallback_hero_material(renderer, CarMatRole::Headlight);
+    let taillight = fallback_hero_material(renderer, CarMatRole::Taillight);
+    let trim = fallback_hero_material(renderer, CarMatRole::Normal);
+    let mut parts = Vec::new();
+    let mut tris = 0usize;
+    let mut push = |mesh: MeshData, material: MaterialId, role: CarMatRole, node: HeroNode, base_pivot: Vec3, hide_in_fps: bool| {
+        let mut mesh = mesh;
+        mesh.fill_missing();
+        tris += mesh.triangle_count();
+        let mesh = renderer.upload_mesh(&mesh);
+        parts.push(HeroPart {
+            mesh,
+            material,
+            role,
+            node,
+            base_rot: Quat::IDENTITY,
+            base_scale: Vec3::ONE,
+            base_pivot,
+            hide_in_fps,
+        });
+    };
+
+    // Lower body + roof shell.
+    let mut body = MeshData::default();
+    body.append(
+        &beveled_box(Vec3::new(0.92, 0.25, 2.28), 0.12),
+        &Mat4::from_translation(Vec3::new(0.0, 0.62, 0.0)),
+    );
+    body.append(
+        &beveled_box(Vec3::new(0.68, 0.045, 0.98), 0.035),
+        &Mat4::from_translation(Vec3::new(0.0, 1.20, 0.08)),
+    );
+    push(body, paint, CarMatRole::Paint, HeroNode::Body, Vec3::ZERO, false);
+
+    // Cabin greenhouse.
+    let mut cabin = MeshData::default();
+    cabin.append(
+        &beveled_box(Vec3::new(0.72, 0.19, 1.16), 0.09),
+        &Mat4::from_translation(Vec3::new(0.0, 1.02, 0.05)),
+    );
+    push(cabin, glass, CarMatRole::Glass, HeroNode::Body, Vec3::ZERO, true);
+
+    // Headlights and taillights.
+    let mut lamps_front = MeshData::default();
+    for x in [-0.62f32, 0.62] {
+        lamps_front.append(
+            &prims::box_(Vec3::new(0.20, 0.065, 0.03)),
+            &Mat4::from_translation(Vec3::new(x, 0.69, -2.27)),
+        );
+    }
+    push(lamps_front, headlight, CarMatRole::Headlight, HeroNode::Body, Vec3::ZERO, false);
+    let mut lamps_rear = MeshData::default();
+    for x in [-0.60f32, 0.60] {
+        lamps_rear.append(
+            &prims::box_(Vec3::new(0.22, 0.055, 0.03)),
+            &Mat4::from_translation(Vec3::new(x, 0.72, 2.29)),
+        );
+    }
+    push(lamps_rear, taillight, CarMatRole::Taillight, HeroNode::Body, Vec3::ZERO, false);
+
+    // Four wheels centred on the rig's hub sockets.
+    for i in 0..4usize {
+        let mut wheel = MeshData::default();
+        wheel.append(
+            &prims::cylinder(0.345, 0.25, 24, 0.035),
+            &Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        );
+        push(wheel, tire, CarMatRole::Tire, HeroNode::Wheel(i), rig.wheel_hubs[i], false);
+    }
+
+    // Doors hinged at the rig's door sockets (left slots open with negative yaw).
+    for slot in 0..4usize {
+        let front = slot < 2;
+        let len = if front { 1.15f32 } else { 0.94 };
+        let mut door = MeshData::default();
+        door.append(
+            &beveled_box(Vec3::new(0.035, 0.26, len * 0.5), 0.02),
+            &Mat4::from_translation(Vec3::new(0.0, -0.05, len * 0.5)),
+        );
+        push(door, paint, CarMatRole::Paint, HeroNode::Door(slot), rig.door_hinges[slot], false);
+    }
+
+    // Steering wheel around its host pivot.
+    let mut steering = MeshData::default();
+    steering.append(
+        &prims::torus(0.17, 0.022, 16, 8),
+        &Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2),
+    );
+    steering.append(&prims::box_(Vec3::new(0.14, 0.025, 0.025)), &Mat4::IDENTITY);
+    push(steering, trim, CarMatRole::Normal, HeroNode::Steering, rig.steering_pivot, false);
+
+    eprintln!("[drive:hero] optional hero GLB unavailable; using procedural fallback sedan ({} parts, {} tris)", parts.len(), tris);
+    HeroAssets { parts }
+}
+
 fn load_hero_assets(renderer: &mut Renderer, rig: &HeroRig) -> Result<HeroAssets, String> {
+    if !Path::new(HERO_GLB).is_file() {
+        return Ok(fallback_hero_assets(renderer, rig));
+    }
     let model = load_glb_file(Path::new(HERO_GLB)).map_err(|e| format!("hero glb: {e}"))?;
     let fallback_cluster = load_png_file(Path::new(HERO_CLUSTER_PNG), true).ok();
     let fallback_screen = load_png_file(Path::new(HERO_SCREEN_PNG), true).ok();
@@ -11021,6 +11173,157 @@ fn load_traffic_model(
     Ok(TrafficModel { parts, tris })
 }
 
+fn fallback_traffic_material(
+    renderer: &mut Renderer,
+    cache: &mut TrafficMatCache,
+    key: &str,
+) -> (MaterialId, CarMatRole) {
+    if let Some(found) = cache.map.get(key).copied() {
+        return found;
+    }
+    let mut desc = ImportedMaterialDesc::factors([1.0; 4], 1.0, 0.0);
+    let role = match key {
+        "FB_PAINT" => {
+            desc.base_color = [1.0, 1.0, 1.0, 1.0];
+            desc.metallic = 0.78;
+            desc.roughness = 0.16;
+            desc.clearcoat = 1.0;
+            desc.clearcoat_roughness = 0.026;
+            CarMatRole::Paint
+        }
+        "FB_GLASS" => {
+            desc.base_color = [0.004, 0.006, 0.010, 1.0];
+            desc.metallic = 0.0;
+            desc.roughness = 0.025;
+            desc.clearcoat = 1.0;
+            desc.clearcoat_roughness = 0.02;
+            desc.double_sided = true;
+            CarMatRole::Glass
+        }
+        "FB_TIRE" => {
+            desc.base_color = [0.020, 0.021, 0.023, 1.0];
+            desc.metallic = 0.0;
+            desc.roughness = 0.80;
+            CarMatRole::Normal
+        }
+        "FB_HEAD" => {
+            desc.base_color = [1.0, 1.0, 1.0, 1.0];
+            desc.emissive = [EMIT_GAIN * 1.45, EMIT_GAIN * 1.38, EMIT_GAIN * 1.25];
+            CarMatRole::Headlight
+        }
+        "FB_TAIL" => {
+            desc.base_color = [0.06, 0.004, 0.004, 1.0];
+            desc.metallic = 0.05;
+            desc.roughness = 0.04;
+            desc.clearcoat = 1.0;
+            desc.clearcoat_roughness = 0.02;
+            desc.emissive = [2.6 * EMIT_GAIN * 0.085, 0.022 * EMIT_GAIN * 0.085, 0.012 * EMIT_GAIN * 0.085];
+            CarMatRole::Taillight
+        }
+        _ => {
+            desc.base_color = [0.025, 0.026, 0.028, 1.0];
+            desc.metallic = 0.12;
+            desc.roughness = 0.42;
+            desc.clearcoat = 0.08;
+            desc.clearcoat_roughness = 0.14;
+            CarMatRole::Normal
+        }
+    };
+    let id = renderer.create_imported_material(&desc);
+    cache.created += 1;
+    cache.map.insert(key.to_string(), (id, role));
+    (id, role)
+}
+
+fn fallback_traffic_model(
+    renderer: &mut Renderer,
+    cache: &mut TrafficMatCache,
+    spec: &TrafficVehicleSpec,
+    height_m: f32,
+    lod: bool,
+) -> Result<TrafficModel, String> {
+    let length = spec.length_m.max(1.5);
+    let width = spec.width_m.max(1.0);
+    let height = height_m.max(0.8);
+    let radius = spec.wheel_radius_m.clamp(0.18, 0.70);
+    let (paint, paint_role) = fallback_traffic_material(renderer, cache, "FB_PAINT");
+    let (glass, glass_role) = fallback_traffic_material(renderer, cache, "FB_GLASS");
+    let (tire, tire_role) = fallback_traffic_material(renderer, cache, "FB_TIRE");
+    let (head, head_role) = fallback_traffic_material(renderer, cache, "FB_HEAD");
+    let (tail, tail_role) = fallback_traffic_material(renderer, cache, "FB_TAIL");
+
+    let mut parts = Vec::new();
+    let mut tris = 0usize;
+    let mut push = |mut mesh: MeshData, material: MaterialId, role: CarMatRole, node: TrafficNodeKind, base: Mat4| {
+        mesh.fill_missing();
+        tris += mesh.triangle_count();
+        let mesh = renderer.upload_mesh(&mesh);
+        parts.push(TrafficPart { mesh, material, role, node, base });
+    };
+    let body_half = Vec3::new(width * 0.46, height * 0.20, length * 0.47);
+    let mut body = MeshData::default();
+    if lod {
+        body.append(&prims::box_(body_half), &Mat4::from_translation(Vec3::new(0.0, radius + height * 0.17, 0.0)));
+    } else {
+        body.append(
+            &beveled_box(body_half, height.min(length) * 0.06),
+            &Mat4::from_translation(Vec3::new(0.0, radius + height * 0.17, 0.0)),
+        );
+    }
+    push(body, paint, paint_role, TrafficNodeKind::Body, Mat4::IDENTITY);
+
+    let cabin_half = Vec3::new(width * 0.36, height * 0.145, length * 0.24);
+    let mut cabin = MeshData::default();
+    if lod {
+        cabin.append(&prims::box_(cabin_half), &Mat4::from_translation(Vec3::new(0.0, radius + height * 0.46, -length * 0.03)));
+    } else {
+        cabin.append(
+            &beveled_box(cabin_half, height * 0.05),
+            &Mat4::from_translation(Vec3::new(0.0, radius + height * 0.46, -length * 0.03)),
+        );
+    }
+    push(cabin, glass, glass_role, TrafficNodeKind::Body, Mat4::IDENTITY);
+
+    let mut front = MeshData::default();
+    for x in [-width * 0.31, width * 0.31] {
+        front.append(
+            &prims::box_(Vec3::new(width * 0.08, height * 0.045, 0.025)),
+            &Mat4::from_translation(Vec3::new(x, radius + height * 0.17, -length * 0.47 - 0.01)),
+        );
+    }
+    push(front, head, head_role, TrafficNodeKind::Body, Mat4::IDENTITY);
+
+    let mut rear = MeshData::default();
+    for x in [-width * 0.30, width * 0.30] {
+        rear.append(
+            &prims::box_(Vec3::new(width * 0.085, height * 0.04, 0.025)),
+            &Mat4::from_translation(Vec3::new(x, radius + height * 0.19, length * 0.47 + 0.01)),
+        );
+    }
+    push(rear, tail, tail_role, TrafficNodeKind::Body, Mat4::IDENTITY);
+
+    let segs = if lod { 12 } else { 24 };
+    let wheel_width = (width * 0.10).clamp(0.16, 0.32);
+    let bevel = if lod { 0.0 } else { 0.03 };
+    let wheel_x = width * 0.44;
+    let hub_z = length * 0.30;
+    let hubs = [
+        Vec3::new(-wheel_x, radius, -hub_z),
+        Vec3::new(wheel_x, radius, -hub_z),
+        Vec3::new(-wheel_x, radius, hub_z),
+        Vec3::new(wheel_x, radius, hub_z),
+    ];
+    for (i, hub) in hubs.into_iter().enumerate() {
+        let mut wheel = MeshData::default();
+        wheel.append(
+            &prims::cylinder(radius, wheel_width, segs, bevel),
+            &Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2),
+        );
+        push(wheel, tire, tire_role, TrafficNodeKind::Wheel(i), Mat4::from_translation(hub));
+    }
+    Ok(TrafficModel { parts, tris })
+}
+
 fn load_traffic_assets(renderer: &mut Renderer) -> Result<Vec<TrafficClassAssets>, String> {
     let classes: [(&str, TrafficVehicleSpec, f32, f32, f32, f32); 6] = [
         (
@@ -11134,11 +11437,22 @@ fn load_traffic_assets(renderer: &mut Renderer) -> Result<Vec<TrafficClassAssets
     ];
     let mut cache = TrafficMatCache::default();
     let mut out = Vec::with_capacity(classes.len());
+    let mut using_fallback = false;
     for (name, spec, length_m, width_m, height_m, _wheel_radius) in classes {
         let p0 = format!("{TRAFFIC_DIR}/{name}.glb");
         let p1 = format!("{TRAFFIC_DIR}/{name}_lod1.glb");
-        let lod0 = load_traffic_model(renderer, &p0, &mut cache)?;
-        let lod1 = load_traffic_model(renderer, &p1, &mut cache)?;
+        let (lod0, lod1) = if Path::new(&p0).is_file() && Path::new(&p1).is_file() {
+            (
+                load_traffic_model(renderer, &p0, &mut cache)?,
+                load_traffic_model(renderer, &p1, &mut cache)?,
+            )
+        } else {
+            using_fallback = true;
+            (
+                fallback_traffic_model(renderer, &mut cache, &spec, height_m, false)?,
+                fallback_traffic_model(renderer, &mut cache, &spec, height_m, true)?,
+            )
+        };
         eprintln!(
             "[drive:traffic] {} LOD0 {} parts/{} tris, LOD1 {} parts/{} tris ({:.2}x{:.2}x{:.2} m)",
             name,
@@ -11152,10 +11466,17 @@ fn load_traffic_assets(renderer: &mut Renderer) -> Result<Vec<TrafficClassAssets
         );
         out.push(TrafficClassAssets { lod0, lod1, spec, length_m, width_m, height_m });
     }
-    eprintln!(
-        "[drive:traffic] loaded 6 real artist classes (12 GLBs), unique shared traffic materials {}",
-        cache.created
-    );
+    if using_fallback {
+        eprintln!(
+            "[drive:traffic] optional CAD fleet unavailable; using 6 procedural fallback classes ({} shared materials)",
+            cache.created
+        );
+    } else {
+        eprintln!(
+            "[drive:traffic] loaded 6 real artist classes (12 GLBs), unique shared traffic materials {}",
+            cache.created
+        );
+    }
     Ok(out)
 }
 
@@ -11249,6 +11570,16 @@ fn load_audio_stems() -> AudioStemSet {
         high_pitch_range: [0.9, 2.2],
         crossfade_center_rpm_norm: 0.5,
     };
+    if loaded == 0 {
+        eprintln!("[drive:audio] no WAV stems under {AUDIO_STEM_DIR}; using deterministic synthetic fallback banks");
+        return AudioStemSet {
+            hero: VehicleAudioBank::synthetic_fallback(0x48_4552_4f),
+            supercar: VehicleAudioBank::synthetic_fallback(0x5355_5045),
+            coupe: VehicleAudioBank::synthetic_fallback(0x434F_5550),
+            truck: VehicleAudioBank::synthetic_fallback(0x5452_5543),
+            loaded_files: 0,
+        };
+    }
     if !missing.is_empty() {
         eprintln!("[drive:audio] warning: missing stems: {:?}", missing);
     }

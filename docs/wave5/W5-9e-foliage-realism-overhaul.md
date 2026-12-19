@@ -113,11 +113,11 @@ Do NOT edit `Cargo.toml`, `kestrel*`, or run `git commit` / `git reset` / `git c
 
 - **A1 — All Unit & GPU Tests Pass:**
   - `nice -n 10 cargo test --release -p nocturne_terrain -p nocturne_foliage -p nocturne_lab` — 0 failures.
-  - `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render -p nocturne_samples` — 0 failures.
+  - `flock <workspace>/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render -p nocturne_samples` — 0 failures.
   - `nice -n 10 python3 -I tools/check_docs.py` — exits 0.
 - **A2 — Fresh 12-View Captures (Review 4):**
-  - `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --capture mountains,forest,river_lake,coast,desert_oasis,grassland,proving_ground,overview,forest_floor,grassland_low,desert_close,mountain_pines --out /data/kestrel-scratch/w5-foliage/review4 --size 1280x800 --time-of-day 10.5`
+  - `flock <workspace>/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --capture mountains,forest,river_lake,coast,desert_oasis,grassland,proving_ground,overview,forest_floor,grassland_low,desert_close,mountain_pines --out /data/kestrel-scratch/w5-foliage/review4 --size 1280x800 --time-of-day 10.5`
   - 0 wgpu errors, all 12 non-black PNGs written to `/data/kestrel-scratch/w5-foliage/review4/`.
 - **A3 — 1920×1200 Live Streaming Benchmark (High, DRS off, Pipelined):**
-  - `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --bench --size 1920x1200 --preset high --pipelined --drs off --seconds 4`
+  - `flock <workspace>/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --bench --size 1920x1200 --preset high --pipelined --drs off --seconds 4`
   - 0 wgpu errors, `avg_fps >= 65.0` (hard floor `>= 60.0`), report full JSON including `pass_gpu_ms.grass`, `pass_gpu_ms.impostors`, and `foliage` stats.

@@ -9,7 +9,7 @@ Read these files FIRST:
 6. `tools/lab/src/terrainscene.rs`
 7. `docs/ENGINE_GUIDE.md` and `engine/samples/src/lib.rs` (to match existing guide & sample style so `tools/check_docs.py` passes!)
 
-Workspace root `R` = `/home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d` (shared workspace; sibling agent W5-3d is concurrently refactoring `engine/crates/nocturne_terrain/*` — strictly disjoint file ownership! Do NOT touch `nocturne_terrain` or any `Cargo.toml`!).
+Workspace root `R` = `<workspace>` (shared workspace; sibling agent W5-3d is concurrently refactoring `engine/crates/nocturne_terrain/*` — strictly disjoint file ownership! Do NOT touch `nocturne_terrain` or any `Cargo.toml`!).
 
 ## Files you own
 
@@ -74,14 +74,14 @@ Per the owner's hard rule, future agents must immediately know how to use `noctu
 
 ## Acceptance criteria (all must pass)
 
-A1. `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render` passes with 0 failures (including all 31 water tests + new `DynamicMeshPool` and shadow `WORLD_SLOT` invalidation tests).
+A1. `flock <workspace>/target/gpu.lock nice -n 10 cargo test --release -p nocturne_render` passes with 0 failures (including all 31 water tests + new `DynamicMeshPool` and shadow `WORLD_SLOT` invalidation tests).
 A2. `nice -n 10 cargo test --release -p nocturne_samples` passes with 0 failures (including the new `terrain_stream` sample test).
 A3. `nice -n 10 cargo build --release -p nocturne_lab` succeeds with 0 errors and 0 new warnings.
 A4. Headless captures (under GPU flock):
-    `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --capture mountains,forest,river_lake,coast,desert_oasis,grassland,proving_ground,overview --out /data/kestrel-scratch/w5-terrain/review2 --size 1280x800 --time-of-day 10`
+    `flock <workspace>/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --capture mountains,forest,river_lake,coast,desert_oasis,grassland,proving_ground,overview --out /data/kestrel-scratch/w5-terrain/review2 --size 1280x800 --time-of-day 10`
     exits 0 with 0 wgpu errors and writes all 8 PNGs.
 A5. Live 1920×1200 pipelined streaming benchmark (under GPU flock):
-    `flock /home/saurabh/.t3/scratch/2026-12-14-in-data-blueprint-we-have-a3c4e03d/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --bench --seconds 4 --size 1920x1200 --drs off --pipelined`
+    `flock <workspace>/target/gpu.lock nice -n 10 cargo run --release -p nocturne_lab -- --scene terrain --bench --seconds 4 --size 1920x1200 --drs off --pipelined`
     exits 0 with valid JSON, `avg_fps >= 60.0`, `peak_upload_ms < 2.0`, 0 wgpu errors.
 A6. `nice -n 10 python3 -I tools/check_docs.py` exits 0 (`check_docs: ok`).
 
